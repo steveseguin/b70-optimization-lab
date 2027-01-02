@@ -59,6 +59,7 @@ from .planner import (
     parse_ctx_size,
     pick_free_port,
     start_worker,
+    validate_lora_args,
     validate_ple,
     stop_worker,
 )
@@ -160,6 +161,14 @@ def _add_launch_args(p: argparse.ArgumentParser, default_port: int | None = 8001
     )
     p.add_argument("--mtp-weights", type=str, default=None, metavar="PATH", help="Override qwen4exp blk.40 MTP weights with a GGUF file, safetensors file, or HF shard directory.")
     p.add_argument("--ple", type=str, default=None, metavar="PATH", help="Standalone Engram / PLE sidecar GGUF (.gguf or .gguf_file) for DeepSeek-V4.1 or Qwen4.")
+    p.add_argument(
+        "--lora",
+        action="append",
+        default=[],
+        metavar="PATH[:SCALE]",
+        help="GGUF LoRA adapter PATH with optional scale (repeatable; stacks in given order, "
+             "default scale 1.0). Single-card qwen35/qwen35moe on b70-universal only.",
+    )
     p.add_argument("--dflash", metavar="DIR|dblaze|dblaze-v4|radixark",
                    help="Choose a Qwen4 DFlash-2 drafter by name or local directory (1..8 slots).")
     p.add_argument("--dflash-spec", type=int, choices=range(1, 8),
@@ -333,6 +342,7 @@ def _opts_from_args(args: argparse.Namespace, port: int | None = None) -> Launch
         mtp=getattr(args, "mtp", None),
         mtp_weights=getattr(args, "mtp_weights", None),
         ple=normalize_ple(getattr(args, "ple", None)),
+        lora=validate_lora_args(getattr(args, "lora", None)),
         draft=normalize_draft(getattr(args, "draft", None)),
         dflash=qwen4_dflash_key(dflash) or normalize_dflash_dir(dflash),
         dflash_spec=getattr(args, "dflash_spec", None),
@@ -839,6 +849,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
     ple = normalize_ple(getattr(args, "ple", None))
     if ple is not None and not args.model:
         raise ValueError("--ple requires an initial model for serve")
+    lora_specs = validate_lora_args(getattr(args, "lora", None))
+    if lora_specs and not args.model:
+        raise ValueError("--lora requires an initial model for serve")
     draft = normalize_draft(getattr(args, "draft", None))
     if draft is not None and not args.model:
         raise ValueError("--draft requires an initial model for serve")
@@ -918,6 +931,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
             "audio_helper": getattr(args, "audio_helper", None),
             "video_audio": bool(getattr(args, "video_audio", False)),
+            **({"lora": lora_specs} if lora_specs else {}),
             **dsv41_opts,
             **http_options,
         }
@@ -954,6 +968,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             cmd.extend(["--mtp-weights", mtp_weights])
         if ple is not None:
             cmd.extend(["--ple", ple])
+        for lora_spec in lora_specs:
+            cmd.extend(["--lora", lora_spec])
         if draft is not None:
             cmd.extend(["--draft", draft])
         if initial_load and initial_load["dflash"] is not None:
@@ -1069,6 +1085,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
     url = _daemon_url(args.port)
     dflash = getattr(args, "dflash", None)
     dflash_key = qwen4_dflash_key(dflash)
+    lora_specs = validate_lora_args(getattr(args, "lora", None))
     model_arg = args.model
     # Named drafters and their targets belong to the daemon's model search roots.
     model_path = Path(model_arg).expanduser()
@@ -1117,6 +1134,7 @@ def cmd_switch(args: argparse.Namespace) -> int:
         "vision_helper_mode": getattr(args, "vision_helper_mode", "auto"),
         "audio_helper": getattr(args, "audio_helper", None),
         "video_audio": bool(getattr(args, "video_audio", False)),
+        **({"lora": lora_specs} if lora_specs else {}),
         **deepseek41_options(args),
         **_http_options(args),
     }

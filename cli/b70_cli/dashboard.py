@@ -15,6 +15,11 @@ DASHBOARD_HTML = r"""<!doctype html>
   header h1 { margin:0; font:900 18px/1 var(--mono); letter-spacing:.03em; text-transform:uppercase; }
   header .meta { font:12px var(--mono); opacity:.85; }
   header a { color:inherit; font:700 12px var(--mono); text-underline-offset:4px; }
+  .hdr-auth { display:flex; flex-direction:row; align-items:center; gap:6px; font:700 11px var(--mono); text-transform:uppercase; color:var(--paper); }
+  .hdr-auth input { width:150px; padding:4px 7px; border:1.5px solid var(--paper); background:#1f1c17; color:var(--paper); font:12px var(--mono); }
+  .hdr-auth input::placeholder { color:#b9b2a4; }
+  #btn-auth-apply { border-color:var(--paper); color:var(--paper); background:transparent; }
+  #btn-auth-apply:hover { background:var(--spot); border-color:var(--spot); color:#fff; }
   main { max-width:1280px; margin:0 auto; padding:18px 20px 40px; display:grid; gap:18px; }
   .grid-2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(360px, 1fr)); gap:18px; }
   .panel { min-width:0; border:2px solid var(--ink); background:var(--surface); padding:16px 18px; }
@@ -115,6 +120,12 @@ DASHBOARD_HTML = r"""<!doctype html>
 <header>
   <h1>&#9646;&#9646;&#9646; b70d Live Dashboard</h1>
   <a href="#playground">Jump to playground ↓</a>
+  <div class="hdr-auth">
+    <label class="hdr-auth" for="api-token">API Key
+      <input id="api-token" type="password" autocomplete="off" spellcheck="false" placeholder="Bearer (if set)">
+    </label>
+    <button id="btn-auth-apply" type="button" class="sm ghost">Apply</button>
+  </div>
   <div class="meta" id="hdr-meta">Connecting to /admin/stats SSE...</div>
 </header>
 <main>
@@ -399,6 +410,27 @@ let slotRevision = '';
 let healthKey = null;
 let healthRequest;
 let nextHealthCheck = 0;
+let apiToken = '';
+let pollTimer;
+let statsStream;
+
+function authHeaders(extra = {}) {
+  return apiToken ? {...extra, Authorization:'Bearer ' + apiToken} : {...extra};
+}
+
+function apiFetch(url, options = {}) {
+  return fetch(url, {...options, headers:authHeaders(options.headers || {})});
+}
+
+function formatLoraSummary(lora) {
+  if (!lora) return '';
+  if (Array.isArray(lora)) {
+    return lora.map(item => typeof item === 'string' ? item : (item?.path || item?.name || JSON.stringify(item))).filter(Boolean).join(', ');
+  }
+  if (typeof lora === 'string') return lora;
+  if (typeof lora === 'number') return lora > 0 ? String(lora) : '';
+  return '';
+}
 
 function specLabel(health) {
   const kind = health?.observed_spec_kind || health?.spec;
@@ -438,6 +470,40 @@ function showEngineHealth(health, status) {
       const display = typeof value === 'boolean' ? (value ? 'on' : 'off') : (value ?? 'unknown');
       badges.append(element('span', label + ' · ' + display, value === true ? 'badge ok' : 'badge'));
     }
+    const reps = Array.isArray(health.replica_status) ? health.replica_status : [];
+    const sumMetric = key => {
+      if (health[key] != null) return health[key];
+      const hasRep = reps.some(r => r && r[key] != null);
+      return hasRep ? reps.reduce((acc, r) => acc + (Number(r?.[key]) || 0), 0) : null;
+    };
+    const wcbOn = health.wide_wcb !== undefined ? health.wide_wcb
+      : (reps.some(r => r && 'wide_wcb' in r) ? reps.some(r => Boolean(r.wide_wcb)) : undefined);
+    const wcbSteps = sumMetric('wide_wcb_steps');
+    const wcbSlots = sumMetric('wide_wcb_slots');
+    const wcbTokens = sumMetric('wide_wcb_tokens');
+    if (wcbOn !== undefined || wcbSteps != null || wcbSlots != null || wcbTokens != null) {
+      const parts = [wcbOn ? 'on' : (wcbOn === false ? 'off' : 'reported')];
+      if (wcbSteps != null) parts.push(`steps=${wcbSteps}`);
+      if (wcbSlots != null) parts.push(`slots=${wcbSlots}`);
+      if (wcbTokens != null) parts.push(`toks=${wcbTokens}`);
+      badges.append(element('span', 'wide_wcb · ' + parts.join(' '), wcbOn ? 'badge ok' : 'badge'));
+    }
+    const wmtpOn = health.wide_mtp !== undefined ? health.wide_mtp
+      : (reps.some(r => r && 'wide_mtp' in r) ? reps.some(r => Boolean(r.wide_mtp)) : undefined);
+    const wmtpSteps = sumMetric('wide_mtp_steps');
+    const wmtpRows = sumMetric('wide_mtp_rows');
+    const wmtpTokens = sumMetric('wide_mtp_tokens');
+    if (wmtpOn !== undefined || wmtpSteps != null || wmtpRows != null || wmtpTokens != null) {
+      const parts = [wmtpOn ? 'on' : (wmtpOn === false ? 'off' : 'reported')];
+      if (wmtpSteps != null) parts.push(`steps=${wmtpSteps}`);
+      if (wmtpRows != null) parts.push(`rows=${wmtpRows}`);
+      if (wmtpTokens != null) parts.push(`toks=${wmtpTokens}`);
+      badges.append(element('span', 'wide_mtp · ' + parts.join(' '), wmtpOn ? 'badge ok' : 'badge'));
+    }
+    const loraText = formatLoraSummary(health.lora ?? health.lora_adapters);
+    if (loraText) {
+      badges.append(element('span', 'LoRA · ' + loraText, 'badge blue'));
+    }
   } else {
     badges.textContent = status;
   }
@@ -468,8 +534,8 @@ async function refreshEngineHealth() {
   const request = new AbortController();
   healthRequest = request;
   try {
-    const r = await fetch(target ? '/health?model=' + encodeURIComponent(target) : '/health',
-                          {signal:request.signal, cache:'no-store'});
+    const r = await apiFetch(target ? '/health?model=' + encodeURIComponent(target) : '/health',
+                             {signal:request.signal, cache:'no-store'});
     if (!r.ok) throw Error('HTTP ' + r.status);
     const h = await r.json();
     if (healthRequest !== request) return;
@@ -489,7 +555,11 @@ $('c-model').addEventListener('input', refreshEngineHealth);
 
 async function loadCatalog() {
   try {
-    const r = await fetch('/admin/catalog');
+    const r = await apiFetch('/admin/catalog');
+    if (r && r.status === 401) {
+      markAuthRequired('API key required — enter Bearer token above.');
+      return;
+    }
     const data = await r.json();
     const sel = $('f-model');
     sel.replaceChildren();
@@ -544,11 +614,16 @@ function render(st) {
       const head = element('div', '', 'slot-head');
       const title = element('strong', name + ' ');
       title.append(element('span', `T${s.tier} ${s.backend}`, 'badge ok'));
+      const slotLora = formatLoraSummary(s.lora ?? s.lora_adapters);
+      if (slotLora) title.append(' ', element('span', 'LoRA', 'badge blue'));
+      if (s.wide_wcb) title.append(' ', element('span', 'wide_wcb', 'badge ok'));
+      if (s.wide_mtp) title.append(' ', element('span', 'wide_mtp', 'badge ok'));
       const unload = element('button', 'Unload', 'sm ghost');
       unload.addEventListener('click', () => unloadSlot(name));
       head.append(title, unload);
       card.append(head, element('div', `${s.topology} · ctx=${s.ctx} · c=${s.concurrency} · pid=${s.pid} · in_flight=${s.in_flight || 0}`, 'slot-meta'),
                   element('div', 'Fidelity · ' + s.fidelity_badge, 'slot-meta'));
+      if (slotLora) card.append(element('div', 'LoRA · ' + slotLora, 'slot-meta'));
       if (s.ctxkeeper_url) card.append(element('div', `ctxkeeper · ${s.ctxkeeper_url}/v1 (${name}+ctx)`, 'slot-meta'));
       return card;
     }));
@@ -584,7 +659,7 @@ async function submitUnload(payload, pending, success) {
   const status = $('load-status');
   status.textContent = pending;
   try {
-    const r = await fetch('/admin/models/unload', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
+    const r = await apiFetch('/admin/models/unload', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
     if (!r.ok) {
       const data = await r.json().catch(() => null);
       status.textContent = `Error: ${data?.error || 'HTTP ' + r.status}`;
@@ -684,9 +759,9 @@ $('launch-form').addEventListener('submit', async event => {
   const actions = $('launch-form').querySelectorAll('button');
   for (const button of actions) button.disabled = true;
   try {
-    const r = await fetch('/v1/admin/load', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
+    const r = await apiFetch('/v1/admin/load', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
     const d = await r.json();
-    $('load-status').textContent = r.ok ? `Loaded ${payload.model}.` : `Error: ${d.error || r.status}`;
+    $('load-status').textContent = r.ok ? `Loaded ${payload.model}.` : `Error: ${d.error?.message || d.error || r.status}`;
   } catch (e) { $('load-status').textContent = `Error: ${e}`; }
   finally { for (const button of actions) button.disabled = false; }
 });
@@ -1153,7 +1228,7 @@ $('mm-transcribe').addEventListener('click', async () => {
   setChatBusy(true);
   $('chat-status').textContent = `Transcribing on ${activeSlot}…`;
   try {
-    const r = await fetch('/v1/audio/transcriptions', {method:'POST', body:form, signal:request.signal});
+    const r = await apiFetch('/v1/audio/transcriptions', {method:'POST', body:form, signal:request.signal});
     if (r.status === 404) throw Error('This worker lacks the transcription endpoint. Try Send Prompt with an audio helper.');
     const data = await r.json();
     if (request.signal.aborted) return;
@@ -1225,7 +1300,7 @@ $('chat-form').addEventListener('submit', async event => {
       if (signal.aborted) return;
     }
     turn.start = performance.now();
-    const r = await fetch('/v1/chat/completions', {
+    const r = await apiFetch('/v1/chat/completions', {
       method:'POST',
       signal,
       headers:{'Content-Type':'application/json'},
@@ -1258,16 +1333,78 @@ $('chat-form').addEventListener('submit', async event => {
   }
 });
 
-loadCatalog();
-const es = new EventSource('/admin/stats?stream=1');
-es.onmessage = e => { try { render(JSON.parse(e.data)); } catch (_) {} };
-es.onerror = () => {
-  $('hdr-meta').textContent = 'Reconnecting to /admin/stats...';
+function stopStatsTransport() {
+  if (statsStream && typeof statsStream.close === 'function') statsStream.close();
+  statsStream = undefined;
+  if (pollTimer != null && typeof clearTimeout === 'function') clearTimeout(pollTimer);
+  pollTimer = undefined;
+}
+
+function markAuthRequired(message) {
+  stopStatsTransport();
+  $('hdr-meta').textContent = message;
   if (healthRequest) healthRequest.abort();
   healthRequest = undefined;
   healthKey = null;
-  showEngineHealth(null, 'Waiting for the daemon to reconnect.');
-};
+}
+
+async function pollStats() {
+  pollTimer = undefined;
+  if (!apiToken) return;
+  try {
+    const r = await apiFetch('/admin/stats', {cache:'no-store'});
+    if (r && r.status === 401) {
+      markAuthRequired('Invalid API key — check Bearer token above.');
+      return;
+    }
+    if (r && r.ok) render(await r.json());
+  } catch (_) {
+    $('hdr-meta').textContent = 'Reconnecting to /admin/stats...';
+  }
+  if (apiToken && typeof setTimeout === 'function') {
+    pollTimer = setTimeout(pollStats, 1500);
+  }
+}
+
+function connectStats() {
+  stopStatsTransport();
+  if (apiToken) {
+    pollStats();
+    return;
+  }
+  statsStream = new EventSource('/admin/stats?stream=1');
+  statsStream.onmessage = e => { try { render(JSON.parse(e.data)); } catch (_) {} };
+  statsStream.onerror = () => {
+    const cur = statsStream;
+    $('hdr-meta').textContent = 'Reconnecting to /admin/stats...';
+    if (healthRequest) healthRequest.abort();
+    healthRequest = undefined;
+    healthKey = null;
+    showEngineHealth(null, 'Waiting for the daemon to reconnect.');
+    apiFetch('/admin/stats', {cache:'no-store'}).then(r => {
+      if (statsStream === cur && r && r.status === 401) {
+        markAuthRequired('API key required — enter Bearer token above.');
+      }
+    }).catch(() => {});
+  };
+}
+
+function applyApiToken() {
+  apiToken = $('api-token').value.trim();
+  loadCatalog();
+  connectStats();
+}
+
+$('btn-auth-apply').addEventListener('click', applyApiToken);
+$('api-token').addEventListener('keydown', event => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    applyApiToken();
+  }
+});
+
+loadCatalog();
+connectStats();
 </script>
 </body>
 </html>

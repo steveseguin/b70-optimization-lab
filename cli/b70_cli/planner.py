@@ -184,6 +184,7 @@ class LaunchOptions:
     xeh: str | None = None
     prefill_borrow: bool | None = None
     kv: str | None = None             # KV override: Inkling-2 f16/q8_0; DeepSeek-V4.1 f16 or fp4 (balanced/speed)
+    lora: list[str] = field(default_factory=list)  # Repeatable native GGUF LoRA PATH[:SCALE] specs (qwen35/qwen35moe)
 
 
 def deepseek41_flags(opts: LaunchOptions) -> list[str]:
@@ -454,6 +455,58 @@ def _checked_draft(opts: LaunchOptions) -> str | None:
     if draft is not None and not opts.use_drafter:
         raise ValueError("--draft names a drafter but --no-drafter disables it; pass only one")
     return draft
+
+
+LORA_UNIVERSAL_ARCHS = frozenset({"qwen35", "qwen35moe"})
+_LORA_SCALE_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def parse_lora_spec(spec: str) -> tuple[str, float]:
+    """Parse a --lora PATH[:SCALE] value; default scale is 1.0 (matches universal_server.py)."""
+    if not isinstance(spec, str) or not spec:
+        raise ValueError("--lora requires a non-empty PATH[:SCALE]")
+    last_sep = max(spec.rfind("/"), spec.rfind("\\"))
+    last_colon = spec.rfind(":")
+    path = spec
+    scale = 1.0
+    if last_colon > last_sep:
+        path = spec[:last_colon]
+        scale_text = spec[last_colon + 1:]
+        if not _LORA_SCALE_RE.fullmatch(scale_text):
+            raise ValueError(f"Invalid --lora scale in {spec!r}; expected an ASCII decimal float")
+        mantissa = scale_text.split("e", 1)[0].split("E", 1)[0]
+        nonzero_text = any(ch in "123456789" for ch in mantissa)
+        try:
+            scale = float(scale_text)
+            if not math.isfinite(scale):
+                raise ValueError
+            scale_f32 = struct.unpack("<f", struct.pack("<f", scale))[0]
+            if not math.isfinite(scale_f32) or (nonzero_text and scale_f32 == 0.0):
+                raise ValueError
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"Invalid --lora scale in {spec!r}; scale must be a finite float32-representable value"
+            ) from exc
+    if not path:
+        raise ValueError(f"--lora path must not be empty in {spec!r}")
+    if path.startswith("-"):
+        raise ValueError(f"--lora path must not start with '-' (use ./ or an absolute path): {path!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        raise ValueError(f"--lora path must not contain newline or control characters: {spec!r}")
+    return path, scale
+
+
+def validate_lora_args(lora_specs: Sequence[str] | None) -> list[str]:
+    """Validate repeatable --lora PATH[:SCALE] specs (Windows drive-letter safe)."""
+    if lora_specs is None:
+        return []
+    if isinstance(lora_specs, (str, bytes)) or not isinstance(lora_specs, Sequence):
+        raise ValueError("lora must be a list of PATH[:SCALE] strings")
+    result: list[str] = []
+    for spec in lora_specs:
+        parse_lora_spec(spec)
+        result.append(spec)
+    return result
 
 
 def is_safetensors_model_dir(path: str | Path | None) -> bool:
@@ -2074,6 +2127,7 @@ class LaunchPlan:
     ctxkeeper_port: int | None = None
     vision_helper_card: int | None = None
     host_cache_budget: dict[str, Any] | None = None
+    lora: list[str] = field(default_factory=list)
 
     def cleanup_temp_files(self) -> None:
         for filename in self.temp_files:
@@ -2268,6 +2322,8 @@ class Inkling2Adapter:
         return 0
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        if validate_lora_args(opts.lora):
+            raise ValueError("--lora requires a qwen35 or qwen35moe model on b70-universal")
         if opts.dflash is not None or opts.dflash_spec is not None:
             raise ValueError("Inkling-2 uses --draft <dflash2.gguf> instead of --dflash or --dflash-spec")
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)
@@ -2833,6 +2889,11 @@ class B70UniversalAdapter:
             raise FileNotFoundError(f"Model file not installed locally for '{entry.id}'")
         draft_path = _checked_draft(opts)
         arch_low = (entry.architecture or "").lower()
+        lora_specs = validate_lora_args(opts.lora)
+        if lora_specs and arch_low not in LORA_UNIVERSAL_ARCHS:
+            raise ValueError(
+                f"--lora requires arch 'qwen35' or 'qwen35moe' on b70-universal (got {entry.architecture!r})"
+            )
         if arch_low == "qwen4exp" and ple_path is None and entry.ple_path:
             ple_path = validate_ple(entry, entry.ple_path, backend=self.name)
         if arch_low == DEEPSEEK41_ARCH:
@@ -3115,6 +3176,10 @@ class B70UniversalAdapter:
 
         replica_widths = [len(g.split(",")) for g in replica_groups] if replica_groups else [len(cards)]
         single_card_per_replica = all(w <= 1 for w in replica_widths)
+        if lora_specs and not single_card_per_replica:
+            raise ValueError(
+                f"--lora requires 1 card per replica (got {max(replica_widths)} cards per replica)"
+            )
         if (eff_mtp and draft_path is None and arch_low in QWEN35_EMBEDDED_MTP_ARCHS
                 and not opts.lookup and eff_slots != 1 and not single_card_per_replica):
             raise ValueError(
@@ -3216,6 +3281,11 @@ class B70UniversalAdapter:
             if not _server_supports_flag(server_py, "--ple"):
                 raise ValueError("Installed Arcane bundle does not support --ple; update the B70 runtime release.")
             cmd.extend(["--ple", ple_path])
+        if lora_specs:
+            if not _server_supports_flag(server_py, "--lora"):
+                raise ValueError("Installed Arcane bundle does not support --lora; update the B70 runtime release.")
+            for lora_spec in lora_specs:
+                cmd.extend(["--lora", lora_spec])
         if opts.lookup is not None:
             cmd.extend(["--lookup", str(opts.lookup)])
         if opts.mtp_adaptive:
@@ -3382,6 +3452,18 @@ class B70UniversalAdapter:
                 fidelity_badge += " | DSpark"
         if ple_path is not None:
             extra_lbl.append(f"ple={Path(ple_path).name}")
+        if lora_specs:
+            extra_lbl.append(f"lora={len(lora_specs)}")
+            lora_combos: list[str] = []
+            if draft_path is not None or (eff_mtp is not None and eff_mtp > 0):
+                lora_combos.append("--draft/--mtp (adapter shifts logits relative to an unadapted drafter; expect lower acceptance)")
+            if eff_slots > 1:
+                lora_combos.append(f"--slots {eff_slots} (verify adapter VRAM headroom and multi-slot behavior)")
+            if lora_combos:
+                quality_warning = _append_warning(
+                    quality_warning,
+                    "--lora combined with " + " and ".join(lora_combos),
+                )
         if opts.lookup is not None and opts.lookup > 0:
             extra_lbl.append(f"lookup={opts.lookup}")
         if omni_attached:
@@ -3428,6 +3510,7 @@ class B70UniversalAdapter:
             ctxkeeper_command=ctxk_cmd,
             ctxkeeper_port=ctxk_port,
             host_cache_budget=hc_budget,
+            lora=list(lora_specs),
         )
 
     @staticmethod
@@ -3854,6 +3937,8 @@ class LlamaServerAdapter:
         return 10
 
     def plan(self, entry: ModelEntry, opts: LaunchOptions, free_cards: list[int]) -> LaunchPlan:
+        if validate_lora_args(opts.lora):
+            raise ValueError("--lora requires a qwen35 or qwen35moe model on b70-universal")
         if opts.dflash is not None or opts.dflash_spec is not None:
             raise ValueError("--dflash and --dflash-spec require Qwen4 on b70-universal, unavailable on llama-server")
         validate_mtp_weights(entry, opts.mtp_weights, backend=self.name)

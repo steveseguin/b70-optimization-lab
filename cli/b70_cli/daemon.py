@@ -41,6 +41,7 @@ from .planner import (
     serving_flags,
     start_worker,
     stop_worker,
+    validate_lora_args,
     validate_mtp_weights,
     validate_ple,
 )
@@ -554,6 +555,9 @@ class DaemonController:
         obs_nomni = getattr(w, "observed_native_omni", None)
         if type(obs_nomni) is bool:
             d["native_omni"] = obs_nomni
+        lora_vals = getattr(w.plan, "lora", None)
+        if lora_vals:
+            d["lora"] = list(lora_vals)
         return d
 
     def begin_request(self, slot: ManagedSlot) -> bool:
@@ -898,6 +902,7 @@ class DaemonController:
         kv = payload.get("kv")
         if kv is not None and kv not in ("f16", "q8_0", "fp4"):
             raise ValueError("kv must be f16, q8_0 or fp4")
+        lora_specs = validate_lora_args(payload.get("lora"))
         lookup_raw = payload.get("lookup")
         if lookup_raw is not None and (type(lookup_raw) is not int or not 0 <= lookup_raw <= 7):
             raise ValueError("lookup must be an integer from 0 to 7")
@@ -998,6 +1003,7 @@ class DaemonController:
             cors_origins=payload.get("cors_origins"),
             prefix_cache_dir=payload.get("prefix_cache_dir"),
             prefix_cache_max_bytes=payload.get("prefix_cache_max_bytes"),
+            lora=lora_specs,
         )
         if opts.vision_helper is not None and not isinstance(opts.vision_helper, str):
             raise ValueError("vision_helper must be a string")
@@ -1294,19 +1300,87 @@ def _watch_stream(client: socket.socket, upstream: socket.socket, done: threadin
         return
 
 
+_DASHBOARD_CSP = (
+    "default-src 'none'; "
+    "script-src 'unsafe-inline'; "
+    "style-src 'unsafe-inline'; "
+    "connect-src 'self'; "
+    "img-src 'self' data: blob:; "
+    "media-src 'self' data: blob:; "
+    "frame-ancestors 'none'; "
+    "base-uri 'none'; "
+    "form-action 'self'"
+)
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _is_admin_mutation(path_only: str) -> bool:
+    return path_only.startswith("/admin/") or path_only == "/v1/admin/load"
+
+
 def make_handler(ctrl: DaemonController, api_key: str | None = None):
     expected_key = api_key.encode() if api_key else None
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        timeout = 60
         admission_rejected = False
+
+        def _server_port(self) -> int:
+            addr = getattr(getattr(self, "server", None), "server_address", None)
+            if isinstance(addr, tuple) and len(addr) >= 2 and isinstance(addr[1], int):
+                return addr[1]
+            return int(getattr(ctrl, "port", 8001))
+
+        def _check_admin_origin(self) -> bool:
+            origins = self.headers.get_all("Origin", [])
+            if not origins:
+                return True
+            if len(origins) != 1:
+                self._send_json(403, {"error": "Cross-origin admin request rejected"})
+                return False
+            origin = origins[0].strip()
+            if not origin:
+                self._send_json(403, {"error": "Cross-origin admin request rejected"})
+                return False
+            try:
+                parsed = urlsplit(origin)
+                origin_port = parsed.port
+            except ValueError:
+                self._send_json(403, {"error": "Cross-origin admin request rejected"})
+                return False
+            if (
+                parsed.scheme != "http"
+                or parsed.hostname not in _LOOPBACK_HOSTS
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path != ""
+                or parsed.query != ""
+                or parsed.fragment != ""
+                or (origin_port or 80) != self._server_port()
+            ):
+                self._send_json(403, {"error": "Cross-origin admin request rejected"})
+                return False
+            return True
+
+        def _check_admin_content_type(self) -> bool:
+            cts = self.headers.get_all("Content-Type", [])
+            if len(cts) != 1 or self.headers.get_content_type() != "application/json":
+                self._send_json(415, {"error": "Content-Type must be application/json"})
+                return False
+            return True
 
         def parse_request(self) -> bool:
             # OPTIONS has no model body. Use the primary slot until we route an actual request.
             self.cors_slot = ctrl.slots.get(ctrl.primary_slot) if isinstance(ctrl, DaemonController) else None
             if not super().parse_request():
                 return False
-            if expected_key is None or self.command == "OPTIONS" or (self.command == "GET" and self.path == "/health"):
+            path_only = urlsplit(self.path).path
+            if (
+                expected_key is None
+                or self.command == "OPTIONS"
+                or (self.command == "GET" and path_only in ("/health", "/ui", "/ui/"))
+            ):
                 return True
             credentials = self.headers.get_all("Authorization", [])
             if len(credentials) == 1:
@@ -1322,9 +1396,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
 
         def end_headers(self) -> None:
             # The browser inference API is cross-origin. Model management is same-origin.
-            path = getattr(self, "path", "")
-            if ((path.startswith(("/v1/", "/api/", "/audio/")) and not path.startswith("/v1/admin/"))
-                    or path.partition("?")[0] == "/health"):
+            path_only = urlsplit(getattr(self, "path", "")).path
+            if ((path_only.startswith(("/v1/", "/api/", "/audio/")) and not path_only.startswith("/v1/admin/"))
+                    or path_only == "/health"):
                 origins = getattr(self.cors_slot, "cors_origins", None) or os.environ.get("ARCANE_CORS_ORIGINS", "*")
                 allowed = "*"
                 if origins.strip() != "*":
@@ -1332,7 +1406,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                     origin = getattr(self, "headers", {}).get("Origin")
                     allowed = origin if origin in {item.strip() for item in origins.split(",")} else None
                 if allowed:
-                    live_audio = _is_live_audio(path.partition("?")[0])
+                    live_audio = _is_live_audio(path_only)
                     self.send_header("Access-Control-Allow-Origin", allowed)
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"
                                      + (", DELETE" if live_audio else ""))
@@ -1357,7 +1431,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             self.end_headers()
 
         def _send_json(self, code: int, obj: Any, *, extra_headers: dict[str, str] | None = None) -> None:
-            if self.path.startswith("/api/") and code >= 400 and isinstance(obj.get("error"), dict):
+            if urlsplit(self.path).path.startswith("/api/") and code >= 400 and isinstance(obj.get("error"), dict):
                 obj = {"error": obj["error"]["message"]}
             raw = (json.dumps(obj, indent=2) + "\n").encode("utf-8")
             self.send_response(code)
@@ -1376,6 +1450,9 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             raw = html.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", _DASHBOARD_CSP)
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("Connection", "close")
             self.end_headers()
@@ -1401,10 +1478,11 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 return None
             length = int(digits)
             # Leave room for base64 and metadata without buffering a file-sized live frame.
-            if length > 128 * 1024 and _is_live_audio(self.path.partition("?")[0]):
+            path_only = urlsplit(self.path).path
+            if length > 128 * 1024 and _is_live_audio(path_only):
                 self._send_json(413, {"error": {"message": "Live audio request exceeds 128 KiB"}})
                 return None
-            if length > 512 * 1024 and self.path.partition("?")[0] in _SPEECH_PATHS:
+            if length > 512 * 1024 and path_only in _SPEECH_PATHS:
                 self._send_json(413, {"error": {"message": "Speech request exceeds 512 KiB"}})
                 return None
             if self.request_version >= "HTTP/1.1" and self.headers.get("Expect", "").lower() == "100-continue":
@@ -1421,13 +1499,19 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
             self.end_headers()
+            closing = getattr(ctrl, "closing", None)
+            is_event = isinstance(closing, threading.Event)
             try:
-                while True:
+                while not (is_event and closing.is_set()):
                     snap = ctrl.live_stats()
                     payload = f"data: {json.dumps(snap)}\n\n".encode("utf-8")
                     self.wfile.write(payload)
                     self.wfile.flush()
-                    time.sleep(1.0)
+                    if is_event:
+                        if closing.wait(1.0):
+                            break
+                    else:
+                        time.sleep(1.0)
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
 
@@ -1934,48 +2018,52 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             if self.headers.get("Upgrade", "").strip().lower() == "websocket":
                 self._proxy_websocket()
                 return
-            if self.path in ("/ui", "/ui/"):
+            parsed = urlsplit(self.path)
+            path_only = parsed.path
+            qs = parse_qs(parsed.query)
+            if path_only in ("/ui", "/ui/"):
                 self._send_html(200, DASHBOARD_HTML)
                 return
-            if self.path == "/admin/status":
+            if path_only == "/admin/status":
                 self._send_json(200, ctrl.status())
                 return
-            if self.path == "/admin/stats":
-                self._send_json(200, ctrl.live_stats())
+            if path_only == "/admin/stats":
+                if qs.get("stream", [""])[0] == "1":
+                    self._stream_stats_sse()
+                else:
+                    self._send_json(200, ctrl.live_stats())
                 return
-            if self.path == "/admin/stats?stream=1":
-                self._stream_stats_sse()
-                return
-            if self.path == "/admin/catalog":
+            if path_only == "/admin/catalog":
                 entries = [entry_to_dict(e) for e in discover_models()]
                 self._send_json(200, {"models": entries})
                 return
-            if self.path == "/v1/models":
+            if path_only == "/v1/models":
                 self._send_json(200, ctrl.openai_models_list())
                 return
-            if self.path == "/api/version":
+            if path_only == "/api/version":
                 self._send_json(200, {"version": "0.5.0-arcane"})
                 return
-            if self.path == "/api/tags":
+            if path_only == "/api/tags":
                 try:
                     self._send_json(200, ctrl.ollama_tags())
                 except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException) as exc:
                     self._send_json(502, {"error": f"Could not read worker /api/tags: {exc}"})
                 return
-            if self.path.startswith("/health?"):
-                model = parse_qs(urlsplit(self.path).query).get("model", [""])[0]
-                # Mirror the +ctx aliases from /v1/models. Health always comes
-                # from the underlying worker, even when chat uses ctxkeeper.
-                slot = ctrl.route_slot(model.removesuffix("+ctx"), allow_fallback=False)
-                if slot is None or (model.endswith("+ctx") and not slot.handle.plan.ctxkeeper_port):
-                    self._send_json(404, {"error": "No matching loaded slot", "code": "model_not_found"})
-                else:
-                    self._proxy("GET", slot_override=slot, upstream_path="/health")
-                return
-            if self.path == "/health":
+            if path_only == "/health":
+                model_vals = qs.get("model")
+                if model_vals is not None:
+                    model = model_vals[0]
+                    # Mirror the +ctx aliases from /v1/models. Health always comes
+                    # from the underlying worker, even when chat uses ctxkeeper.
+                    slot = ctrl.route_slot(model.removesuffix("+ctx"), allow_fallback=False)
+                    if slot is None or (model.endswith("+ctx") and not slot.handle.plan.ctxkeeper_port):
+                        self._send_json(404, {"error": "No matching loaded slot", "code": "model_not_found"})
+                    else:
+                        self._proxy("GET", slot_override=slot, upstream_path="/health")
+                    return
                 st = ctrl.status()
                 if st["active"]:
-                    self._proxy("GET")
+                    self._proxy("GET", upstream_path="/health")
                 else:
                     self._send_json(200, {"status": "idle", "daemon": st["daemon"], "slots": [],
                                           "max_concurrent_generations": 0,
@@ -1988,10 +2076,16 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             self._proxy("GET")
 
         def do_POST(self) -> None:
+            path_only = urlsplit(self.path).path
+            is_admin = _is_admin_mutation(path_only)
+            if is_admin and not self._check_admin_origin():
+                return
             body = self._read_body()
             if body is None:
                 return
-            if self.path in ("/admin/models/load", "/v1/admin/load", "/admin/load"):
+            if is_admin and not self._check_admin_content_type():
+                return
+            if path_only in ("/admin/models/load", "/v1/admin/load", "/admin/load"):
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     res = ctrl.load_model(payload)
@@ -2005,7 +2099,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
-            if self.path == "/admin/models/unload":
+            if path_only == "/admin/models/unload":
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     res = ctrl.unload_model(
@@ -2018,7 +2112,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
-            if self.path == "/admin/models/pull":
+            if path_only == "/admin/models/pull":
                 try:
                     payload = json.loads(body.decode("utf-8") or "{}")
                     entry = resolve_model(str(payload.get("model") or ""))

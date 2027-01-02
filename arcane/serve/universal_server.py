@@ -3042,6 +3042,24 @@ _THINKING_EFFORT_OFF = frozenset({"none", "off", "disabled", "false", "no", "0"}
 _THINKING_EFFORT_ON = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "on", "true", "yes", "1", "enabled"})
 
 
+def _parse_think_param(value: Any, field: str = "think") -> bool:
+    """Parse an Ollama/OpenAI `think` boolean or thinking-level string into a boolean."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        label = value.strip().lower()
+        if label in _THINKING_EFFORT_OFF:
+            return False
+        if label in _THINKING_EFFORT_ON:
+            return True
+        raise ChatRequestError(
+            f"Unsupported {field} {value!r}; expected a boolean or none/off/minimal/low/medium/high/xhigh/max"
+        )
+    raise ChatRequestError(f"{field} must be a boolean or a thinking level string")
+
+
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, default: bool = False) -> bool:
     """Determine whether the optional thinking template should be active."""
     native = arch in NATIVE_THINKING_FAMILIES
@@ -3056,6 +3074,10 @@ def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, defaul
         return _parse_thinking_flag(ctk["thinking"], "thinking")
     if req.get("thinking") is not None:
         return _parse_thinking_flag(req["thinking"], "thinking")
+    if isinstance(ctk, dict) and ctk.get("think") is not None:
+        return _parse_think_param(ctk["think"], "think")
+    if req.get("think") is not None:
+        return _parse_think_param(req["think"], "think")
     raw_effort: Any = None
     if isinstance(ctk, dict) and ctk.get("reasoning_effort") is not None:
         raw_effort = ctk.get("reasoning_effort")
@@ -4075,13 +4097,17 @@ def _parse_strict_bool(value: Any, field: str) -> bool:
 
 
 def _thinking_explicitly_disabled(req: dict[str, Any]) -> bool:
-    """True when the caller explicitly requested thinking=disabled / enable_thinking=False / reasoning.effort=none."""
+    """True when the caller explicitly requested thinking=disabled / enable_thinking=False / think=false / reasoning.effort=none."""
     ctk = req.get("chat_template_kwargs")
     ctk = ctk if isinstance(ctk, dict) else {}
-    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
         val = source.get(key)
         if val is not None:
-            return not _parse_thinking_flag(val, key)
+            return not (_parse_think_param(val, key) if key == "think" else _parse_thinking_flag(val, key))
     raw_effort: Any = None
     for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
         if src is not None and str(src).strip():
@@ -4125,15 +4151,24 @@ def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str
 
     thinking: Any = None
     thinking_field = "enable_thinking"
-    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
         if source.get(key) is not None:
             thinking = source[key]
             thinking_field = key
             break
     if thinking is not None:
-        # An explicit enable_thinking/thinking switch wins on conflict (as _resolve_thinking always let it).
-        if not _parse_thinking_flag(thinking, thinking_field):
+        # An explicit enable_thinking/thinking/think switch wins on conflict (as _resolve_thinking always let it).
+        is_on = _parse_think_param(thinking, thinking_field) if thinking_field == "think" else _parse_thinking_flag(thinking, thinking_field)
+        if not is_on:
             return "low" if muse else "off"
+        if thinking_field == "think" and isinstance(thinking, str):
+            norm_think = normalize_reasoning_effort(thinking)
+            if norm_think not in (None, "off"):
+                return "medium" if muse and thinking.strip().lower() == "medium" else norm_think
         return effort if effort not in (None, "off") else "high"
     if muse:
         if effort == "off" or (effort is None and str(req.get("model") or "").lower().endswith("-chat")):
@@ -4168,9 +4203,14 @@ def _resolve_nemochonk_thinking(req: dict[str, Any], json_cmd: bytes | None) -> 
     ctk = ctk if isinstance(ctk, dict) else {}
     reasoning = req.get("reasoning")
     enabled: bool | None = None
-    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
         if source.get(key) is not None:
-            enabled = _parse_thinking_flag(source[key], key)
+            val = source[key]
+            enabled = _parse_think_param(val, key) if key == "think" else _parse_thinking_flag(val, key)
             break
     effort: str | None = None
     for raw in (ctk.get("reasoning_effort"), req.get("reasoning_effort"),
@@ -4322,9 +4362,14 @@ def _resolve_inkling_effort(req: dict[str, Any]) -> float:
     ctk = ctk if isinstance(ctk, dict) else {}
     thinking = req.get("thinking")
     off = False
-    for val, name in ((req.get("enable_thinking"), "enable_thinking"), (ctk.get("enable_thinking"), "enable_thinking"),
-                      (thinking if not isinstance(thinking, dict) else None, "thinking")):
-        if val is not None and not _parse_strict_bool(val, name):
+    for val, name in (
+        (req.get("enable_thinking"), "enable_thinking"),
+        (ctk.get("enable_thinking"), "enable_thinking"),
+        (thinking if not isinstance(thinking, dict) else None, "thinking"),
+        (req.get("think"), "think"),
+        (ctk.get("think"), "think"),
+    ):
+        if val is not None and not (_parse_think_param(val, name) if name == "think" else _parse_strict_bool(val, name)):
             off = True
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         off = True
@@ -4491,11 +4536,16 @@ def _resolve_deepseek41_thinking(req: dict[str, Any]) -> tuple[bool, int, bool]:
             raise ChatRequestError(f'Invalid thinking_mode {mode!r}; expected "thinking" or "chat"')
         thinking = mode == "thinking"
     else:
-        for source, key in ((ctk, "thinking"), (ctk, "enable_thinking"), (req, "thinking"), (req, "enable_thinking")):
+        for source, key in (
+            (ctk, "thinking"), (ctk, "enable_thinking"), (ctk, "think"),
+            (req, "thinking"), (req, "enable_thinking"), (req, "think"),
+        ):
             value = source.get(key)
             if value is None:
                 continue
-            if isinstance(value, dict):
+            if key == "think":
+                thinking = _parse_think_param(value, key)
+            elif isinstance(value, dict):
                 kind = value.get("type")
                 if kind not in ("enabled", "disabled", "adaptive"):
                     raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
@@ -4642,9 +4692,9 @@ def _format_deepseek41_segments(
                 if i:
                     segs.append(("\n\n", False))
                 if block["kind"] == "tool_result":
-                    segs += [("<tool_result>", True), (block["text"], False), ("</tool_result>", True)]
+                    segs += [("<tool_result>", True), (_escape_user_tool_tokens(block["text"]), False), ("</tool_result>", True)]
                 else:
-                    segs.append((block["text"], False))
+                    segs.append((_escape_user_tool_tokens(block["text"]), False))
         elif role == "latest_reminder":
             segs.append(("<｜latest_reminder｜>", True))
             segs.append((_deepseek41_joined_text(m.get("content")), False))
@@ -4803,6 +4853,38 @@ def _format_nemochonk_segments(
     return segs, ["</s>"], think_mode == "open"
 
 
+_USER_TOOL_ESCAPE_TABLE = (
+    ("<|im_start|>", "&lt;|im_start|&gt;"),
+    ("<|im_end|>", "&lt;|im_end|&gt;"),
+    ("<think>", "&lt;think&gt;"),
+    ("</think>", "&lt;/think&gt;"),
+)
+
+
+def _escape_user_tool_tokens(text: str) -> str:
+    """Escape literal chat/thinking control tokens in untrusted user and tool text."""
+    if "<" not in text:
+        return text
+    for raw, safe in _USER_TOOL_ESCAPE_TABLE:
+        if raw in text:
+            text = text.replace(raw, safe)
+    return text
+
+
+def _strip_empty_assistant_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop empty/whitespace reasoning_content from assistant history so it is never replayed (#7114/#34177)."""
+    out: list[dict[str, Any]] = []
+    changed = False
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant" and "reasoning_content" in m:
+            rc = m.get("reasoning_content")
+            if rc is None or (isinstance(rc, str) and not rc.strip()):
+                m = {k: v for k, v in m.items() if k != "reasoning_content"}
+                changed = True
+        out.append(m)
+    return out if changed else messages
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
@@ -4836,8 +4918,12 @@ def format_chat_segments(
                     parts.append(item)
                 elif isinstance(item, dict) and item.get("type") in ("text", "input_text"):
                     parts.append(str(item.get("text") or ""))
-            return "".join(parts)
-        return str(c or "")
+            text = "".join(parts)
+        else:
+            text = str(c or "")
+        if m.get("role") in ("user", "tool"):
+            return _escape_user_tool_tokens(text)
+        return text
 
     if arch == "qwen4exp" and "deepseek" not in low:
         effort = normalize_reasoning_effort(reasoning_effort)
@@ -7041,10 +7127,39 @@ def _video_frames(part: dict) -> list[tuple[str | _RGBFrame, float | None]]:
     return [(frame, at) for frame, at in _extract_video_frames(video, limit)]
 
 
+_MAX_IMAGES_PER_REQUEST = 16
+
+
+def _count_chat_image_parts(messages: Any) -> int:
+    """Count image content parts across OpenAI/Anthropic/Responses/Ollama-normalized chat messages."""
+    if not isinstance(messages, list):
+        return 0
+    total = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+                    total += 1
+    return total
+
+
+def _validate_chat_image_count(messages: Any) -> None:
+    """Reject requests carrying >16 images with HTTP 400 (never 503) before worker/slot dispatch."""
+    count = _count_chat_image_parts(messages)
+    if count > _MAX_IMAGES_PER_REQUEST:
+        raise ChatRequestError(
+            f"Too many images in a single request: {count} (maximum is {_MAX_IMAGES_PER_REQUEST})"
+        )
+
+
 def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = None,
                       audio_helper: Any = None, video_audio: bool = False, *,
                       default_max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS
                       ) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
+    _validate_chat_image_count(messages)
     images = {}
     marked = []
     # One native V block per video only when the worker encodes video itself; a --vision-helper or a
@@ -8394,7 +8509,15 @@ def _parse_lora_spec(spec: str) -> tuple[str, float]:
     last_colon = spec.rfind(":")
     path = spec
     scale = 1.0
-    if last_colon > last_sep:
+    is_win_drive_relative = (
+        last_sep == -1
+        and last_colon == 1
+        and spec[0].isascii()
+        and spec[0].isalpha()
+        and bool(spec[2:])
+        and not _LORA_SCALE_RE.fullmatch(spec[2:])
+    )
+    if last_colon > last_sep and not is_win_drive_relative:
         path = spec[:last_colon]
         scale_text = spec[last_colon + 1:]
         if not _LORA_SCALE_RE.fullmatch(scale_text):
@@ -9286,6 +9409,22 @@ class EngineWorker:
             extra.extend(["--token2wav", token2wav])
         lora_items = list(lora or [])
         validate_lora_args(lora_items)
+        parsed_lora = [_parse_lora_spec(lora_spec) for lora_spec in lora_items]
+        if lora_items:
+            if draft or dflash or mtp > 0:
+                print(
+                    f"[universal_server] WARNING: --lora combined with speculative decoding "
+                    f"(draft={bool(draft)}, dflash={bool(dflash)}, mtp={mtp}): drafter runs unadapted",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if slots > 1:
+                print(
+                    f"[universal_server] WARNING: --lora combined with --slots {slots}: "
+                    f"qwen35 clamps to 1 slot when LoRA adapters are loaded",
+                    file=sys.stderr,
+                    flush=True,
+                )
         for lora_spec in lora_items:
             extra.extend(["--lora", lora_spec])
 
@@ -9372,6 +9511,9 @@ class EngineWorker:
         self.audio = audio
         self.tts = tts
         self.token2wav = token2wav
+        self.lora: list[dict[str, Any]] = [
+            {"name": Path(p).name, "path": p, "scale": s} for p, s in parsed_lora
+        ]
         self.dflash_spec = (7 if (dflash and dflash_spec is None) else (dflash_spec or 0)) if (dflash or draft) else 0
         self.lookup = lookup
         self.spec_kind = ("dflash2" if (dflash or draft)
@@ -10193,11 +10335,13 @@ class EngineWorker:
                 content = ""
             if not isinstance(content, str):
                 raise ChatRequestError("Native chat only supports text content")
+            if role in ("user", "tool"):
+                content = _escape_user_tool_tokens(content)
             reasoning = message.get("reasoning_content")
             if can_think and role == "assistant" and reasoning:
                 if not isinstance(reasoning, str):
                     raise ChatRequestError("reasoning_content must be text")
-                if not content.startswith("<think>"):
+                if reasoning.strip() and not content.startswith("<think>"):
                     content = "<think>" + reasoning + "</think>" + content
             try:
                 encoded_content = content.encode("utf-8").hex()
@@ -13315,6 +13459,10 @@ class ReplicaPool:
             "wide_mtp_steps": sum(st.get("wide_mtp_steps", 0) for st in rep_status),
             "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
+            "wide_wcb": any(st["ready"] and st.get("wide_wcb", False) for st in rep_status),
+            "wide_wcb_steps": sum(st.get("wide_wcb_steps", 0) for st in rep_status),
+            "wide_wcb_slots": sum(st.get("wide_wcb_slots", 0) for st in rep_status),
+            "wide_wcb_tokens": sum(st.get("wide_wcb_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
             "prefill_stall_timeout_s": prefill_timeout_s,
             "live_mem_available_mib": live_mem_available_mib,
@@ -15263,14 +15411,31 @@ def _ollama_chat_request(body: dict) -> dict:
         req["max_slice_nums"] = body["max_slice_nums"]
     elif "max_slice_nums" in options:
         req["max_slice_nums"] = options["max_slice_nums"]
-    # Ollama's boolean thinking switch (#290) maps onto the existing architecture-specific
-    # enable_thinking flag. Omitted/null and named levels ("low"/"medium"/"high") keep the
-    # model's default path; any other JSON type is a client error, not a silent drop.
+    # Ollama's thinking switch (#290) maps onto enable_thinking / reasoning_effort.
+    # Omitted/null keeps the model's default path; invalid types or labels fail with 400.
     think = body.get("think")
     if isinstance(think, bool):
         req["enable_thinking"] = think
-    elif think is not None and not isinstance(think, str):
+    elif isinstance(think, str):
+        label = think.strip().lower()
+        if label in _THINKING_EFFORT_OFF:
+            req["enable_thinking"] = False
+        elif label in _THINKING_EFFORT_ON:
+            req["enable_thinking"] = True
+            if label in ("minimal", "low", "medium", "high", "xhigh", "max"):
+                req["reasoning_effort"] = label
+        elif label:
+            raise ChatRequestError(
+                f"Unsupported think value {think!r}; expected boolean or none/off/minimal/low/medium/high/xhigh/max"
+            )
+    elif think is not None:
         raise ChatRequestError("think must be a boolean or a thinking level string")
+    if body.get("enable_thinking") is not None:
+        req["enable_thinking"] = _parse_strict_bool(body["enable_thinking"], "enable_thinking")
+    if body.get("reasoning_effort") is not None:
+        req["reasoning_effort"] = body["reasoning_effort"]
+    elif options.get("reasoning_effort") is not None:
+        req["reasoning_effort"] = options["reasoning_effort"]
     for name in ("temperature", "top_p", "top_k", "min_p", "seed", "stop"):
         if name in options:
             req[name] = options[name]
@@ -15289,7 +15454,7 @@ def _ollama_chat_request(body: dict) -> dict:
     converted = []
     for msg in messages:
         msg = dict(msg)
-        if msg.get("role") == "assistant" and "thinking" in msg:
+        if msg.get("role") == "assistant" and isinstance(msg.get("thinking"), str) and msg["thinking"].strip():
             msg["reasoning_content"] = msg["thinking"]
         if msg.get("role") == "tool" and "tool_name" in msg:
             msg["name"] = msg["tool_name"]
@@ -15317,6 +15482,8 @@ def _ollama_chat_request(body: dict) -> dict:
         for field in ("tool_choice", "parallel_tool_calls"):
             if field in body:
                 req[field] = body[field]
+    elif body.get("tool_choice") is not None:
+        req["tool_choice"] = body["tool_choice"]
     return req
 
 
@@ -15511,7 +15678,9 @@ def _anthropic_chat_request(body: dict) -> dict:
             if calls:
                 msg["tool_calls"] = calls
             if reasoning:
-                msg["reasoning_content"] = "".join(reasoning)
+                joined_reasoning = "".join(reasoning)
+                if joined_reasoning.strip():
+                    msg["reasoning_content"] = joined_reasoning
             messages.append(msg)
         elif parts:
             messages.append({"role": "user", "content": parts})
@@ -15532,12 +15701,12 @@ def _anthropic_chat_request(body: dict) -> dict:
     choice = body.get("tool_choice")
     if choice is not None:
         kind = choice.get("type") if isinstance(choice, dict) else None
-        if kind == "tool" and isinstance(choice.get("name"), str):
-            req["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
+        if kind == "tool" and isinstance(choice.get("name"), str) and choice["name"].strip():
+            req["tool_choice"] = {"type": "function", "function": {"name": choice["name"].strip()}}
         elif kind in ("auto", "any", "none"):
             req["tool_choice"] = {"auto": "auto", "any": "required", "none": "none"}[kind]
         else:
-            raise ChatRequestError("tool_choice.type must be auto, any, tool or none")
+            raise ChatRequestError("tool_choice.type must be auto, any, tool (with nonempty name) or none")
         if choice.get("disable_parallel_tool_use") is True:
             req["parallel_tool_calls"] = False
     req["messages"] = messages
@@ -15706,7 +15875,7 @@ def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]
         "temperature", "top_p", "top_k", "seed",
         "presence_penalty", "frequency_penalty",
         "max_slice_nums", "chat_template_kwargs",
-        "enable_thinking", "reasoning_effort",
+        "enable_thinking", "thinking", "think", "reasoning_effort",
         "parallel_tool_calls", "stop", "stop_token_ids",
         "strict_tool_call_required",
     ):
@@ -15757,9 +15926,11 @@ def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]
 
     def _flush_reasoning(msg: dict[str, Any]) -> None:
         if pending_reasoning:
-            existing = str(msg.get("reasoning_content") or "")
-            msg["reasoning_content"] = existing + "".join(pending_reasoning)
+            joined = "".join(pending_reasoning)
             pending_reasoning.clear()
+            if joined.strip():
+                existing = str(msg.get("reasoning_content") or "")
+                msg["reasoning_content"] = existing + joined
 
     if isinstance(raw_input, str):
         messages.append({"role": "user", "content": raw_input})
@@ -15875,9 +16046,11 @@ def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]
             req["tool_choice"] = raw_choice
         elif isinstance(raw_choice, dict):
             if raw_choice.get("type") == "function":
-                if isinstance(raw_choice.get("name"), str) and raw_choice["name"]:
-                    req["tool_choice"] = {"type": "function", "function": {"name": raw_choice["name"]}}
-                elif isinstance(raw_choice.get("function"), dict) and isinstance(raw_choice["function"].get("name"), str):
+                if isinstance(raw_choice.get("name"), str) and raw_choice["name"].strip():
+                    req["tool_choice"] = {"type": "function", "function": {"name": raw_choice["name"].strip()}}
+                elif (isinstance(raw_choice.get("function"), dict)
+                      and isinstance(raw_choice["function"].get("name"), str)
+                      and raw_choice["function"]["name"].strip()):
                     req["tool_choice"] = raw_choice
                 else:
                     raise ChatRequestError("function tool_choice requires a nonempty name")
@@ -17491,6 +17664,561 @@ def _merge_header_names(base: str, extra: str) -> str:
     return ", ".join(reversed(names.values()))
 
 
+_WEB_UI_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "img-src 'self' data:; frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+}
+
+_BUILTIN_WEB_UI_HTML = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Arcane Engine Web UI</title>
+<style>
+  :root {
+    --bg: #0f131a;
+    --panel: #171d27;
+    --panel-alt: #1f2735;
+    --border: #2c3648;
+    --text: #e6ecf5;
+    --muted: #92a0b6;
+    --accent: #4c9aff;
+    --ok: #36c98e;
+    --warn: #f0b429;
+    --err: #f06565;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 14px 20px;
+    background: var(--panel);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+  .pill {
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--panel-alt);
+    border: 1px solid var(--border);
+    color: var(--muted);
+  }
+  .pill.ok { color: var(--ok); border-color: var(--ok); }
+  .pill.warn { color: var(--warn); border-color: var(--warn); }
+  .pill.err { color: var(--err); border-color: var(--err); }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select, textarea, button {
+    background: var(--panel-alt);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 10px;
+    font: inherit;
+    font-size: 13px;
+  }
+  button { cursor: pointer; }
+  button.primary { background: var(--accent); color: #081220; border-color: var(--accent); font-weight: 600; }
+  button:disabled { opacity: 0.55; cursor: not-allowed; }
+  main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 32px; display: grid; gap: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 12px 14px;
+  }
+  .card h2 {
+    margin: 0 0 8px;
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .stat { font-size: 14px; font-weight: 600; word-break: break-word; }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-word; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; }
+  .chat-log {
+    max-height: 360px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    margin-bottom: 10px;
+  }
+  .msg { padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
+  .msg.user { background: #1e2d44; align-self: flex-end; max-width: 85%; }
+  .msg.assistant { background: var(--panel-alt); align-self: flex-start; max-width: 90%; }
+  .msg .role { font-size: 11px; color: var(--muted); margin-bottom: 2px; font-weight: 600; }
+  .msg .reason { font-size: 12px; color: var(--muted); border-left: 2px solid var(--border); padding-left: 8px; margin-bottom: 6px; }
+  .composer { display: grid; gap: 8px; }
+  textarea { width: 100%; min-height: 76px; resize: vertical; }
+  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
+  .muted { color: var(--muted); font-size: 12px; }
+  .err-banner { color: var(--err); font-size: 12px; min-height: 16px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>Arcane Web UI</span>
+    <span id="status-pill" class="pill">connecting</span>
+  </div>
+  <div class="controls">
+    <input id="api-token" type="password" autocomplete="off" placeholder="Bearer token (if enabled)" aria-label="Bearer token">
+    <button id="btn-apply" type="button">Apply &amp; Refresh</button>
+    <select id="model-select" aria-label="Model"></select>
+  </div>
+</header>
+<main>
+  <div id="err-banner" class="err-banner" role="alert"></div>
+  <section class="grid">
+    <div class="card">
+      <h2>Model &amp; Runtime</h2>
+      <div id="model-stat" class="stat">-</div>
+      <div id="runtime-sub" class="sub">-</div>
+    </div>
+    <div class="card">
+      <h2>Wide WCB Prefill</h2>
+      <div id="wcb-stat" class="stat">-</div>
+      <div id="wcb-sub" class="sub">-</div>
+    </div>
+    <div class="card">
+      <h2>Wide MTP Decode</h2>
+      <div id="mtp-stat" class="stat">-</div>
+      <div id="mtp-sub" class="sub">-</div>
+    </div>
+    <div class="card">
+      <h2>LoRA Adapters</h2>
+      <div id="lora-stat" class="stat">none</div>
+      <div id="lora-sub" class="sub">-</div>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>Active Slots (/slots)</h2>
+    <table>
+      <thead>
+        <tr><th>ID</th><th>Phase</th><th>Processing</th><th>Pos</th><th>Ctx</th><th>Generated</th><th>Model</th></tr>
+      </thead>
+      <tbody id="slots-body">
+        <tr><td colspan="7" class="muted">Waiting for telemetry...</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>Chat (/v1/chat/completions)</h2>
+    <div id="chat-log" class="chat-log"></div>
+    <form id="chat-form" class="composer">
+      <textarea id="prompt-input" placeholder="Send a message (Ctrl+Enter to submit)..."></textarea>
+      <div class="row">
+        <div class="controls">
+          <label class="muted"><input id="chk-stream" type="checkbox" checked> Stream SSE</label>
+          <label class="muted"><input id="chk-think" type="checkbox"> Thinking</label>
+          <span id="chat-meta" class="muted"></span>
+        </div>
+        <div class="controls">
+          <button id="btn-clear" type="button">Clear</button>
+          <button id="btn-stop" type="button" disabled>Stop</button>
+          <button id="btn-send" type="submit" class="primary">Send</button>
+        </div>
+      </div>
+    </form>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+  const el = (id) => document.getElementById(id);
+  const statusPill = el("status-pill");
+  const tokenInput = el("api-token");
+  const modelSelect = el("model-select");
+  const errBanner = el("err-banner");
+  const modelStat = el("model-stat");
+  const runtimeSub = el("runtime-sub");
+  const wcbStat = el("wcb-stat");
+  const wcbSub = el("wcb-sub");
+  const mtpStat = el("mtp-stat");
+  const mtpSub = el("mtp-sub");
+  const loraStat = el("lora-stat");
+  const loraSub = el("lora-sub");
+  const slotsBody = el("slots-body");
+  const chatLog = el("chat-log");
+  const chatForm = el("chat-form");
+  const promptInput = el("prompt-input");
+  const chkStream = el("chk-stream");
+  const chkThink = el("chk-think");
+  const chatMeta = el("chat-meta");
+  const btnSend = el("btn-send");
+  const btnStop = el("btn-stop");
+  const btnClear = el("btn-clear");
+  const btnApply = el("btn-apply");
+
+  let history = [];
+  let activeAbort = null;
+  let activeModel = "";
+
+  try {
+    const saved = sessionStorage.getItem("arcane_ui_token");
+    if (saved) tokenInput.value = saved;
+  } catch (_) {}
+
+  function authHeaders(extra) {
+    const h = Object.assign({}, extra || {});
+    const tok = (tokenInput.value || "").trim();
+    if (tok) h["Authorization"] = "Bearer " + tok;
+    return h;
+  }
+
+  function setError(msg) {
+    errBanner.textContent = msg || "";
+  }
+
+  function setStatus(label, kind) {
+    statusPill.textContent = label;
+    statusPill.className = "pill" + (kind ? " " + kind : "");
+  }
+
+  function formatLora(lora) {
+    if (!Array.isArray(lora) || lora.length === 0) return { head: "none", sub: "0 adapters loaded" };
+    const names = lora.map((item) => {
+      if (item && typeof item === "object") {
+        const sc = (item.scale === undefined || item.scale === null) ? 1.0 : item.scale;
+        return String(item.name || item.path || "adapter") + ":" + String(sc);
+      }
+      return String(item);
+    });
+    return { head: String(lora.length) + " loaded", sub: names.join(", ") };
+  }
+
+  function renderSlots(slots) {
+    slotsBody.replaceChildren();
+    if (!Array.isArray(slots) || slots.length === 0) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 7;
+      td.className = "muted";
+      td.textContent = "No slots reported";
+      tr.appendChild(td);
+      slotsBody.appendChild(tr);
+      return;
+    }
+    for (const s of slots) {
+      const tr = document.createElement("tr");
+      const cols = [
+        s.id,
+        s.phase || (s.is_processing ? "processing" : "idle"),
+        s.is_processing ? "yes" : "no",
+        s.pos ?? 0,
+        s.n_ctx ?? 0,
+        s.generated_tokens ?? 0,
+        s.model || "-",
+      ];
+      for (const val of cols) {
+        const td = document.createElement("td");
+        td.textContent = String(val);
+        tr.appendChild(td);
+      }
+      slotsBody.appendChild(tr);
+    }
+  }
+
+  function renderModels(list, fallback) {
+    const ids = [];
+    if (Array.isArray(list)) {
+      for (const m of list) {
+        if (m && m.id) ids.push(String(m.id));
+      }
+    }
+    if (ids.length === 0 && fallback) ids.push(String(fallback));
+    const prev = modelSelect.value || activeModel;
+    modelSelect.replaceChildren();
+    for (const id of ids) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = id;
+      modelSelect.appendChild(opt);
+    }
+    if (prev && ids.includes(prev)) {
+      modelSelect.value = prev;
+    } else if (ids.length > 0) {
+      modelSelect.value = ids[0];
+    }
+    activeModel = modelSelect.value || "";
+  }
+
+  async function refresh() {
+    try {
+      const hRes = await fetch("/health", { headers: authHeaders() });
+      if (hRes.status === 401) {
+        setStatus("unauthorized", "err");
+        setError("Enter a valid Bearer token and click Apply & Refresh.");
+        return;
+      }
+      const health = await hRes.json();
+      const st = String(health.status || (hRes.ok ? "ready" : "error"));
+      setStatus(st, st === "ready" ? "ok" : st === "degraded" ? "warn" : "err");
+      setError("");
+      modelStat.textContent = String(health.model || "-");
+      runtimeSub.textContent =
+        "arch=" + String(health.arch || "-") +
+        " kv=" + String(health.kv || "-") +
+        " ctx=" + String(health.max_context ?? "-") +
+        " slots=" + String(health.total_slots ?? health.slots ?? "-") +
+        " in_flight=" + String(health.in_flight ?? 0);
+
+      const wcbOn = Boolean(health.wide_wcb);
+      wcbStat.textContent = wcbOn ? "enabled" : "off";
+      wcbSub.textContent =
+        "steps=" + String(health.wide_wcb_steps ?? 0) +
+        " slots=" + String(health.wide_wcb_slots ?? 0) +
+        " tokens=" + String(health.wide_wcb_tokens ?? 0);
+
+      const mtpOn = Boolean(health.wide_mtp);
+      mtpStat.textContent = mtpOn ? "enabled" : "off";
+      mtpSub.textContent =
+        "steps=" + String(health.wide_mtp_steps ?? 0) +
+        " rows=" + String(health.wide_mtp_rows ?? 0) +
+        " tokens=" + String(health.wide_mtp_tokens ?? 0);
+
+      const loraInfo = formatLora(health.lora);
+      loraStat.textContent = loraInfo.head;
+      loraSub.textContent = loraInfo.sub;
+
+      const [sRes, mRes] = await Promise.all([
+        fetch("/slots", { headers: authHeaders() }),
+        fetch("/v1/models", { headers: authHeaders() }),
+      ]);
+      if (sRes.ok) renderSlots(await sRes.json());
+      else if (sRes.status === 401) setError("Token rejected by /slots");
+      if (mRes.ok) {
+        const mDoc = await mRes.json();
+        renderModels(mDoc && mDoc.data, health.model);
+      } else {
+        renderModels([], health.model);
+      }
+    } catch (err) {
+      setStatus("offline", "err");
+      setError("Telemetry error: " + String(err && err.message ? err.message : err));
+    }
+  }
+
+  function appendMessage(role, content, reasoning) {
+    const wrap = document.createElement("div");
+    wrap.className = "msg " + (role === "user" ? "user" : "assistant");
+    const roleEl = document.createElement("div");
+    roleEl.className = "role";
+    roleEl.textContent = role;
+    wrap.appendChild(roleEl);
+    const reasonEl = document.createElement("div");
+    reasonEl.className = "reason";
+    reasonEl.textContent = reasoning || "";
+    reasonEl.hidden = !reasoning;
+    wrap.appendChild(reasonEl);
+    const bodyEl = document.createElement("div");
+    bodyEl.textContent = content || "";
+    wrap.appendChild(bodyEl);
+    chatLog.appendChild(wrap);
+    chatLog.scrollTop = chatLog.scrollHeight;
+    return { wrap, reasonEl, bodyEl };
+  }
+
+  async function sendChat(ev) {
+    ev.preventDefault();
+    const text = (promptInput.value || "").trim();
+    if (!text || activeAbort) return;
+    promptInput.value = "";
+    history.push({ role: "user", content: text });
+    appendMessage("user", text, "");
+    const outNodes = appendMessage("assistant", "", "");
+
+    const payload = {
+      model: modelSelect.value || activeModel || "default",
+      messages: history.slice(),
+      stream: Boolean(chkStream.checked),
+      enable_thinking: Boolean(chkThink.checked),
+    };
+    if (!chkThink.checked) payload.think = false;
+
+    activeAbort = new AbortController();
+    btnSend.disabled = true;
+    btnStop.disabled = false;
+    chatMeta.textContent = "generating...";
+    let accContent = "";
+    let accReason = "";
+
+    try {
+      const res = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(payload),
+        signal: activeAbort.signal,
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        outNodes.bodyEl.textContent = "HTTP " + String(res.status) + ": " + errText;
+        chatMeta.textContent = "error";
+        history.pop();
+        return;
+      }
+      if (!payload.stream) {
+        const doc = await res.json();
+        const msg = doc && doc.choices && doc.choices[0] && doc.choices[0].message;
+        accContent = msg && msg.content ? String(msg.content) : "";
+        accReason = msg && msg.reasoning_content ? String(msg.reasoning_content) : "";
+        outNodes.bodyEl.textContent = accContent;
+        if (accReason) {
+          outNodes.reasonEl.textContent = accReason;
+          outNodes.reasonEl.hidden = false;
+        }
+        history.push({ role: "assistant", content: accContent });
+        chatMeta.textContent = "done";
+        return;
+      }
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const step = await reader.read();
+        if (step.done) break;
+        buf += dec.decode(step.value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, nl).trim();
+          buf = buf.slice(nl + 1);
+          if (!line || line.startsWith(":")) continue;
+          if (!line.startsWith("data:")) continue;
+          const raw = line.slice(5).trim();
+          if (raw === "[DONE]") continue;
+          let chunk;
+          try { chunk = JSON.parse(raw); } catch (_) { continue; }
+          const delta = chunk && chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
+          if (delta) {
+            if (delta.reasoning_content) {
+              accReason += String(delta.reasoning_content);
+              outNodes.reasonEl.textContent = accReason;
+              outNodes.reasonEl.hidden = false;
+            }
+            if (delta.content) {
+              accContent += String(delta.content);
+              outNodes.bodyEl.textContent = accContent;
+            }
+            chatLog.scrollTop = chatLog.scrollHeight;
+          }
+          if (chunk && chunk.timings && typeof chunk.timings.predicted_per_second === "number") {
+            chatMeta.textContent = chunk.timings.predicted_per_second.toFixed(1) + " tok/s";
+          }
+        }
+      }
+      history.push({ role: "assistant", content: accContent });
+      if (chatMeta.textContent === "generating...") chatMeta.textContent = "done";
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        chatMeta.textContent = "stopped";
+      } else {
+        outNodes.bodyEl.textContent = "Request failed: " + String(err && err.message ? err.message : err);
+        chatMeta.textContent = "error";
+        history.pop();
+      }
+    } finally {
+      activeAbort = null;
+      btnSend.disabled = false;
+      btnStop.disabled = true;
+      refresh();
+    }
+  }
+
+  btnApply.addEventListener("click", () => {
+    try {
+      const tok = (tokenInput.value || "").trim();
+      if (tok) sessionStorage.setItem("arcane_ui_token", tok);
+      else sessionStorage.removeItem("arcane_ui_token");
+    } catch (_) {}
+    refresh();
+  });
+  btnClear.addEventListener("click", () => {
+    history = [];
+    chatLog.replaceChildren();
+    chatMeta.textContent = "";
+  });
+  btnStop.addEventListener("click", () => {
+    if (activeAbort) activeAbort.abort();
+  });
+  chatForm.addEventListener("submit", sendChat);
+  promptInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) sendChat(ev);
+  });
+
+  refresh();
+  setInterval(refresh, 3000);
+})();
+</script>
+</body>
+</html>
+"""
+
+_BUILTIN_WEB_UI_BYTES = _BUILTIN_WEB_UI_HTML.encode("utf-8")
+
+
+def _display_host_for_url(host: str) -> str:
+    if host in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _sse_ping_interval_s() -> float:
+    raw = os.environ.get("ARCANE_SSE_PING_INTERVAL_S")
+    if raw is None or not raw.strip():
+        return 15.0
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return 15.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return val
+
+
+def _format_lora_health(eng: Any) -> list[dict[str, Any]]:
+    items = getattr(eng, "lora", None) or ()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict):
+            path_val = str(item.get("path") or item.get("name") or "")
+            name_val = str(item.get("name") or (Path(path_val).name if path_val else "adapter"))
+            out.append({"name": name_val, "scale": float(item.get("scale", 1.0))})
+        elif isinstance(item, str):
+            p, s = _parse_lora_spec(item)
+            out.append({"name": Path(p).name, "scale": s})
+    return out
+
+
 def make_http_handler(
     pool: ReplicaPool,
     tok: Any,
@@ -17553,6 +18281,7 @@ def make_http_handler(
         return ws, bridge
     residency = (_residency() if registry is not None or cors_config is not None or allow_private_network
                  or auth_token else None)
+    effective_exempt_paths = tuple(dict.fromkeys((*auth_exempt_paths, "/ui", "/ui/", "/api/hello")))
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
     eff_video_model_dir = str(Path(video_model_dir).expanduser().resolve()) if video_model_dir else ""
     eff_video_h3_model_dir = str(Path(video_minimax_h3_model_dir).expanduser().resolve()) if video_minimax_h3_model_dir else ""
@@ -17837,11 +18566,51 @@ def make_http_handler(
         def _authorized(self) -> bool:
             """Check the pairing token, if one is configured. Sends the 401 itself."""
             if not auth_token or residency.verify_request(self.path, self.command, self.headers, auth_token,
-                                                          auth_exempt_paths):
+                                                          effective_exempt_paths):
                 return True
             self._json(401, {"error": {"code": "unauthorized", "message": "missing or invalid pairing token"}},
                        {"WWW-Authenticate": "Bearer"})
             return False
+
+        def do_HEAD(self) -> None:
+            path = urlsplit(self.path).path
+            if not self._authorized():
+                return
+            if path in ("/api/hello", "/api/version"):
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Arcane-Version", ARCANE_API_VERSION)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if path in ("/ui", "/ui/"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(_BUILTIN_WEB_UI_BYTES)))
+                for hk, hv in _WEB_UI_SECURITY_HEADERS.items():
+                    self.send_header(hk, hv)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if path == "/health":
+                if registry is not None:
+                    code = 200
+                else:
+                    phealth = pool.health_summary()
+                    ready = phealth.get("ready_replicas")
+                    if ready is None:
+                        ready = int(ReplicaPool._usable(pool.primary))
+                    code = 200 if ready else 503
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Arcane-Version", ARCANE_API_VERSION)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
 
         def _studio_get(self, path: str) -> None:
             if path == "/v1/models":
@@ -18228,6 +18997,13 @@ def make_http_handler(
                 return self._transcription_stream()
             if not self._authorized():
                 return
+            if path in ("/ui", "/ui/"):
+                self._send_body(200, _BUILTIN_WEB_UI_BYTES, "text/html; charset=utf-8", _WEB_UI_SECURITY_HEADERS)
+                return
+            if path == "/api/hello":
+                self._json(200, {"status": "ok", "version": ARCANE_API_VERSION},
+                           {"X-Arcane-Version": ARCANE_API_VERSION})
+                return
             if path in ("/v1/audio/voices", "/audio/voices"):
                 if voice_server and not tts_helper:
                     return self._voice_proxy("/v1/audio/voices")
@@ -18359,6 +19135,7 @@ def make_http_handler(
                     "dflash_spec": primary_eng.dflash_spec,
                     "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
                     "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
+                    "lora": _format_lora_health(primary_eng),
                     **({"native_audio": Path(primary_eng.audio).name} if getattr(primary_eng, "audio", "") else {}),
                     **({"native_tts": Path(primary_eng.tts).name} if getattr(primary_eng, "tts", "") else {}),
                     **({"native_token2wav": Path(primary_eng.token2wav).name} if getattr(primary_eng, "token2wav", "") else {}),
@@ -19237,13 +20014,14 @@ def make_http_handler(
             ollama = path in ("/api/chat", "/api/show", "/api/generate")
             ollama_generate = path == "/api/generate"
             anthropic = path == "/v1/messages"
+            anthropic_count = path == "/v1/messages/count_tokens"
             responses = path == "/v1/responses"
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
             speech = path in ("/v1/audio/speech", "/audio/speech")
             checkpoint = path == "/v1/sessions/checkpoints"
             tokenize_ep = path == "/tokenize"
             apply_template_ep = path == "/apply-template"
-            if not (ollama or anthropic or responses or transcription or speech or checkpoint
+            if not (ollama or anthropic or anthropic_count or responses or transcription or speech or checkpoint
                     or tokenize_ep or apply_template_ep
                     or path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
@@ -19254,7 +20032,7 @@ def make_http_handler(
                 return self._voice_proxy("/v1/audio/transcriptions", _VOICE_TRANSCRIPTION_BODY_BYTES)
 
             def error_body(message: str, kind: str = "invalid_request_error") -> dict:
-                if anthropic:
+                if anthropic or anthropic_count:
                     return {"type": "error", "error": {"type": kind, "message": message}}
                 return {"error": message if ollama else {"message": message, "type": kind}}
 
@@ -19354,6 +20132,64 @@ def make_http_handler(
                     else:
                         self._json(200, {"tokens": [int(t) for t in ids]}, route_hdrs)
                     return
+                if anthropic_count:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Count-tokens request exceeds 4 MiB"))
+                        return
+                    cnt_body = {**req, "max_tokens": req.get("max_tokens") if req.get("max_tokens") is not None else 1}
+                    norm_cnt = _anthropic_chat_request(cnt_body)
+                    cnt_msgs = _strip_empty_assistant_reasoning(norm_cnt.get("messages", []))
+                    _validate_chat_image_count(cnt_msgs)
+                    tok_use = tok
+                    eng_use = primary_eng
+                    arch_use = primary_eng.arch if primary_eng is not None else "llama"
+                    tpl_use = chat_template
+                    dialect_use = active_dialect
+                    mname_use = model_name
+                    framing_use = active_framing
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        if ent_t.pool is None or ent_t.tok is None:
+                            self._json(503, error_body("Requested model is not loaded", "api_error"), route_hdrs)
+                            return
+                        tok_use = ent_t.tok
+                        eng_use = ent_t.pool.primary.engine
+                        mname_use = ent_t.spec.id
+                        arch_use = eng_use.arch or "llama"
+                        tpl_use = ent_t.chat_template or resolve_chat_template(ent_t.spec.model_path, arch_use)[0]
+                        dialect_use = ent_t.active_dialect or (detect_tool_dialect(tpl_use, arch_use)
+                                                               if tool_dialect == "auto" else tool_dialect)
+                    if dialect_use not in ("none", "off"):
+                        tp_cnt = ToolPrompt(dialect_use, tpl_use)
+                        cnt_msgs = tp_cnt.prepare(norm_cnt, cnt_msgs, arch=arch_use,
+                                                  native=bool(getattr(eng_use, "native_text_chat", "")))
+                    else:
+                        _precheck_tools(norm_cnt, cnt_msgs)
+                        tp_cnt = None
+                        if norm_cnt.get("tools"):
+                            tools_txt = json.dumps(norm_cnt["tools"], ensure_ascii=False)
+                            cnt_msgs = [{"role": "system", "content": tools_txt}, *cnt_msgs]
+                    en_think = _resolve_thinking(arch_use, norm_cnt, mname_use)
+                    if getattr(eng_use, "native_text_chat", ""):
+                        cpu_helper = getattr(tok_use, "cpu_helper", None)
+                        chat_opts = {"helper": cpu_helper} if cpu_helper is not None else {}
+                        if eng_use.native_text_chat == "muse-glimmer":
+                            chat_opts["effort"] = _resolve_reasoning_effort(norm_cnt, muse=True)
+                        ids, _ = eng_use.encode_native_text_chat(cnt_msgs, en_think, **chat_opts)
+                    else:
+                        segs, _, _ = format_chat_segments(
+                            arch_use, cnt_msgs, mname_use, enable_thinking=en_think,
+                            reasoning_effort=norm_cnt.get("reasoning_effort"),
+                            qwen35_chat_framing=framing_use or "preserve",
+                        )
+                        if tp_cnt is not None:
+                            segs = tp_cnt.segments(segs)
+                        ids = encode_chat_segments(tok_use, segs, worker=eng_use, framing=framing_use)
+                    self._json(200, {"input_tokens": len(ids)}, route_hdrs)
+                    return
                 if apply_template_ep:
                     if length > 4 * 1024 * 1024:
                         self._json(413, error_body("Apply-template request exceeds 4 MiB"))
@@ -19446,6 +20282,11 @@ def make_http_handler(
                     )
                 if ollama or anthropic or responses:
                     want_logprobs, top_logprobs_n = False, 0
+                    return_progress = False
+                else:
+                    return_progress = _parse_strict_bool(req.get("return_progress", False), "return_progress")
+                if path != "/v1/completions":
+                    _validate_chat_image_count(req.get("messages"))
                 json_cmd = _parse_structured_output(req, ollama, anthropic)
                 if json_cmd is not None:
                     if registry is None:
@@ -19544,6 +20385,8 @@ def make_http_handler(
                     messages = req.get("messages", [])
                     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
                         raise ChatRequestError("messages must be a list of message objects")
+                    messages = _strip_empty_assistant_reasoning(messages)
+                    _validate_chat_image_count(messages)
                     muse_segments = primary_eng.arch == "muse-glimmer" and _needs_muse_segments(req, messages)
                     # All replicas serve the same model and template. Validate tool
                     # history before counting this request against a replica.
@@ -19870,6 +20713,10 @@ def make_http_handler(
                 created = int(time.time())
 
                 cached_tokens: int | None = 0
+                write_lock = threading.Lock()
+                last_sse_write = time.monotonic()
+                stream_started = False
+                sse_emit_progress_cb: Callable[[], None] | None = None
 
                 def note_prefill(restored: int | None) -> None:
                     nonlocal cached_tokens, phase
@@ -19878,6 +20725,32 @@ def make_http_handler(
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
                     if session_id:
                         extra_hdrs["X-Arcane-Prefix-Restored"] = str(cached_tokens or 0)
+                    if sse_emit_progress_cb is not None:
+                        sse_emit_progress_cb()
+
+                def prompt_progress_obj() -> dict[str, Any]:
+                    total_n = len(prompt_ids)
+                    cache_n = int(cached_tokens or 0)
+                    processed_n = max(0, total_n - cache_n)
+                    if clock.prefill_end is not None and clock.gen_start is not None and clock.prefill_end >= clock.gen_start:
+                        time_ms = round((clock.prefill_end - clock.gen_start) / 1_000_000.0, 4)
+                    elif clock.gen_start is not None:
+                        time_ms = round(max(0, time.perf_counter_ns() - clock.gen_start) / 1_000_000.0, 4)
+                    else:
+                        time_ms = 0.0
+                    receipt = observer.receipt if observer is not None else None
+                    if receipt is not None:
+                        fed_words = receipt[0].split()
+                        if len(fed_words) >= 4 and fed_words[:2] == [b"@@FED", str(total_n).encode()]:
+                            w_ns = _worker_ns(fed_words[3])
+                            if w_ns > 0:
+                                time_ms = round(w_ns / 1_000_000.0, 4)
+                    return {
+                        "total": total_n,
+                        "cache": cache_n,
+                        "processed": processed_n,
+                        "time_ms": time_ms,
+                    }
 
                 observer = _PrefillObserver(note_prefill)
                 client = getattr(self, "connection", None)
@@ -20017,8 +20890,6 @@ def make_http_handler(
 
                 if stream:
                     # Keep the status open until the first flush. J, S, F or G2 can still reject the request.
-                    stream_started = False
-
                     def start_stream() -> None:
                         nonlocal stream_started
                         if stream_started:
@@ -20068,11 +20939,46 @@ def make_http_handler(
                         sse_suf = b',"finish_reason":null}]}\n\n'
 
                     def _flush_frames() -> None:
-                        start_stream()
-                        if frame_buf:
-                            self.wfile.write(b"".join(frame_buf))
+                        nonlocal last_sse_write
+                        with write_lock:
+                            start_stream()
+                            if frame_buf:
+                                self.wfile.write(b"".join(frame_buf))
+                                self.wfile.flush()
+                                frame_buf.clear()
+                                last_sse_write = time.monotonic()
+
+                    def _write_sse_raw(raw_bytes: bytes) -> None:
+                        nonlocal last_sse_write
+                        with write_lock:
+                            if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                                return
+                            start_stream()
+                            self.wfile.write(raw_bytes)
                             self.wfile.flush()
-                            frame_buf.clear()
+                            last_sse_write = time.monotonic()
+
+                    if return_progress and not ollama and anth is None and resp_stream is None:
+                        def _emit_prompt_progress_sse() -> None:
+                            pp_ev = {
+                                "id": cid,
+                                "object": "chat.completion.chunk" if is_chat else "text_completion",
+                                "created": created,
+                                "model": model_name,
+                                "choices": (
+                                    [{"index": 0, "delta": {}, "finish_reason": None}]
+                                    if is_chat
+                                    else [{"index": 0, "text": "", "finish_reason": None}]
+                                ),
+                                "prompt_progress": prompt_progress_obj(),
+                            }
+                            try:
+                                _write_sse_raw(f"data: {json.dumps(pp_ev)}\n\n".encode("utf-8"))
+                            except OSError:
+                                self.close_connection = True
+                                cancel_ev.set()
+
+                        sse_emit_progress_cb = _emit_prompt_progress_sse
 
                     def _emit_tool_delta(delta: dict) -> None:
                         if anth is not None:
@@ -20157,7 +21063,44 @@ def make_http_handler(
                         emit_bytes(tok.piece_bytes(tid))
 
                     try:
-                        gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
+                        ping_interval = _sse_ping_interval_s() if (not ollama) else 0.0
+                        stop_ping = threading.Event()
+                        ping_thread: threading.Thread | None = None
+                        if ping_interval > 0.0:
+                            def _sse_ping_loop() -> None:
+                                nonlocal last_sse_write
+                                while not stop_ping.is_set():
+                                    remaining = ping_interval - (time.monotonic() - last_sse_write)
+                                    if remaining > 0.0:
+                                        if stop_ping.wait(remaining):
+                                            return
+                                        continue
+                                    with write_lock:
+                                        if stop_ping.is_set():
+                                            return
+                                        if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                                            return
+                                        if (time.monotonic() - last_sse_write) < ping_interval:
+                                            continue
+                                        try:
+                                            start_stream()
+                                            self.wfile.write(b": ping\n\n")
+                                            self.wfile.flush()
+                                            last_sse_write = time.monotonic()
+                                        except OSError:
+                                            self.close_connection = True
+                                            cancel_ev.set()
+                                            return
+
+                            ping_thread = threading.Thread(target=_sse_ping_loop, name="sse-ping", daemon=True)
+                            ping_thread.start()
+                        try:
+                            gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
+                        finally:
+                            stop_ping.set()
+                            if ping_thread is not None:
+                                ping_thread.join(timeout=1.0)
+                            sse_emit_progress_cb = None
                         emit_piece(utf8_dec.flush())
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
@@ -20210,6 +21153,8 @@ def make_http_handler(
                                 stream_warning = f"{stream_warning}; {lp_warn}" if stream_warning else lp_warn
                         if include_usage:
                             end_ev["usage"] = usage_obj
+                        if return_progress:
+                            end_ev["prompt_progress"] = prompt_progress_obj()
                         lt = llama_timings(gen_n)
                         if is_chat and vision_meta_obj:
                             end_ev["vision_meta"] = vision_meta_obj
@@ -20307,10 +21252,13 @@ def make_http_handler(
                         elif started_in_think:
                             idx = full_text.find("</think>")
                             if idx != -1:
-                                msg["reasoning_content"] = full_text[:idx]
+                                rc_part = full_text[:idx]
+                                if rc_part:
+                                    msg["reasoning_content"] = rc_part
                                 msg["content"] = full_text[idx + len("</think>"):].lstrip("\n")
                             else:
-                                msg["reasoning_content"] = full_text
+                                if full_text:
+                                    msg["reasoning_content"] = full_text
                                 msg["content"] = ""
                         elif json_cmd is None:
                             msg["content"] = _strip_leading_close_think(full_text)
@@ -20368,6 +21316,8 @@ def make_http_handler(
                             vt = vision_timings_obj()
                             if vt:
                                 chat_resp["timings"].update(vt)
+                        if return_progress:
+                            chat_resp["prompt_progress"] = prompt_progress_obj()
                         self._json(200, chat_resp, extra_headers=extra_hdrs)
                     else:
                         comp_choice: dict[str, Any] = {
@@ -20377,7 +21327,7 @@ def make_http_handler(
                         }
                         if want_logprobs:
                             comp_choice["logprobs"] = _resolve_logprobs_payload()
-                        self._json(200, {
+                        comp_resp: dict[str, Any] = {
                             "id": cid,
                             "object": "text_completion",
                             "created": created,
@@ -20385,7 +21335,10 @@ def make_http_handler(
                             "choices": [comp_choice],
                             "usage": usage_obj,
                             "timings": llama_timings(gen_n),
-                        }, extra_headers=extra_hdrs)
+                        }
+                        if return_progress:
+                            comp_resp["prompt_progress"] = prompt_progress_obj()
+                        self._json(200, comp_resp, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
                 error = error_body(str(exc))
                 if isinstance(exc, UnsupportedInput) and not (ollama or anthropic):
@@ -20707,6 +21660,8 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
         _check_startup(stop)
         names = ", ".join(f"{e.spec.id}={e.state}" for e in registry.entries.values())
         print(f"[universal_server] Ready: studio ({names}) on http://{args.host}:{listener.server_address[1]}",
+              file=sys.stderr, flush=True)
+        print(f"[universal_server] Web UI: http://{_display_host_for_url(args.host)}:{listener.server_address[1]}/ui",
               file=sys.stderr, flush=True)
         srv = listener
         if not stop.is_set():
@@ -21077,6 +22032,11 @@ def main(argv: list[str] | None = None) -> int:
             f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
             f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
             f"on http://{args.host}:{args.port}",
+            file=sys.stderr,
+            flush=True,
+        )
+        print(
+            f"[universal_server] Web UI: http://{_display_host_for_url(args.host)}:{listener.server_address[1]}/ui",
             file=sys.stderr,
             flush=True,
         )
