@@ -74,6 +74,17 @@ _IGPU_NAME_RE = re.compile(
     re.I,
 )
 _BMG_KEYS = frozenset({"b70", "b60", "b50", "b580", "b570"})
+_OPENCL_VENDORS_REG_KEY = r"SOFTWARE\Khronos\OpenCL\Vendors"
+AMD_OPENCL_PAL_BUG_DRIVER = "3661.0"
+AMD_OPENCL_PAL_CANARY_SUBGROUP_SIZE = 32
+AMD_OPENCL_PAL_CANARY_EXPECTED_SUM = 528
+AMD_OPENCL_PAL_CANARY_BROKEN_SUM = 136
+_AMD_OPENCL_PAL_REMEDIATION = (
+    "(a) Avoid cl_khr_subgroups (sub_group_reduce_add(1..32) returns 136 instead of 528) "
+    "and use pure OpenCL 1.2 wave32 LDS reduction; "
+    "(b) reuse/loan a single cl_command_queue per context to avoid the 10.5x 2-queue PAL cliff; "
+    "(c) use lazy-grow scratch to avoid the ~64.8 MiB PAL fast-pool cliff under high VRAM pressure."
+)
 
 
 def _check(
@@ -1226,6 +1237,312 @@ def _check_win11_wddm_commit_budget(
     )
 
 
+def _read_windows_amd_opencl_pal_info(rep: Any) -> list[dict[str, Any]]:
+    """Passively inspect Windows OpenCL ICD registry and AMD display adapters without loading DLLs."""
+    entries: list[dict[str, Any]] = []
+    if sys.platform != "win32":
+        return entries
+    sys_root = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    sys32 = sys_root / "System32"
+    try:
+        import winreg
+    except ImportError:
+        winreg = None  # type: ignore[assignment]
+
+    if winreg is not None:
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _OPENCL_VENDORS_REG_KEY) as vendors:
+                idx = 0
+                while idx < 64:
+                    try:
+                        val_name, val_data, _ = winreg.EnumValue(vendors, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    if "amdocl" not in val_name.lower():
+                        continue
+                    dll_path = Path(val_name)
+                    if not dll_path.is_absolute():
+                        dll_path = sys32 / val_name
+                    ver = _win_file_version(dll_path) if dll_path.is_file() else None
+                    entries.append({
+                        "platform": "AMD Accelerated Parallel Processing",
+                        "vendor": "0x1002",
+                        "icd_dll": str(dll_path),
+                        "icd_disabled": bool(val_data),
+                        "driver_version": ver or "",
+                        "os": "windows",
+                        "source": "registry_opencl_vendors",
+                    })
+        except OSError:
+            pass
+
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _DISPLAY_CLASS_REG_KEY) as root:
+                idx = 0
+                while idx < 64:
+                    try:
+                        sub_name = winreg.EnumKey(root, idx)
+                    except OSError:
+                        break
+                    idx += 1
+                    if not sub_name.isdecimal():
+                        continue
+                    try:
+                        with winreg.OpenKey(root, sub_name) as sub:
+                            match_id = ""
+                            try:
+                                match_id = str(winreg.QueryValueEx(sub, "MatchingDeviceId")[0])
+                            except OSError:
+                                pass
+                            if "ven_1002" not in match_id.lower():
+                                continue
+
+                            def _reg_str(name: str) -> str | None:
+                                try:
+                                    val = winreg.QueryValueEx(sub, name)[0]
+                                    return str(val) if val is not None else None
+                                except OSError:
+                                    return None
+
+                            ocl_dll = _reg_str("OpenCLDriverName")
+                            ocl_ver = _win_file_version(Path(ocl_dll)) if ocl_dll else None
+                            entries.append({
+                                "platform": "AMD Accelerated Parallel Processing",
+                                "vendor": "0x1002",
+                                "device": _reg_str("DriverDesc") or "",
+                                "matching_device_id": match_id,
+                                "driver_version": ocl_ver or _reg_str("DriverVersion") or "",
+                                "adapter_driver_version": _reg_str("DriverVersion"),
+                                "icd_dll": ocl_dll,
+                                "os": "windows",
+                                "source": "registry_display_class",
+                            })
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    for g in getattr(rep, "gpus", ()) or ():
+        vendor = str(getattr(g, "vendor", "")).lower()
+        name = str(getattr(g, "name", ""))
+        if vendor == "0x1002" or "radeon" in name.lower() or re.search(r"\bamd\b", name, re.I):
+            entries.append({
+                "platform": "AMD Accelerated Parallel Processing",
+                "vendor": vendor or "0x1002",
+                "device": name,
+                "driver_version": "",
+                "os": "windows",
+                "source": "doctor_report_gpus",
+            })
+    return entries
+
+
+def _is_amd_opencl_entry(entry: dict[str, Any]) -> bool:
+    text = " ".join(
+        str(entry.get(k) or "")
+        for k in ("platform", "name", "vendor", "device", "icd_dll", "driver_version", "version")
+    ).lower()
+    return bool(
+        "1002" in text
+        or "radeon" in text
+        or "amdocl" in text
+        or "amd-app" in text
+        or "amd accelerated" in text
+        or re.search(r"\bamd\b", text)
+        or "gfx1" in text
+        or entry.get("pal") is True
+    )
+
+
+def _matches_pal_3661_driver(entry: dict[str, Any]) -> bool:
+    ver = " ".join(
+        str(entry.get(k) or "")
+        for k in ("driver_version", "version", "runtime", "platform", "name")
+    )
+    if AMD_OPENCL_PAL_BUG_DRIVER not in ver:
+        return False
+    os_hint = str(entry.get("os") or "").strip().lower()
+    if os_hint and "win" not in os_hint and "pal" not in ver.lower():
+        return False
+    return _is_amd_opencl_entry(entry) or ("pal" in ver.lower())
+
+
+def _check_opencl_pal_canary(
+    rep: Any,
+    is_windows: bool,
+    opencl_pal_probe: Callable[[], dict[str, Any] | list[dict[str, Any]] | None] | None,
+) -> dict[str, Any]:
+    base_details: dict[str, Any] = {
+        "driver_match": AMD_OPENCL_PAL_BUG_DRIVER,
+        "canary_subgroup_size": AMD_OPENCL_PAL_CANARY_SUBGROUP_SIZE,
+        "expected_canary_sum": AMD_OPENCL_PAL_CANARY_EXPECTED_SUM,
+        "broken_half_wave_sum": AMD_OPENCL_PAL_CANARY_BROKEN_SUM,
+        "mitigations": {
+            "subgroup_reduce": "Avoid cl_khr_subgroups; use pure OpenCL 1.2 wave32 LDS reduction.",
+            "command_queue": "Reuse/loan a single cl_command_queue per context (avoids 10.5x 2-queue PAL cliff).",
+            "scratch_pool": "Use lazy-grow scratch (avoids ~64.8 MiB PAL fast-pool cliff under high VRAM pressure).",
+        },
+    }
+    if opencl_pal_probe is None:
+        if not is_windows:
+            return _check(
+                "amd_opencl_pal_subgroup_canary",
+                "skip",
+                "Windows AMD OpenCL PAL 3661.0 canary check skipped on non-Windows OS.",
+                "",
+                base_details,
+            )
+        if sys.platform != "win32":
+            return _check(
+                "amd_opencl_pal_subgroup_canary",
+                "skip",
+                "Windows OpenCL ICD registry inspection unavailable outside native win32.",
+                "",
+                base_details,
+            )
+        entries = _read_windows_amd_opencl_pal_info(rep)
+    else:
+        raw = opencl_pal_probe()
+        if raw is None:
+            return _check(
+                "amd_opencl_pal_subgroup_canary",
+                "skip",
+                "AMD OpenCL PAL canary check skipped (empty probe result).",
+                "",
+                base_details,
+            )
+        if isinstance(raw, dict) and raw.get("skipped"):
+            return _check(
+                "amd_opencl_pal_subgroup_canary",
+                "skip",
+                f"AMD OpenCL PAL canary check skipped ({raw.get('reason') or 'unavailable'}).",
+                "",
+                {**base_details, **raw},
+            )
+        if isinstance(raw, list):
+            entries = [dict(x) for x in raw if isinstance(x, dict)]
+        elif isinstance(raw, dict):
+            entries = []
+            for key in ("platforms", "drivers", "devices"):
+                seq = raw.get(key)
+                if isinstance(seq, list):
+                    entries.extend(dict(x) for x in seq if isinstance(x, dict))
+            if not entries and any(
+                k in raw
+                for k in (
+                    "platform",
+                    "name",
+                    "vendor",
+                    "driver_version",
+                    "version",
+                    "device",
+                    "observed_sum",
+                    "canary_sum",
+                    "pal",
+                )
+            ):
+                entries = [dict(raw)]
+            elif any(k in raw for k in ("observed_sum", "canary_sum")) and entries:
+                for item in entries:
+                    if "observed_sum" not in item and "canary_sum" not in item:
+                        if "observed_sum" in raw:
+                            item["observed_sum"] = raw["observed_sum"]
+                        if "canary_sum" in raw:
+                            item["canary_sum"] = raw["canary_sum"]
+                        if "subgroup_size" in raw and "subgroup_size" not in item:
+                            item["subgroup_size"] = raw["subgroup_size"]
+        else:
+            entries = []
+
+    if not entries:
+        return _check(
+            "amd_opencl_pal_subgroup_canary",
+            "skip",
+            "No Windows AMD OpenCL PAL platform detected.",
+            "",
+            {**base_details, "platforms": []},
+        )
+
+    matched_3661 = [e for e in entries if _matches_pal_3661_driver(e)]
+    canary_failures: list[dict[str, Any]] = []
+    canary_passes: list[dict[str, Any]] = []
+    for e in entries:
+        raw_obs = e["observed_sum"] if "observed_sum" in e else e.get("canary_sum")
+        if raw_obs is None:
+            continue
+        sg_size = int(e.get("subgroup_size") or AMD_OPENCL_PAL_CANARY_SUBGROUP_SIZE)
+        expected = float(
+            e["expected_sum"]
+            if e.get("expected_sum") is not None
+            else (sg_size * (sg_size + 1) / 2.0)
+        )
+        try:
+            observed = float(raw_obs)
+        except (TypeError, ValueError):
+            canary_failures.append({"subgroup_size": sg_size, "observed_sum": raw_obs, "expected_sum": expected})
+            continue
+        rec = {"subgroup_size": sg_size, "observed_sum": observed, "expected_sum": expected}
+        if not math.isfinite(observed) or observed != expected:
+            canary_failures.append(rec)
+        else:
+            canary_passes.append(rec)
+
+    details = {
+        **base_details,
+        "matched_3661_pal": bool(matched_3661),
+        "matched_entries": matched_3661,
+        "canary_failures": canary_failures,
+        "canary_passes": canary_passes,
+        "platforms": entries,
+    }
+
+    if matched_3661 or canary_failures:
+        reasons: list[str] = []
+        if matched_3661:
+            vers = sorted({str(e.get("driver_version") or e.get("version") or AMD_OPENCL_PAL_BUG_DRIVER) for e in matched_3661})
+            reasons.append(f"detected Windows AMD OpenCL PAL driver {', '.join(vers)}")
+        if canary_failures:
+            first = canary_failures[0]
+            obs_s = first["observed_sum"]
+            exp_s = first["expected_sum"]
+            obs_disp = int(obs_s) if isinstance(obs_s, float) and obs_s.is_integer() else obs_s
+            exp_disp = int(exp_s) if isinstance(exp_s, float) and exp_s.is_integer() else exp_s
+            reasons.append(
+                f"sub_group_reduce_add(1..{first['subgroup_size']}) canary returned {obs_disp} (expected {exp_disp})"
+            )
+        return _check(
+            "amd_opencl_pal_subgroup_canary",
+            "warn",
+            (
+                f"AMD OpenCL PAL canary warning ({'; '.join(reasons)}): "
+                "half-wave sub_group_reduce_add(1..32)==136 vs 528 bug -> avoid cl_khr_subgroups and use pure "
+                "OpenCL 1.2 wave32 LDS reduction; 10.5x 2-queue PAL cliff -> reuse/loan a single cl_command_queue "
+                "per context; ~64.8 MiB PAL fast-pool cliff under high VRAM pressure -> use lazy-grow scratch."
+            ),
+            _AMD_OPENCL_PAL_REMEDIATION,
+            details,
+        )
+
+    amd_entries = [e for e in entries if _is_amd_opencl_entry(e)]
+    if amd_entries or canary_passes:
+        return _check(
+            "amd_opencl_pal_subgroup_canary",
+            "pass",
+            "AMD OpenCL platform(s) present with no PAL 3661.0 driver match and no subgroup canary failure.",
+            "",
+            details,
+        )
+
+    return _check(
+        "amd_opencl_pal_subgroup_canary",
+        "skip",
+        "No Windows AMD OpenCL PAL platform detected.",
+        "",
+        details,
+    )
+
+
 def evaluate_doctor_v2_checks(
     rep: Any,
     *,
@@ -1237,6 +1554,7 @@ def evaluate_doctor_v2_checks(
     whea_probe: Callable[[], dict[str, Any] | None] | None = None,
     aspm_probe: Callable[[], dict[str, Any] | None] | None = None,
     commit_probe: Callable[[], dict[str, int | str | None] | None] | None = None,
+    opencl_pal_probe: Callable[[], dict[str, Any] | list[dict[str, Any]] | None] | None = None,
     vram_mb: float | None = None,
     vmm_reserved_va_mb: float = 0.0,
     hpc_budget_mb: float = DEFAULT_HPC_BUDGET_MB,
@@ -1266,6 +1584,7 @@ def evaluate_doctor_v2_checks(
             vmm_reserved_va_mb=vmm_reserved_va_mb,
             hpc_budget_mb=hpc_budget_mb,
         ),
+        _check_opencl_pal_canary(rep, win, opencl_pal_probe),
     ]
 
 

@@ -344,6 +344,42 @@ static void test_conformance_evaluators(void) {
           "batch invariance rejects num_batches < 2");
 }
 
+static void test_subgroup_reduce_canary(void) {
+    const float qnan = ikc_bits_to_f32(UINT32_C(0x7FC00001));
+    const float pos_inf = ikc_bits_to_f32(UINT32_C(0x7F800000));
+    ikc_conformance_result_t r;
+
+    check(ikc_expected_subgroup_canary_sum(0u) == 0.0f, "canary expected sum N=0");
+    check(ikc_expected_subgroup_canary_sum(16u) == 136.0f, "canary expected sum N=16");
+    check(ikc_expected_subgroup_canary_sum(32u) == 528.0f, "canary expected sum N=32");
+    check(ikc_expected_subgroup_canary_sum(64u) == 2080.0f, "canary expected sum N=64");
+
+    check(ikc_eval_subgroup_reduce_canary_f32(32u, 528.0f, &r) == IKC_OK &&
+          r.passed == 1 && r.count == 1u && r.max_abs == 0.0 && r.max_ulp == 0u,
+          "subgroup canary wave32 528 PASS");
+    check(ikc_eval_subgroup_reduce_canary_f32(32u, 136.0f, &r) == IKC_ERR_MISMATCH &&
+          r.passed == 0 && r.mismatch_count == 1u && r.first_bad_idx == 0u &&
+          r.max_abs == 392.0,
+          "subgroup canary wave32 half-wave 136 FAIL");
+    check(ikc_eval_subgroup_reduce_canary_f32(16u, 136.0f, &r) == IKC_OK &&
+          r.passed == 1 && r.max_abs == 0.0,
+          "subgroup canary wave16 136 PASS");
+    check(ikc_eval_subgroup_reduce_canary_f32(64u, 2080.0f, &r) == IKC_OK &&
+          r.passed == 1 && r.max_abs == 0.0,
+          "subgroup canary wave64 2080 PASS");
+    check(ikc_eval_subgroup_reduce_canary_f32(32u, qnan, &r) == IKC_ERR_NONFINITE &&
+          r.passed == 0 && r.nonfinite_count == 1u && r.first_bad_idx == 0u,
+          "subgroup canary NaN FAIL");
+    check(ikc_eval_subgroup_reduce_canary_f32(32u, pos_inf, &r) == IKC_ERR_NONFINITE &&
+          r.passed == 0 && r.nonfinite_count == 1u,
+          "subgroup canary +Inf FAIL");
+    check(ikc_eval_subgroup_reduce_canary_f32(0u, 0.0f, &r) == IKC_ERR_INVALID_ARG &&
+          r.passed == 0,
+          "subgroup canary size 0 FAIL");
+    check(ikc_eval_subgroup_reduce_canary_f32(32u, 528.0f, NULL) == IKC_ERR_NULL,
+          "subgroup canary NULL out FAIL");
+}
+
 int main(void) {
     test_version_and_status();
     test_ieee_and_fma();
@@ -351,6 +387,7 @@ int main(void) {
     test_bf16_exhaustive_and_rne();
     test_tensor_and_layout_descriptors();
     test_conformance_evaluators();
+    test_subgroup_reduce_canary();
     printf("ikc_selftest: checks=%d fails=%d host_only=%d no_fma=%d\n",
            g_checks, g_fails, IKC_CONFIG_HOST_ONLY, IKC_CONFIG_NO_FMA);
     return g_fails ? 1 : 0;

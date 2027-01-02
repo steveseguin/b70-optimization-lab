@@ -370,6 +370,38 @@ static inline ikc_status_t ikc_eval_batch_invariance_f32(
     return IKC_OK;
 }
 
+/*
+ * Expected arithmetic-series sum 1 + 2 + ... + N = N*(N+1)/2 for a subgroup of
+ * width N (e.g., 136.0f for wave16, 528.0f for wave32, 2080.0f for wave64).
+ * Returns 0.0f when subgroup_size == 0.
+ */
+static inline float ikc_expected_subgroup_canary_sum(uint32_t subgroup_size) {
+    const uint64_t n = (uint64_t)subgroup_size;
+    const uint64_t sum = (n * (n + UINT64_C(1))) / UINT64_C(2);
+    return (float)sum;
+}
+
+/*
+ * Subgroup reduction canary evaluator.
+ *
+ * Why this canary exists:
+ *   Catches half-wave subgroup reduction bugs where get_sub_group_size() == 32
+ *   reports wave32 execution while sub_group_reduce_add(1..32) sums only lanes
+ *   0..15 (producing 136.0f instead of 528.0f). Observed live on Windows OpenCL
+ *   driver 3661.0 (PAL,LC) on RDNA4 gfx1200 hardware.
+ */
+static inline ikc_status_t ikc_eval_subgroup_reduce_canary_f32(
+    uint32_t subgroup_size, float observed_sum, ikc_conformance_result_t *out) {
+    float expected;
+    if (!out) return IKC_ERR_NULL;
+    if (subgroup_size == 0u) {
+        *out = ikc_conformance_result_init(IKC_ORACLE_EXACT);
+        return IKC_ERR_INVALID_ARG;
+    }
+    expected = ikc_expected_subgroup_canary_sum(subgroup_size);
+    return ikc_eval_f32_exact(&observed_sum, &expected, 1u, 0u, out);
+}
+
 #ifdef __cplusplus
 }
 #endif

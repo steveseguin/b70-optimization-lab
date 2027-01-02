@@ -135,6 +135,18 @@ class TestIkcV2C99Sdk(unittest.TestCase):
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     self.assertIn("fails=0", proc.stdout)
 
+    def test_subgroup_reduce_canary_api_and_selftest_coverage(self):
+        conformance_h = (REF_DIR / "ikc_conformance.h").read_text(encoding="utf-8")
+        selftest_c = (REF_DIR / "ikc_selftest.c").read_text(encoding="utf-8")
+        self.assertIn("ikc_expected_subgroup_canary_sum", conformance_h)
+        self.assertIn("ikc_eval_subgroup_reduce_canary_f32", conformance_h)
+        self.assertIn("528.0f", conformance_h)
+        self.assertIn("136.0f", conformance_h)
+        self.assertIn("3661.0 (PAL,LC)", conformance_h)
+        self.assertIn("gfx1200", conformance_h)
+        self.assertIn("test_subgroup_reduce_canary", selftest_c)
+        self.assertIn("2080.0f", selftest_c)
+
 
 class TestIkcSarifAndBadge(unittest.TestCase):
     def assert_valid_sarif(self, doc, expected_levels=None, allow_empty=False):

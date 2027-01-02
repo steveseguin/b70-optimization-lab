@@ -1,0 +1,135 @@
+name: PR Hygiene
+
+on:
+  pull_request:
+
+concurrency:
+  group: pr-hygiene-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Validate changed PR files (zero-PII receipts, JSON/YAML syntax)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 -B - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          base_ref = os.environ.get("BASE_REF", "main")
+          diff_args = ["git", "diff", "--name-only", "-z", "--diff-filter=ACMR", f"origin/{base_ref}...HEAD"]
+          res = subprocess.run(diff_args, capture_output=True)
+          if res.returncode != 0:
+              res = subprocess.run(["git", "diff", "--name-only", "-z", "--diff-filter=ACMR", "HEAD~1...HEAD"], capture_output=True)
+          if res.returncode != 0:
+              print("WARNING: could not compute PR diff; skipping changed-file checks")
+              sys.exit(0)
+
+          changed = [Path(p) for p in res.stdout.decode("utf-8", errors="replace").split("\0") if p]
+          print(f"Checking {len(changed)} changed file(s)")
+
+          pii_patterns = [
+              ("POSIX_HOME_PATH", re.compile(r"(?<![A-Za-z0-9_])/(?:home|Users)/(?!<REDACTED_HOME>|<user>|user\b)[^/\"'\s<>|:,;)\]}]+")),
+              ("WINDOWS_HOME_PATH", re.compile(r"(?i)[A-Z]:(?:\\\\|\\|/)+Users(?:\\\\|\\|/)+(?!<REDACTED_HOME>|<user>|user\b)[^\\/\"'\s<>|:,;)\]}]+")),
+              ("EMAIL", re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")),
+              ("BEARER_TOKEN", re.compile(r"(?i)\bBearer\s+(?!<REDACTED_TOKEN>)[A-Za-z0-9._~+/=-]{8,}")),
+              ("HF_TOKEN", re.compile(r"\bhf_[A-Za-z0-9]{8,}\b")),
+              ("API_KEY_SK", re.compile(r"\bsk-(?:proj-|ant-|live-|test-)?[A-Za-z0-9_-]{8,}\b")),
+              ("GITHUB_TOKEN", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{12,}\b")),
+              ("AWS_KEY", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+          ]
+
+          errors = []
+          yaml_files = []
+          spv_files = []
+
+          for path in changed:
+              if not path.is_file():
+                  continue
+              suffix = path.suffix.lower()
+              if suffix == ".json":
+                  try:
+                      json.loads(path.read_text(encoding="utf-8"))
+                  except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                      errors.append(f"Invalid JSON in {path.as_posix()}: {exc}")
+              elif suffix in (".yml", ".yaml"):
+                  yaml_files.append(path)
+              elif suffix == ".spv":
+                  spv_files.append(path.as_posix())
+
+              if path.parts and path.parts[0] == "results" and suffix in (".json", ".md"):
+                  try:
+                      text = path.read_text(encoding="utf-8", errors="replace")
+                  except OSError as exc:
+                      errors.append(f"Could not read {path.as_posix()}: {exc}")
+                      continue
+                  for label, regex in pii_patterns:
+                      if regex.search(text):
+                          errors.append(f"Potential PII ({label}) in {path.as_posix()}")
+
+          if yaml_files:
+              try:
+                  import yaml
+              except ImportError:
+                  subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "pyyaml"], check=True)
+                  import yaml
+              for ypath in yaml_files:
+                  try:
+                      list(yaml.safe_load_all(ypath.read_text(encoding="utf-8")))
+                  except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+                      errors.append(f"Invalid YAML in {ypath.as_posix()}: {exc}")
+
+          spv_list_file = Path(os.environ["RUNNER_TEMP"]) / "changed_spv.txt"
+          spv_list_file.write_text("\n".join(spv_files), encoding="utf-8")
+
+          for err in errors:
+              print(f"ERROR: {err}", file=sys.stderr)
+          if errors:
+              sys.exit(2)
+          print(f"Changed-file hygiene OK (json/yaml checked, spv_count={len(spv_files)})")
+          PY
+
+      - name: Audit changed SPIR-V binaries
+        id: audit_spv
+        run: |
+          SPV_LIST="$RUNNER_TEMP/changed_spv.txt"
+          if [[ -s "$SPV_LIST" ]]; then
+            echo "has_spv=true" >> "$GITHUB_OUTPUT"
+            mapfile -t SPV_FILES < "$SPV_LIST"
+            python3 -B tools/audit_xe2_pack.py --sarif "$RUNNER_TEMP/xe2-spv-audit.sarif" "${SPV_FILES[@]}"
+          else
+            echo "has_spv=false" >> "$GITHUB_OUTPUT"
+            echo "No changed .spv files in PR."
+          fi
+
+      - name: Upload Xe2 SPIR-V SARIF artifact
+        if: always() && steps.audit_spv.outputs.has_spv == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: xe2-spv-audit-sarif
+          retention-days: 14
+          if-no-files-found: ignore
+          path: ${{ runner.temp }}/xe2-spv-audit.sarif
+
+      - name: Capability matrix and Linux-guard parity check
+        run: python3 -B -m unittest arcane/tests/test_capability_matrix.py

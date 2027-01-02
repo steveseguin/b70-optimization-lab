@@ -105,6 +105,7 @@ class TestDoctorV2Checks(unittest.TestCase):
         "win11_pcie_aspm_ac",
         "neo_cache_dir",
         "win11_wddm_commit_budget",
+        "amd_opencl_pal_subgroup_canary",
     }
 
     def test_neo_runtime_version(self):
@@ -452,6 +453,85 @@ class TestDoctorV2Checks(unittest.TestCase):
         self.assertEqual(c_fail["status"], "fail")
         self.assertEqual(c_fail["details"]["deficit_mb"], 500)
         self.assertIn("NVMe pagefile", c_fail["remediation"])
+
+    def test_amd_opencl_pal_subgroup_canary(self):
+        rep = _dummy_report()
+
+        c_linux_skip = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(rep, environ={}, is_windows=False)
+        )["amd_opencl_pal_subgroup_canary"]
+        self.assertEqual(c_linux_skip["status"], "skip")
+
+        c_empty_skip = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                opencl_pal_probe=lambda: [],
+            )
+        )["amd_opencl_pal_subgroup_canary"]
+        self.assertEqual(c_empty_skip["status"], "skip")
+
+        c_3661_warn = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                opencl_pal_probe=lambda: [
+                    {
+                        "platform": "AMD Accelerated Parallel Processing",
+                        "driver_version": "3661.0 (PAL,LC)",
+                        "device": "gfx1200",
+                    }
+                ],
+            )
+        )["amd_opencl_pal_subgroup_canary"]
+        self.assertEqual(c_3661_warn["status"], "warn")
+        self.assertTrue(c_3661_warn["details"]["matched_3661_pal"])
+        for needle in (
+            "sub_group_reduce_add(1..32)",
+            "136",
+            "528",
+            "cl_khr_subgroups",
+            "LDS",
+            "10.5x",
+            "cl_command_queue",
+            "64.8 MiB",
+            "lazy-grow scratch",
+        ):
+            self.assertIn(needle, c_3661_warn["summary"] + " " + c_3661_warn["remediation"])
+
+        c_canary_fail = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                opencl_pal_probe=lambda: {
+                    "platforms": [{"platform": "OpenCL GPU", "driver_version": "9999.0"}],
+                    "subgroup_size": 32,
+                    "observed_sum": 136,
+                },
+            )
+        )["amd_opencl_pal_subgroup_canary"]
+        self.assertEqual(c_canary_fail["status"], "warn")
+        self.assertEqual(len(c_canary_fail["details"]["canary_failures"]), 1)
+        self.assertIn("136", c_canary_fail["summary"])
+        self.assertIn("528", c_canary_fail["summary"])
+
+        c_pass = _checks_by_id(
+            doctor.evaluate_doctor_v2_checks(
+                rep,
+                environ={},
+                is_windows=True,
+                opencl_pal_probe=lambda: {
+                    "platform": "AMD Accelerated Parallel Processing",
+                    "driver_version": "3670.0 (PAL,LC)",
+                    "subgroup_size": 32,
+                    "canary_sum": 528,
+                },
+            )
+        )["amd_opencl_pal_subgroup_canary"]
+        self.assertEqual(c_pass["status"], "pass")
 
     def test_doctor_json_v2_schema_and_backward_compat(self):
         rep = _dummy_report()

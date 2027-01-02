@@ -1,0 +1,53 @@
+name: Fast CPU CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: fast-cpu-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  cpu-checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: IKC core lint and C99 selftest
+        run: |
+          python3 -B tools/ikc/lint_core.py
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -pedantic -DIKC_HOST_ONLY -DIKC_NO_FMA -ffp-contract=off spec/ikc/reference/ikc_selftest.c -o /tmp/ikc_selftest -lm
+          /tmp/ikc_selftest
+
+      - name: Xe2 pack and SPIR-V auditor self-test
+        run: python3 -B tools/audit_xe2_pack.py --self-test
+
+      - name: Contributor kit zero-PII self-test
+        run: bash tools/contrib_kit.sh --self-test
+
+      - name: Fast pure-CPU unit suite
+        env:
+          PYTHONPATH: arcane/serve:cli
+        run: |
+          python3 -B -m unittest \
+            arcane/tests/test_audit_xe2_pack.py \
+            arcane/tests/test_ikc_v2_sdk_and_sarif.py \
+            arcane/tests/test_gguf_security_preflight.py \
+            arcane/tests/test_api_conformance_2027.py \
+            arcane/tests/test_wcb_batch_prefill.py \
+            arcane/tests/test_llama_server_dropin.py \
+            arcane/tests/test_capability_matrix.py \
+            cli/test_doctor_v2_and_fit.py \
+            cli/test_ui_security_and_lora_cli.py

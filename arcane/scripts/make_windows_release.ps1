@@ -5,10 +5,12 @@
 param(
     [string]$BuildDir,
     [string]$OutDir,
-    [string]$Version = 'v2.11-universal',
+    [string]$Version = 'v2.12-universal',
     [string]$Brand = 'arcane',
     [ValidateSet('', 'bmg_g31', 'bmg_g21', 'spir64', 'xe_lpg')]
     [string]$GpuTarget = '',
+    [string]$EmbedPythonZip = '',
+    [string]$EmbedPythonSha256 = '',
     [switch]$VerifyBarePath
 )
 $ErrorActionPreference = 'Stop'
@@ -79,6 +81,26 @@ function Assert-NonEmptyFile([string]$Path, [string]$Label) {
 
 function Get-Sha256Hex([string]$Path) {
     return (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant()
+}
+
+if ($EmbedPythonSha256 -and !$EmbedPythonZip) {
+    throw '-EmbedPythonSha256 requires -EmbedPythonZip'
+}
+$embedZipItem = $null
+$embedZipSha = ''
+if ($EmbedPythonZip) {
+    $embedZipFull = (Resolve-Path -LiteralPath $EmbedPythonZip).Path
+    $embedZipItem = Assert-NonEmptyFile $embedZipFull 'embeddable Python ZIP (-EmbedPythonZip)'
+    $embedZipSha = Get-Sha256Hex $embedZipItem.FullName
+    if ($EmbedPythonSha256) {
+        $expectedEmbedSha = $EmbedPythonSha256.Trim().ToLowerInvariant()
+        if ($expectedEmbedSha -notmatch '^[0-9a-f]{64}$') {
+            throw "Invalid -EmbedPythonSha256 value '$EmbedPythonSha256' (expected 64 hex chars)"
+        }
+        if ($embedZipSha -ne $expectedEmbedSha) {
+            throw "Embeddable Python ZIP SHA-256 mismatch for $($embedZipItem.Name): expected $expectedEmbedSha, got $embedZipSha"
+        }
+    }
 }
 
 # 1. Validate Windows binaries.
@@ -164,6 +186,12 @@ Redistributable Intel oneAPI DPC++/C++ Compiler & Unified Runtime libraries dist
 the Intel Simplified Software License (Version October 2022) for zero-oneAPI Windows x64 execution on $gpuLabel (target $GpuTarget, runtime layout $oneApiMode).
 "@ -replace "`r`n", "`n"
 
+$pythonModeNote = if ($embedZipItem) {
+    "Bundled Windows embeddable Python (``python\python.exe``); no system Python required."
+} else {
+    "Uses system Python 3.10+ on ``PATH`` (or re-package with ``-EmbedPythonZip`` for zero-Python execution). ``bin\arcane.exe`` CLI works without Python."
+}
+
 $readmeText = @"
 # Arcane $Version — Portable Windows x64 Runtime ($gpuLabel)
 
@@ -176,15 +204,63 @@ Self-contained zero-oneAPI Windows 11 x64 bundle ($oneApiMode).
    ``````powershell
    .\bin\arcane.exe --help
    ``````
-3. Launch the OpenAI / Anthropic / Codex Responses / Realtime Omni HTTP server:
+3. Launch the OpenAI / Anthropic / Codex Responses / Realtime Omni HTTP server and offline ``/ui``:
    ``````powershell
-   python -B .\serve\universal_server.py --engine .\bin\arcane.exe --model C:\path\to\model.gguf --port 8001
+   .\arcane-serve.cmd --model C:\path\to\model.gguf --port 8001
    ``````
+   (Direct Python equivalent: ``python -I -B .\serve\universal_server.py --engine-bin .\bin\arcane.exe --model C:\path\to\model.gguf --port 8001``)
 
+- **Python runtime:** $pythonModeNote
 - **Precision contract:** ``--kv f16 --mode lossless`` is the default. ``--mode balanced`` and ``--mode speed`` are opt-in.
-- **Included serve modules (9/9 Linux v2.11 parity):** ``universal_server.py``, ``audio_helper_server.py``, ``tts_helper_server.py``, ``host_ram.py``, ``residency.py``, ``ws_stdlib.py``, ``realtime_bridge.py``, ``vision_shm_ring.py``, ``omni_vision_policy.py``.
+- **Included serve modules (9/9 Linux v2.12 parity):** ``universal_server.py``, ``audio_helper_server.py``, ``tts_helper_server.py``, ``host_ram.py``, ``residency.py``, ``ws_stdlib.py``, ``realtime_bridge.py``, ``vision_shm_ring.py``, ``omni_vision_policy.py``.
 - **Integrity:** verify ``SHA256SUMS.txt`` and ``manifest.json``.
 "@ -replace "`r`n", "`n"
+
+$arcaneServeCmdText = (@'
+@echo off
+setlocal EnableExtensions
+
+set "ARCANE_ROOT=%~dp0"
+set "ARCANE_SERVE=%ARCANE_ROOT%serve\universal_server.py"
+if not exist "%ARCANE_SERVE%" (
+  >&2 echo [arcane-serve] ERROR: Missing server entrypoint: "%ARCANE_SERVE%"
+  exit /b 2
+)
+
+set "ARCANE_ENGINE=%ARCANE_ROOT%bin\arcane.exe"
+if not exist "%ARCANE_ENGINE%" if exist "%ARCANE_ROOT%arcane.exe" set "ARCANE_ENGINE=%ARCANE_ROOT%arcane.exe"
+
+if exist "%ARCANE_ROOT%python\python.exe" goto :use_bundled
+
+where python >nul 2>nul
+if errorlevel 1 goto :check_py
+call python -I -B -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+if not errorlevel 1 goto :use_python
+
+:check_py
+where py >nul 2>nul
+if errorlevel 1 goto :no_python
+call py -3 -I -B -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)" >nul 2>nul
+if not errorlevel 1 goto :use_py
+
+:no_python
+>&2 echo [arcane-serve] No Python 3.10+ interpreter found.
+>&2 echo   arcane.exe CLI works without Python: "%ARCANE_ENGINE%" --help
+>&2 echo   For HTTP /ui ^& /v1/models, install Python 3.10+ or use the embeddable-Python ZIP.
+exit /b 2
+
+:use_bundled
+"%ARCANE_ROOT%python\python.exe" -I -B "%ARCANE_SERVE%" --engine-bin "%ARCANE_ENGINE%" %*
+exit /b %ERRORLEVEL%
+
+:use_python
+python -I -B "%ARCANE_SERVE%" --engine-bin "%ARCANE_ENGINE%" %*
+exit /b %ERRORLEVEL%
+
+:use_py
+py -3 -I -B "%ARCANE_SERVE%" --engine-bin "%ARCANE_ENGINE%" %*
+exit /b %ERRORLEVEL%
+'@ -replace "`r?`n", "`r`n") + "`r`n"
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 $sha256Alg = [System.Security.Cryptography.SHA256]::Create()
@@ -222,6 +298,8 @@ function Add-BytesEntry([string]$Rel, [byte[]]$Raw) {
     $entryByRel[$Rel] = $rec
 }
 
+$embedStageDir = $null
+try {
 Add-FileEntry 'bin/arcane.exe' $arcaneExe
 Add-FileEntry 'bin/arcane_tokenizer.exe' $tokExe
 foreach ($dll in ($dllItems | Sort-Object Name)) {
@@ -238,7 +316,74 @@ foreach ($m in $serveModules) {
 foreach ($ex in $exampleFiles) {
     Add-FileEntry $ex.rel $ex.item
 }
+Add-BytesEntry 'arcane-serve.cmd' ($utf8NoBom.GetBytes($arcaneServeCmdText))
 Add-BytesEntry 'README.md' ($utf8NoBom.GetBytes($readmeText))
+
+# Optional bundled Windows embeddable Python under python/.
+$pythonBundled = $false
+$pythonRuntimeMeta = $null
+$embedFileCount = 0
+[int64]$embedTotalBytes = 0
+if ($embedZipItem) {
+    $embedStageDir = Join-Path $env:TEMP ("arcane-embed-py-" + [Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $embedStageDir -Force | Out-Null
+    $embedStageRoot = [System.IO.Path]::GetFullPath($embedStageDir)
+    if (!$embedStageRoot.EndsWith('\')) { $embedStageRoot += '\' }
+
+    $seenEmbedRels = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $embedArchive = [System.IO.Compression.ZipFile]::OpenRead($embedZipItem.FullName)
+    try {
+        foreach ($ze in $embedArchive.Entries) {
+            $rawName = $ze.FullName -replace '\\', '/'
+            if ([string]::IsNullOrEmpty($rawName) -or $rawName.EndsWith('/')) { continue }
+            if ($rawName.StartsWith('/') -or $rawName -match '^[A-Za-z]:') {
+                throw "Unsafe absolute path in -EmbedPythonZip: $($ze.FullName)"
+            }
+            $segments = $rawName.Split('/')
+            if ($segments -contains '..' -or $segments -contains '.' -or $segments -contains '') {
+                throw "Unsafe path segment in -EmbedPythonZip: $($ze.FullName)"
+            }
+            if (!$seenEmbedRels.Add($rawName)) {
+                throw "Duplicate entry in -EmbedPythonZip: $rawName"
+            }
+            $destPath = [System.IO.Path]::GetFullPath((Join-Path $embedStageRoot ($rawName -replace '/', '\')))
+            if (!$destPath.StartsWith($embedStageRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Path traversal detected in -EmbedPythonZip: $($ze.FullName)"
+            }
+            $destParent = Split-Path -Parent $destPath
+            if ($destParent -and !(Test-Path -LiteralPath $destParent)) {
+                New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+            }
+            $inStream = $ze.Open()
+            try {
+                $outStream = [System.IO.File]::Open($destPath, [System.IO.FileMode]::CreateNew)
+                try { $inStream.CopyTo($outStream) }
+                finally { $outStream.Dispose() }
+            } finally {
+                $inStream.Dispose()
+            }
+            $item = Get-Item -LiteralPath $destPath
+            Add-FileEntry ("python/" + $rawName) $item
+            $embedFileCount++
+            $embedTotalBytes += [int64]$item.Length
+        }
+    } finally {
+        $embedArchive.Dispose()
+    }
+
+    if (!$entryByRel.ContainsKey('python/python.exe') -or $entryByRel['python/python.exe'].bytes -le 0) {
+        throw "Extracted -EmbedPythonZip is missing non-empty top-level python.exe: $($embedZipItem.FullName)"
+    }
+    $pythonBundled = $true
+    $pythonRuntimeMeta = [ordered]@{
+        path          = 'python/python.exe'
+        source_zip    = $embedZipItem.Name
+        source_bytes  = [int64]$embedZipItem.Length
+        source_sha256 = $embedZipSha
+        files         = $embedFileCount
+        total_bytes   = $embedTotalBytes
+    }
+}
 
 function Make-Finfo([string]$Rel) {
     $e = $entryByRel[$Rel]
@@ -280,7 +425,8 @@ $manifestObj = [ordered]@{
     realtime_bridge      = $true
     vision_shm_ring      = $true
     omni_vision_policy   = $true
-    python_deps          = 'none (Python 3 stdlib only)'
+    python_bundled       = $pythonBundled
+    python_deps          = if ($pythonBundled) { 'bundled Windows embeddable Python 3 (stdlib only; zero system Python required)' } else { 'none (Python 3 stdlib only)' }
     binaries             = [ordered]@{
         engine           = Make-Finfo 'bin/arcane.exe'
         arcane           = Make-Finfo 'bin/arcane.exe'
@@ -288,7 +434,11 @@ $manifestObj = [ordered]@{
     }
     runtime_dlls         = $dllMap
     server               = $serverMap
+    launcher             = Make-Finfo 'arcane-serve.cmd'
     bundle_readme        = Make-Finfo 'README.md'
+}
+if ($pythonRuntimeMeta) {
+    $manifestObj['python_runtime'] = $pythonRuntimeMeta
 }
 
 $manifestJson = (($manifestObj | ConvertTo-Json -Depth 8) -replace "`r`n", "`n") + "`n"
@@ -341,7 +491,12 @@ $outSums = ("{0}  {1}`n{2}  manifest.json`n" -f $zipSha, "$pkg.zip", $manifestSh
 [System.IO.File]::WriteAllBytes((Join-Path $outFull 'SHA256SUMS.txt'), $utf8NoBom.GetBytes($outSums))
 
 $zipInfo = Get-Item -LiteralPath $zipPath
-Write-Host ("Packaged {0} ({1:N1} MiB, {2} bytes, sha256={3}, runtime={4})" -f $zipInfo.FullName, ($zipInfo.Length / 1MB), $zipInfo.Length, $zipSha, $oneApiMode)
+Write-Host ("Packaged {0} ({1:N1} MiB, {2} bytes, sha256={3}, runtime={4}, python_bundled={5})" -f $zipInfo.FullName, ($zipInfo.Length / 1MB), $zipInfo.Length, $zipSha, $oneApiMode, $pythonBundled)
+} finally {
+    if ($embedStageDir -and (Test-Path -LiteralPath $embedStageDir)) {
+        Remove-Item -Recurse -Force -LiteralPath $embedStageDir -ErrorAction SilentlyContinue
+    }
+}
 
 if ($VerifyBarePath) {
     $tmpVerify = Join-Path $env:TEMP ("arcane-win-verify-" + [Guid]::NewGuid().ToString('N'))
@@ -368,32 +523,48 @@ if ($VerifyBarePath) {
         }
         Write-Host "Verified $checked file SHA-256 digests from extracted archive"
 
+        $barePath = "$env:SystemRoot\System32;$env:SystemRoot"
+
+        function Invoke-BarePath([string]$FileName, [string]$Arguments, [string]$WorkingDir, [int]$TimeoutMs = 30000) {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $FileName
+            $psi.Arguments = $Arguments
+            $psi.WorkingDirectory = $WorkingDir
+            $psi.UseShellExecute = $false
+            $psi.RedirectStandardOutput = $true
+            $psi.RedirectStandardError = $true
+            $psi.EnvironmentVariables['PATH'] = $barePath
+            foreach ($dropKey in @('PYTHONPATH', 'PYTHONHOME', 'VIRTUAL_ENV')) {
+                if ($psi.EnvironmentVariables.ContainsKey($dropKey)) {
+                    $psi.EnvironmentVariables.Remove($dropKey)
+                }
+            }
+            $proc = [System.Diagnostics.Process]::Start($psi)
+            $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+            $stderrTask = $proc.StandardError.ReadToEndAsync()
+            if (!$proc.WaitForExit($TimeoutMs)) {
+                try { $proc.Kill() } catch {}
+                throw "Timed out under bare Windows PATH: $FileName $Arguments"
+            }
+            $proc.WaitForExit()
+            return [PSCustomObject]@{
+                ExitCode = $proc.ExitCode
+                Stdout   = $stdoutTask.Result
+                Stderr   = $stderrTask.Result
+            }
+        }
+
         # Verify bin\arcane.exe --help runs cleanly with ONLY C:\Windows\System32;C:\Windows on PATH (zero oneAPI!).
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = Join-Path $root 'bin\arcane.exe'
-        $psi.Arguments = '--help'
-        $psi.WorkingDirectory = Join-Path $root 'bin'
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        $stdout = $proc.StandardOutput.ReadToEnd()
-        $stderr = $proc.StandardError.ReadToEnd()
-        if (!$proc.WaitForExit(30000)) {
-            try { $proc.Kill() } catch {}
-            throw 'Extracted arcane.exe --help timed out under bare Windows PATH'
+        $engRes = Invoke-BarePath (Join-Path $root 'bin\arcane.exe') '--help' (Join-Path $root 'bin')
+        if ($engRes.ExitCode -ne 0) {
+            throw "Extracted arcane.exe --help failed under bare PATH (rc=$($engRes.ExitCode)): $($engRes.Stderr)"
         }
-        if ($proc.ExitCode -ne 0) {
-            throw "Extracted arcane.exe --help failed under bare PATH (rc=$($proc.ExitCode)): $stderr"
-        }
-        $firstLine = ($stdout -split "`r?`n")[0]
+        $firstLine = ($engRes.Stdout -split "`r?`n")[0]
         Write-Host "Bare-PATH smoke PASS (rc=0): $firstLine"
 
         # Verify all 9 serve/*.py modules parse & import cleanly under isolated python -I -B.
-        $py = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($py) {
-            $serveCheck = @"
+        $verifyServePy = Join-Path $tmpVerify 'verify_serve.py'
+        $serveCheck = @'
 import ast, importlib, sys
 from pathlib import Path
 sdir = Path(sys.argv[1])
@@ -405,11 +576,34 @@ for m in mods:
 sys.path.insert(0, str(sdir))
 for m in mods:
     importlib.import_module(m)
-print(f'Verified {len(mods)}/9 serve modules under python -I -B')
-"@
-            & $py.Source -I -B -c $serveCheck (Join-Path $root 'serve')
-            if ($LASTEXITCODE -ne 0) {
-                throw "Serve module import check failed under python -I -B ($LASTEXITCODE)"
+print(f'Verified {len(mods)}/9 serve modules under python -I -B ({sys.executable})')
+'@ -replace "`r`n", "`n"
+        [System.IO.File]::WriteAllBytes($verifyServePy, $utf8NoBom.GetBytes($serveCheck))
+
+        $bundledPyExe = Join-Path $root 'python\python.exe'
+        $serveDirExtracted = Join-Path $root 'serve'
+        if (Test-Path -LiteralPath $bundledPyExe -PathType Leaf) {
+            # Strict bare PATH: ZERO system Python, ZERO oneAPI!
+            $impRes = Invoke-BarePath $bundledPyExe ('-I -B "{0}" "{1}"' -f $verifyServePy, $serveDirExtracted) $root 60000
+            if ($impRes.ExitCode -ne 0) {
+                throw "Bundled python serve module import check failed under bare PATH (rc=$($impRes.ExitCode)): $($impRes.Stderr)"
+            }
+            Write-Host ($impRes.Stdout.Trim() + ' [BARE-PATH]')
+
+            $launcherCmd = Join-Path $root 'arcane-serve.cmd'
+            $cmdExe = Join-Path $env:SystemRoot 'System32\cmd.exe'
+            $helpRes = Invoke-BarePath $cmdExe ('/d /c ""{0}" --help"' -f $launcherCmd) $root 30000
+            if ($helpRes.ExitCode -ne 0 -or $helpRes.Stdout -notmatch '--engine-bin') {
+                throw "Bundled arcane-serve.cmd --help failed under bare PATH (rc=$($helpRes.ExitCode)): $($helpRes.Stdout)`n$($helpRes.Stderr)"
+            }
+            Write-Host 'Bare-PATH arcane-serve.cmd --help PASS (rc=0, bundled python\python.exe)'
+        } else {
+            $py = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($py) {
+                & $py.Source -I -B $verifyServePy $serveDirExtracted
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Serve module import check failed under python -I -B ($LASTEXITCODE)"
+                }
             }
         }
     } finally {
