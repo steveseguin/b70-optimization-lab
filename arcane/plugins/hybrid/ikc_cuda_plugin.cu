@@ -52,6 +52,8 @@
 #include "arcane_backend_abi.h"
 #include "ikc_q8_0_planar.h"
 #include "ikc_q4_k_common.h"
+#include "ikc_q6_k_common.h"
+#include "ikc_transformer_common.h"
 
 #include <cuda_runtime.h>
 #include <pthread.h>
@@ -77,6 +79,7 @@
                        ARCANE_CAP_STAGE_FORWARD | ARCANE_CAP_BF16 | ARCANE_CAP_FP16)
 #define IKC_CUDA_LAYOUTS (ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0) | \
                           ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q4_K_PACKED) | \
+                          ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_Q6_K_PACKED) | \
                           ARCANE_IKC_LAYOUT_BIT(ARCANE_IKC_LAYOUT_ROW_MAJOR))
 
 typedef struct RefIkcWeightManifest {
@@ -103,14 +106,15 @@ typedef struct Object {
     uint64_t vram_total;
     cudaStream_t stream;
     cudaEvent_t event;
-    void *scratch;     /* OBJ_STAGE: device FP32 ping-pong scratch */
+    void *scratch;     /* OBJ_STAGE: device FP32 scratch */
     uint64_t scratch_elems;
+    void *norms_dev;   /* OBJ_STAGE mode 1: [2*n_layers*hidden] device FP32 norms */
     ArcStageDesc desc;
     LayerPacked *layers;
     uint32_t layer_count;
     ArcKvPool pool;
     uint32_t seed;
-    uint32_t layout;
+    uint32_t layout, mode;
     int recorded;
     struct Object *next;
 } Object;
@@ -173,6 +177,7 @@ static Object *lookup(uint64_t id, enum ObjKind kind) {
 static int valid_host_range(const void *ptr, uint64_t n) {
     const Object *o;
     uintptr_t p = (uintptr_t)ptr;
+    int at_pin_end = 0;
     if (!ptr || !n || n > UINTPTR_MAX - p) return 0;
     for (o = g_objects; o; o = o->next) {
         uintptr_t base, end;
@@ -181,8 +186,11 @@ static int valid_host_range(const void *ptr, uint64_t n) {
         end = base + o->bytes;
         if (p >= base && p < end) return n <= end - p;
         if (p < base && p + n > base) return 0;
+        /* Defer pin-end rejection until all pins are checked so adjacent
+         * zero-gap pins resolve p in the second pin in any list order. */
+        if (p == end) at_pin_end = 1;
     }
-    return 1;
+    return !at_pin_end;
 }
 
 /* Drop the token once, but report the first failed release so the host
@@ -204,6 +212,7 @@ static cudaError_t free_object(Object *o) {
             free(o->layers);
         }
         if (o->scratch) release(cudaFree(o->scratch));
+        if (o->norms_dev) release(cudaFree(o->norms_dev));
     } else if (o->kind == OBJ_PIN) {
         if (o->data) release(cudaFreeHost(o->data));
     } else {
@@ -289,9 +298,9 @@ static __device__ __forceinline__ float ikc_fp16_bits_to_f32(uint16_t h) {
  * accumulation: y = sum_k (scale[n, k/32] * qs[n, k]) * x[r, k]. */
 static __global__ void ikc_q8_0_planar_gemv_f32_kernel(
     const uint8_t *__restrict__ packed, const float *__restrict__ x,
-    float *__restrict__ y, int N, int K) {
+    float *__restrict__ y, int N, int K, uint32_t row_offset) {
     const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    const int r = (int)blockIdx.y;
+    const int r = (int)(row_offset + blockIdx.y);
     const int blocks_per_row = K >> 5;
     if (n >= N) return;
     const uint8_t *q_row = packed + (size_t)n * (size_t)K;
@@ -319,9 +328,9 @@ static __global__ void ikc_q8_0_planar_gemv_f32_kernel(
  * agree bit-for-bit on non-FMA FP32 operations. */
 static __global__ void ikc_q4_k_forward(
     const uint8_t *__restrict__ packed, const float *__restrict__ x,
-    float *__restrict__ y, int N, int K) {
+    float *__restrict__ y, int N, int K, uint32_t row_offset) {
     const int n = (int)(blockIdx.x * blockDim.x + threadIdx.x);
-    const int r = (int)blockIdx.y;
+    const int r = (int)(row_offset + blockIdx.y);
     if (n >= N) return;
     const uint32_t blocks_per_row = (uint32_t)K / IKC_Q4_K_BLOCK_ELEMS;
     const uint8_t *row_w = packed + (size_t)n * blocks_per_row * IKC_Q4_K_BLOCK_BYTES;
@@ -355,6 +364,214 @@ static __global__ void ikc_q4_k_forward(
         }
     }
     y[(size_t)r * (size_t)N + (size_t)n] = acc;
+}
+
+/* Q6_K (block_q6_K, 210 bytes per 256 columns): non-FMA sequential k-ascending
+ * FP32 matvec, one thread per output y[row_offset + blockIdx.y][n]. */
+static __global__ void ikc_q6_k_matvec(
+    const uint8_t *__restrict__ packed, const float *__restrict__ x,
+    float *__restrict__ y, int N, int K, uint32_t row_offset) {
+    const uint32_t n = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t r = row_offset + blockIdx.y;
+    const uint32_t blocks_per_row = (uint32_t)K / IKC_Q6_K_BLOCK_ELEMS;
+    if (n >= (uint32_t)N) return;
+    const uint8_t *row_w = packed + (size_t)n * blocks_per_row * IKC_Q6_K_BLOCK_BYTES;
+    const float *x_row = x + (size_t)r * (size_t)K;
+    float acc = 0.0f;
+    for (uint32_t sb = 0; sb < blocks_per_row; ++sb) {
+        const uint8_t *blk = row_w + sb * IKC_Q6_K_BLOCK_BYTES;
+        const uint16_t dh = (uint16_t)((uint16_t)blk[208] | ((uint16_t)blk[209] << 8));
+        const float d = ikc_fp16_bits_to_f32(dh);
+        const uint8_t *qh = blk + 128u;
+        const int8_t *sc = (const int8_t *)(blk + 192u);
+        for (uint32_t j = 0; j < 256u; ++j) {
+            uint32_t half_blk = (j >> 7u);
+            uint32_t sub = (j >> 5u) & 3u;
+            uint32_t l = j & 31u;
+            uint32_t is = l >> 4u;
+            uint32_t ql_idx = 64u * half_blk + ((sub & 1u) ? (l + 32u) : l);
+            uint32_t q6, sc_idx;
+            int q, scale;
+            float w;
+            if (sub == 0u) {
+                q6 = ((uint32_t)blk[ql_idx] & 15u) | ((((uint32_t)qh[32u * half_blk + l]) >> 0u) & 3u) << 4u;
+                sc_idx = 8u * half_blk + is + 0u;
+            } else if (sub == 1u) {
+                q6 = ((uint32_t)blk[ql_idx] & 15u) | ((((uint32_t)qh[32u * half_blk + l]) >> 2u) & 3u) << 4u;
+                sc_idx = 8u * half_blk + is + 2u;
+            } else if (sub == 2u) {
+                q6 = ((uint32_t)(blk[ql_idx] >> 4u) & 15u) | ((((uint32_t)qh[32u * half_blk + l]) >> 4u) & 3u) << 4u;
+                sc_idx = 8u * half_blk + is + 4u;
+            } else {
+                q6 = ((uint32_t)(blk[ql_idx] >> 4u) & 15u) | ((((uint32_t)qh[32u * half_blk + l]) >> 6u) & 3u) << 4u;
+                sc_idx = 8u * half_blk + is + 6u;
+            }
+            scale = (int)sc[sc_idx];
+            q = (int)q6 - 32;
+            w = __fmul_rn(__fmul_rn(d, (float)scale), (float)q);
+            acc = __fadd_rn(acc, __fmul_rn(w, x_row[sb * 256u + j]));
+        }
+    }
+    y[(size_t)r * (size_t)N + (size_t)n] = acc;
+}
+
+static __device__ __forceinline__ uint16_t dev_to_bf16_rne(float f) {
+    uint32_t u = __float_as_uint(f);
+    if (((u >> 23) & 255u) == 255u && (u & 0x7FFFFFu) != 0u)
+        return (uint16_t)((u >> 16) | 0x0040u);
+    u = u + 0x7FFFu + ((u >> 16) & 1u);
+    return (uint16_t)(u >> 16);
+}
+
+static __device__ __forceinline__ uint16_t dev_to_fp16_rne(float f) {
+    uint32_t u = __float_as_uint(f), sign = (u >> 16) & 0x8000u, ebits = (u >> 23) & 255u;
+    uint32_t mant = u & 0x7FFFFFu, full, sig, rem;
+    int e;
+    if (ebits == 255u) {
+        if (mant == 0u) return (uint16_t)(sign | 0x7C00u);
+        return (uint16_t)(sign | 0x7C00u | (mant >> 13) | 0x0200u);
+    }
+    if (ebits == 0u) return (uint16_t)sign;
+    e = (int)ebits - 127;
+    if (e > 15) return (uint16_t)(sign | 0x7C00u);
+    full = 0x800000u | mant;
+    if (e >= -14) {
+        sig = full >> 13;
+        rem = full & 0x1FFFu;
+        if (rem > 0x1000u || (rem == 0x1000u && (sig & 1u))) sig += 1u;
+        if (sig >= 2048u) { sig = 1024u; e += 1; }
+        if (e > 15) return (uint16_t)(sign | 0x7C00u);
+        return (uint16_t)(sign | ((uint32_t)(e + 15) << 10) | (sig & 0x3FFu));
+    }
+    if (e < -25) return (uint16_t)sign;
+    {
+        uint32_t shift = (uint32_t)(-e - 1), half_v;
+        sig = full >> shift;
+        rem = full & ((1u << shift) - 1u);
+        half_v = 1u << (shift - 1u);
+        if (rem > half_v || (rem == half_v && (sig & 1u))) sig += 1u;
+        return (uint16_t)(sign | sig);
+    }
+}
+
+static __device__ __forceinline__ float dev_bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t)b << 16);
+}
+
+static __device__ __forceinline__ float dev_kval(const uint16_t *kv, size_t idx, uint32_t is_fp16) {
+    return is_fp16 ? ikc_fp16_bits_to_f32(kv[idx]) : dev_bf16_to_f32(kv[idx]);
+}
+
+static __global__ void ikc_tf_rmsnorm_kernel(
+    const float *__restrict__ x, const float *__restrict__ w,
+    float *__restrict__ out, uint32_t h, uint32_t rows) {
+    uint64_t r = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t k;
+    float ms = 0.0f, inv;
+    if (r >= rows) return;
+    for (k = 0; k < h; ++k) {
+        float v = x[r * h + k];
+        ms = __fadd_rn(ms, __fmul_rn(v, v));
+    }
+    ms = __fdiv_rn(ms, (float)h);
+    inv = __fdiv_rn(1.0f, sqrtf(__fadd_rn(ms, IKC_TF_RMS_EPS)));
+    for (k = 0; k < h; ++k)
+        out[r * h + k] = __fmul_rn(__fmul_rn(x[r * h + k], inv), w[k]);
+}
+
+static __global__ void ikc_tf_rope_kernel(
+    float *__restrict__ buf, uint32_t stride, uint32_t heads,
+    uint32_t head_dim, uint32_t rows, uint64_t position) {
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t pairs_per_row = heads * (head_dim / 2u);
+    uint32_t r, rem, half_hd, i, head;
+    size_t off;
+    float freq, ang, cs, sn, q0, q1;
+    if (idx >= (uint64_t)rows * pairs_per_row) return;
+    r = (uint32_t)(idx / pairs_per_row);
+    rem = (uint32_t)(idx % pairs_per_row);
+    half_hd = head_dim / 2u;
+    i = rem % half_hd;
+    head = rem / half_hd;
+    off = (size_t)r * (size_t)stride + (size_t)head * (size_t)head_dim + (size_t)(2u * i);
+    freq = __fdiv_rn(1.0f, powf(IKC_TF_ROPE_THETA, (float)(2u * i) / (float)head_dim));
+    ang = __fmul_rn((float)(position + (uint64_t)r), freq);
+    cs = cosf(ang); sn = sinf(ang);
+    q0 = buf[off]; q1 = buf[off + 1u];
+    buf[off] = __fsub_rn(__fmul_rn(q0, cs), __fmul_rn(q1, sn));
+    buf[off + 1u] = __fadd_rn(__fmul_rn(q0, sn), __fmul_rn(q1, cs));
+}
+
+static __global__ void ikc_tf_kv_store_kernel(
+    const float *__restrict__ k, const float *__restrict__ v,
+    uint16_t *__restrict__ pool, uint32_t kv_dim, uint32_t rows,
+    uint32_t kv_tokens, uint64_t position, uint32_t slot,
+    uint64_t layer_off, uint64_t k_total_elems, uint32_t is_fp16) {
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint64_t tok;
+    uint32_t r;
+    float kf, vf;
+    if (idx >= (uint64_t)rows * kv_dim) return;
+    r = (uint32_t)(idx / kv_dim);
+    tok = layer_off + ((uint64_t)slot * kv_tokens + position + r) * (uint64_t)kv_dim + (idx % kv_dim);
+    if (tok >= k_total_elems) return;
+    kf = k[idx]; vf = v[idx];
+    pool[tok] = is_fp16 ? dev_to_fp16_rne(kf) : dev_to_bf16_rne(kf);
+    pool[k_total_elems + tok] = is_fp16 ? dev_to_fp16_rne(vf) : dev_to_bf16_rne(vf);
+}
+
+static __global__ void ikc_tf_gqa_kernel(
+    const float *__restrict__ q, const uint16_t *__restrict__ kv,
+    float *__restrict__ attn, uint32_t h, uint32_t head_dim, uint32_t kv_heads,
+    uint32_t rows, uint64_t position, uint32_t slot, uint32_t kv_tokens,
+    uint32_t kv_dim, uint64_t layer_off, uint64_t k_total_elems, uint32_t is_fp16) {
+    uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    uint32_t n_heads = h / head_dim, r, head, kvh, j;
+    uint32_t gqa_group;
+    uint64_t max_t, t;
+    float acc[512], m, l_sum, scale;
+    if (idx >= (uint64_t)rows * n_heads) return;
+    r = (uint32_t)(idx / n_heads); head = (uint32_t)(idx % n_heads);
+    gqa_group = n_heads / kv_heads;
+    kvh = head / gqa_group;
+    max_t = position + (uint64_t)r;
+    scale = __fdiv_rn(1.0f, sqrtf((float)head_dim));
+    for (j = 0; j < 512u; ++j) acc[j] = 0.0f;
+    m = -__uint_as_float(0x7F800000u); l_sum = 0.0f;
+    for (t = 0; t <= max_t; ++t) {
+        size_t off = (size_t)(layer_off + ((uint64_t)slot * kv_tokens + t) * (uint64_t)kv_dim +
+                              (uint64_t)kvh * (uint64_t)head_dim);
+        float dot = 0.0f, score, m_new, alpha, beta;
+        for (j = 0; j < head_dim; ++j)
+            dot = __fadd_rn(dot, __fmul_rn(q[(size_t)r * h + (size_t)head * head_dim + j],
+                                           dev_kval(kv, off + j, is_fp16)));
+        score = __fmul_rn(dot, scale);
+        m_new = score > m ? score : m;
+        alpha = (t == 0u) ? 0.0f : expf(__fsub_rn(m, m_new));
+        beta = expf(__fsub_rn(score, m_new));
+        for (j = 0; j < head_dim; ++j)
+            acc[j] = __fadd_rn(__fmul_rn(acc[j], alpha),
+                               __fmul_rn(beta, dev_kval(kv, off + (size_t)k_total_elems + j, is_fp16)));
+        l_sum = __fadd_rn(__fmul_rn(l_sum, alpha), beta);
+        m = m_new;
+    }
+    for (j = 0; j < head_dim; ++j) attn[idx * head_dim + j] = __fdiv_rn(acc[j], l_sum);
+}
+
+static __global__ void ikc_tf_swiglu_kernel(
+    float *__restrict__ gate, const float *__restrict__ up, uint64_t count) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    float g;
+    if (i >= count) return;
+    g = gate[i];
+    gate[i] = __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, expf(-g))), up[i]);
+}
+
+static __global__ void ikc_tf_residual_kernel(
+    float *__restrict__ x, const float *__restrict__ delta, uint64_t count) {
+    uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    x[i] = __fadd_rn(x[i], delta[i]);
 }
 
 /* Deterministic 16-bit K/V observations in the exact layout and XOR pattern of
@@ -467,32 +684,91 @@ static uint8_t *build_q4_k_layer(uint32_t layer_idx, uint32_t hidden, uint32_t s
     return packed;
 }
 
-static int valid_manifest(const ArcStageDesc *d, uint32_t *seed_out, uint32_t *layout_out) {
+static uint8_t *build_q6_k_rows(uint32_t n_out, uint32_t k_cols, uint32_t layer_idx,
+                                uint32_t seed, size_t *bytes_out) {
+    size_t bytes = 0, row_bytes;
+    uint8_t *packed;
+    uint32_t n;
+    *bytes_out = 0;
+    if (!ikc_q6_k_layer_bytes(n_out, k_cols, &bytes)) return NULL;
+    packed = (uint8_t *)malloc(bytes);
+    if (!packed) return NULL;
+    row_bytes = (size_t)(k_cols / IKC_Q6_K_BLOCK_ELEMS) * IKC_Q6_K_BLOCK_BYTES;
+    for (n = 0; n < n_out; ++n) {
+        if (!ikc_q6_k_fill_row(packed + (size_t)n * row_bytes, layer_idx, k_cols,
+                               seed ^ (n * 0x85EBCA6Bu))) {
+            free(packed);
+            return NULL;
+        }
+    }
+    *bytes_out = bytes;
+    return packed;
+}
+
+static int fill_tf_mat_into(uint8_t *dst, uint32_t layout, uint32_t n_out, uint32_t k_cols,
+                            uint32_t gl, uint32_t role, uint32_t base_seed) {
+    const size_t row_bytes = (size_t)(k_cols / 256u) *
+                             (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED ? IKC_Q4_K_BLOCK_BYTES
+                                                                       : IKC_Q6_K_BLOCK_BYTES);
+    const uint32_t role_seed = ikc_tf_role_seed(base_seed, role);
+    uint32_t n;
+    for (n = 0; n < n_out; ++n) {
+        uint32_t row_seed = role_seed ^ (n * 0x85EBCA6Bu);
+        int ok = layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED
+            ? ikc_tf_q4_k_fill_row(dst + (size_t)n * row_bytes, gl, k_cols, row_seed)
+            : ikc_q6_k_fill_row(dst + (size_t)n * row_bytes, gl, k_cols, row_seed);
+        if (!ok) return 0;
+    }
+    return 1;
+}
+
+static const uint32_t TF_MAT_ROLES_CU[IKC_TF_M_COUNT] = {
+    IKC_TF_ROLE_WQ, IKC_TF_ROLE_WK, IKC_TF_ROLE_WV, IKC_TF_ROLE_WO,
+    IKC_TF_ROLE_WGATE, IKC_TF_ROLE_WUP, IKC_TF_ROLE_WDOWN
+};
+
+static int valid_manifest(const ArcStageDesc *d, uint32_t *seed_out,
+                          uint32_t *layout_out, uint32_t *mode_out) {
     RefIkcWeightManifest m;
+    uint32_t layout = 1u, mode = IKC_STAGE_MODE_MATVEC;
     *seed_out = 0;
     *layout_out = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
+    *mode_out = IKC_STAGE_MODE_MATVEC;
     if (!d->weight_manifest) return d->weight_manifest_bytes == 0;
     if (d->weight_manifest_bytes != sizeof(m) ||
         !valid_host_range(d->weight_manifest, sizeof(m))) return 0;
     memcpy(&m, d->weight_manifest, sizeof(m)); /* unaligned-safe */
     if (m.struct_size != sizeof(m) || m.magic != IKC_CUDA_MANIFEST_MAGIC) return 0;
-    if (m.reserved == 0u) *layout_out = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
-    else if (m.reserved == ARCANE_IKC_LAYOUT_Q4_K_PACKED) *layout_out = ARCANE_IKC_LAYOUT_Q4_K_PACKED;
-    else return 0;
+    if (!ikc_tf_decode_reserved(m.reserved, &layout, &mode)) return 0;
     *seed_out = m.seed;
+    *layout_out = layout;
+    *mode_out = mode;
     return 1;
 }
 
 static int layout_hidden_valid(uint32_t layout, uint32_t hidden) {
     if (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
         return ikc_q4_k_shape_valid(1u, hidden);
+    if (layout == ARCANE_IKC_LAYOUT_Q6_K_PACKED)
+        return ikc_q6_k_shape_valid(1u, hidden);
     return hidden != 0u && hidden % IKC_Q8_0_PLANAR_K_MULTIPLE == 0u && hidden <= IKC_CUDA_MAX_HIDDEN;
 }
 
-static int layout_layer_bytes(uint32_t layout, uint32_t hidden, size_t *bytes_out) {
+static int mode_shape_valid(uint32_t layout, uint32_t mode, const ArcStageDesc *d) {
+    if (!layout_hidden_valid(layout, d->hidden)) return 0;
+    if (mode == IKC_STAGE_MODE_TRANSFORMER)
+        return ikc_tf_shape_valid(d->hidden, d->kv_heads, d->head_dim, d->kv_dtype) &&
+               (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED || layout == ARCANE_IKC_LAYOUT_Q6_K_PACKED);
+    return mode == IKC_STAGE_MODE_MATVEC;
+}
+
+static int layout_layer_bytes(uint32_t layout, uint32_t n_out, uint32_t hidden,
+                              size_t *bytes_out) {
     if (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
-        return ikc_q4_k_layer_bytes(hidden, hidden, bytes_out);
-    return ikc_q8_0_planar_packed_bytes((int32_t)hidden, (int32_t)hidden, bytes_out);
+        return ikc_q4_k_layer_bytes(n_out, hidden, bytes_out);
+    if (layout == ARCANE_IKC_LAYOUT_Q6_K_PACKED)
+        return ikc_q6_k_layer_bytes(n_out, hidden, bytes_out);
+    return ikc_q8_0_planar_packed_bytes((int32_t)n_out, (int32_t)hidden, bytes_out);
 }
 
 static int valid_kv_desc(const ArcStageDesc *d, uint64_t *bytes_out) {
@@ -874,15 +1150,15 @@ static ArcStatus d2h(ArcStream s, void *p, ArcBuffer b, uint64_t n, ArcEvent e) 
 static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool *out) {
     Object *owner, *o;
     uint64_t bytes;
-    uint32_t seed = 0, layout = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
+    uint32_t seed = 0, layout = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0, mode = IKC_STAGE_MODE_MATVEC;
     void *ptr = NULL;
     LOCK();
     owner = lookup(dev, OBJ_DEVICE);
     REQUIRE(owner && out && d);
     if (!valid_kv_desc(d, &bytes)) FAIL(ARC_INVALID, "invalid stage descriptor for 16-bit KV pool");
-    if (!valid_manifest(d, &seed, &layout)) FAIL(ARC_INVALID, "invalid weight manifest");
-    if (!layout_hidden_valid(layout, d->hidden))
-        FAIL(ARC_INVALID, "hidden_size is incompatible with selected weight layout");
+    if (!valid_manifest(d, &seed, &layout, &mode)) FAIL(ARC_INVALID, "invalid weight manifest");
+    if (!mode_shape_valid(layout, mode, d))
+        FAIL(ARC_INVALID, "hidden_size or Transformer geometry incompatible with layout/mode");
     if (bytes > available_vram(owner->dev_index, owner->vram_total))
         FAIL(ARC_OOM, "insufficient free VRAM for KV pool");
     CUDA_CHECK(cudaSetDevice(owner->dev_index));
@@ -901,6 +1177,7 @@ static ArcStatus kv_pool_create(ArcDevice dev, const ArcStageDesc *d, ArcKvPool 
     o->desc.weight_manifest = NULL;
     o->seed = seed;
     o->layout = layout;
+    o->mode = mode;
     *out = o->id;
     DONE();
 }
@@ -943,6 +1220,7 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     const ArcStageDesc *d;
     size_t layer_bytes, scratch_bytes;
     uint32_t i, count, seed = 0, layout = ARCANE_IKC_LAYOUT_Q8_0_PLANAR_V0;
+    uint32_t mode = IKC_STAGE_MODE_MATVEC;
     uint64_t kv_bytes;
     LOCK();
     REQUIRE(out && args && args->struct_size == sizeof(*args));
@@ -952,9 +1230,9 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     REQUIRE(owner && pool && pool->owner == dev && d && d->struct_size == sizeof(*d));
     if (!valid_kv_desc(d, &kv_bytes))
         FAIL(ARC_INVALID, "invalid stage shape or KV/wire dtype");
-    if (!valid_manifest(d, &seed, &layout)) FAIL(ARC_INVALID, "invalid weight manifest");
-    if (!layout_hidden_valid(layout, d->hidden))
-        FAIL(ARC_INVALID, "hidden_size is incompatible with selected weight layout");
+    if (!valid_manifest(d, &seed, &layout, &mode)) FAIL(ARC_INVALID, "invalid weight manifest");
+    if (!mode_shape_valid(layout, mode, d))
+        FAIL(ARC_INVALID, "hidden_size or Transformer geometry incompatible with layout/mode");
     /* IKC offline profile gate: NULL/empty uses the default stage path;
      * an explicit offline profile must target NVIDIA CUDA (nvidia-cuda, sm_75 etc.). */
     if (args->ikc_profile && args->ikc_profile[0] &&
@@ -965,14 +1243,116 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
         d->max_rows != pool->desc.max_rows || d->slots != pool->desc.slots ||
         d->kv_tokens != pool->desc.kv_tokens || d->kv_heads != pool->desc.kv_heads ||
         d->head_dim != pool->desc.head_dim || d->kv_dtype != pool->desc.kv_dtype ||
-        d->wire_dtype != pool->desc.wire_dtype || pool->seed != seed || pool->layout != layout)
+        d->wire_dtype != pool->desc.wire_dtype || pool->seed != seed || pool->layout != layout ||
+        pool->mode != mode)
         FAIL(ARC_INVALID, "stage descriptor does not match KV pool descriptor");
 
     count = d->layer_end - d->layer_begin;
-    if (!layout_layer_bytes(layout, d->hidden, &layer_bytes))
-        FAIL(ARC_INVALID, "invalid stage weight dimensions");
     if ((uint64_t)d->max_rows > (uint64_t)SIZE_MAX / ((uint64_t)d->hidden * sizeof(float)))
         FAIL(ARC_OOM, "stage activation scratch overflow");
+
+    if (mode == IKC_STAGE_MODE_TRANSFORMER) {
+        uint32_t kv_dim = d->kv_heads * d->head_dim, m;
+        size_t mat_bytes[IKC_TF_M_COUNT], sum_mats = 0, norm_bytes, total_w, total_needed;
+        size_t max_mat_bytes = 0, region_bytes;
+        uint8_t *host_w = NULL;
+        float *host_norms = NULL;
+        region_bytes = (size_t)((uint64_t)d->max_rows * d->hidden * sizeof(float));
+        if (region_bytes > SIZE_MAX / 8u) FAIL(ARC_OOM, "Transformer scratch overflow");
+        scratch_bytes = region_bytes * 8u;
+        for (m = 0; m < IKC_TF_M_COUNT; ++m) {
+            uint32_t n_out = (m == IKC_TF_M_WK || m == IKC_TF_M_WV) ? kv_dim : d->hidden;
+            if (!layout_layer_bytes(layout, n_out, d->hidden, &mat_bytes[m]) ||
+                mat_bytes[m] > SIZE_MAX - sum_mats)
+                FAIL(ARC_INVALID, "Transformer weight size invalid");
+            sum_mats += mat_bytes[m];
+            if (mat_bytes[m] > max_mat_bytes) max_mat_bytes = mat_bytes[m];
+        }
+        if (sum_mats > SIZE_MAX / count) FAIL(ARC_OOM, "Transformer weight total overflow");
+        total_w = sum_mats * count;
+        if ((uint64_t)count > SIZE_MAX / (2u * sizeof(float) * (uint64_t)d->hidden))
+            FAIL(ARC_OOM, "Transformer norm total overflow");
+        norm_bytes = (size_t)count * 2u * d->hidden * sizeof(float);
+        if (total_w > SIZE_MAX - norm_bytes || total_w + norm_bytes > SIZE_MAX - scratch_bytes)
+            FAIL(ARC_OOM, "Transformer stage size overflow");
+        total_needed = total_w + norm_bytes + scratch_bytes;
+        if ((uint64_t)total_needed > available_vram(owner->dev_index, owner->vram_total))
+            FAIL(ARC_OOM, "insufficient VRAM for Transformer stage weights, norms and scratch");
+
+        CUDA_CHECK(cudaSetDevice(owner->dev_index));
+        o = new_object(OBJ_STAGE, dev, owner->dev_index, (uint64_t)total_needed);
+        if (!o) FAIL(ARC_OOM, "stage handle allocation failed");
+        o->layer_count = count * IKC_TF_M_COUNT;
+        o->layers = (LayerPacked *)calloc(o->layer_count, sizeof(LayerPacked));
+        if (!o->layers) { free_object(o); FAIL(ARC_OOM, "stage layer table allocation failed"); }
+        if (cudaMalloc(&o->scratch, scratch_bytes) != cudaSuccess ||
+            cudaMalloc(&o->norms_dev, norm_bytes) != cudaSuccess) {
+            free_object(o);
+            FAIL(ARC_OOM, "stage Transformer scratch/norm allocation failed");
+        }
+        o->scratch_elems = (uint64_t)d->max_rows * d->hidden;
+        o->desc = *d;
+        o->desc.weight_manifest = NULL;
+        o->pool = pool->id;
+        o->seed = seed;
+        o->layout = layout;
+        o->mode = mode;
+
+        host_norms = (float *)malloc(norm_bytes);
+        host_w = (uint8_t *)malloc(max_mat_bytes);
+        if (!host_norms || !host_w) {
+            free(host_norms); free(host_w);
+            free_object(o);
+            FAIL(ARC_OOM, "host Transformer fixture allocation failed");
+        }
+        for (i = 0; i < count; ++i) {
+            uint32_t gl = d->layer_begin + i;
+            ikc_tf_fill_norm(host_norms + (size_t)(2u * i) * d->hidden, gl,
+                             IKC_TF_ROLE_ATTN_NORM, d->hidden, seed);
+            ikc_tf_fill_norm(host_norms + (size_t)(2u * i + 1u) * d->hidden, gl,
+                             IKC_TF_ROLE_FFN_NORM, d->hidden, seed);
+        }
+        {
+            cudaError_t rc = cudaMemcpy(o->norms_dev, host_norms, norm_bytes, cudaMemcpyHostToDevice);
+            free(host_norms);
+            if (rc != cudaSuccess) {
+                free(host_w);
+                free_object(o);
+                FAIL(ARC_DRIVER, "Transformer norm upload failed");
+            }
+        }
+        for (i = 0; i < count; ++i) {
+            uint32_t gl = d->layer_begin + i;
+            for (m = 0; m < IKC_TF_M_COUNT; ++m) {
+                uint32_t n_out = (m == IKC_TF_M_WK || m == IKC_TF_M_WV) ? kv_dim : d->hidden;
+                void *dev_ptr = NULL;
+                cudaError_t rc;
+                size_t idx = (size_t)i * IKC_TF_M_COUNT + m;
+                if (!fill_tf_mat_into(host_w, layout, n_out, d->hidden, gl, TF_MAT_ROLES_CU[m], seed)) {
+                    free(host_w);
+                    free_object(o);
+                    FAIL(ARC_OOM, "Transformer weight fixture generation failed");
+                }
+                rc = cudaMalloc(&dev_ptr, mat_bytes[m]);
+                if (rc == cudaSuccess)
+                    rc = cudaMemcpy(dev_ptr, host_w, mat_bytes[m], cudaMemcpyHostToDevice);
+                if (rc != cudaSuccess) {
+                    if (dev_ptr) cudaFree(dev_ptr);
+                    free(host_w);
+                    free_object(o);
+                    FAIL(ARC_OOM, "Transformer weight cudaMalloc/cudaMemcpy failed");
+                }
+                o->layers[idx].dev_packed = dev_ptr;
+                o->layers[idx].bytes = mat_bytes[m];
+            }
+        }
+        free(host_w);
+        *out = o->id;
+        DONE();
+    }
+
+    if (!layout_layer_bytes(layout, d->hidden, d->hidden, &layer_bytes))
+        FAIL(ARC_INVALID, "invalid stage weight dimensions");
     scratch_bytes = (size_t)((uint64_t)d->max_rows * d->hidden * sizeof(float));
     if (layer_bytes > UINT64_MAX / count || (uint64_t)layer_bytes * count > SIZE_MAX - scratch_bytes)
         FAIL(ARC_OOM, "stage weight byte count overflow");
@@ -998,12 +1378,15 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
     o->pool = pool->id;
     o->seed = seed;
     o->layout = layout;
+    o->mode = mode;
 
     for (i = 0; i < count; ++i) {
         size_t bytes = 0;
-        uint8_t *packed = layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED
-            ? build_q4_k_layer(d->layer_begin + i, d->hidden, seed, &bytes)
-            : build_packed_layer(d->layer_begin + i, d->hidden, seed, &bytes);
+        uint8_t *packed = layout == ARCANE_IKC_LAYOUT_Q6_K_PACKED
+            ? build_q6_k_rows(d->hidden, d->hidden, d->layer_begin + i, seed, &bytes)
+            : (layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED
+               ? build_q4_k_layer(d->layer_begin + i, d->hidden, seed, &bytes)
+               : build_packed_layer(d->layer_begin + i, d->hidden, seed, &bytes));
         if (!packed || bytes != layer_bytes) {
             free(packed);
             free_object(o);
@@ -1028,6 +1411,97 @@ static ArcStatus stage_open(ArcDevice dev, const ArcStageOpen *args, ArcStage *o
 
 static ArcStatus stage_close(ArcStage s) { return destroy_simple(s, OBJ_STAGE); }
 
+static inline uint32_t grid_1d_u32(uint64_t n, uint32_t block) {
+    uint64_t g = (n + block - 1u) / block;
+    return g > 2147483647u ? 2147483647u : (uint32_t)(g ? g : 1u);
+}
+
+static ArcStatus stage_forward_tf(Object *o, Object *b, Object *pool, Object *s, Object *e,
+                                  uint32_t rows, uint32_t slot, uint64_t position) {
+    const ArcStageDesc *d = &o->desc;
+    const uint32_t H = d->hidden, hd = d->head_dim, kv_heads = d->kv_heads;
+    const uint32_t kv_dim = kv_heads * hd, n_heads = H / hd;
+    const uint32_t is_fp16 = d->kv_dtype == ARC_DT_FP16 ? 1u : 0u;
+    const uint64_t row_elems = kv_dim, k_total_elems = pool->bytes / 4u;
+    const size_t rbytes = (size_t)o->scratch_elems * sizeof(float);
+    uint8_t *sb = (uint8_t *)o->scratch;
+    float *x = (float *)b->data;
+    float *xn = (float *)(sb + 0u * rbytes), *q = (float *)(sb + 1u * rbytes);
+    float *k = (float *)(sb + 2u * rbytes), *v = (float *)(sb + 3u * rbytes);
+    float *attn = (float *)(sb + 4u * rbytes), *o_buf = (float *)(sb + 5u * rbytes);
+    float *g = (float *)(sb + 6u * rbytes), *u = (float *)(sb + 7u * rbytes);
+    cudaStream_t stream = s->stream;
+#define CHECK_L() do { cudaError_t lrc_ = cudaGetLastError(); \
+        if (lrc_ != cudaSuccess) { (void)cudaStreamSynchronize(stream); \
+            FAIL(ARC_KERNEL, cudaGetErrorString(lrc_)); } } while (0)
+#define MATVEC(WP, XP, YP, NOUT, KIN) do { \
+        const uint32_t _n = (uint32_t)(NOUT), _k = (uint32_t)(KIN), _blk = 128u; \
+        const uint32_t _gx = (_n + _blk - 1u) / _blk; \
+        for (uint32_t _ro = 0; _ro < rows; _ro += 65535u) { \
+            uint32_t _rem = rows - _ro, _chunk = _rem < 65535u ? _rem : 65535u; \
+            dim3 _grid(_gx, _chunk); \
+            if (o->layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED) \
+                ikc_q4_k_forward<<<_grid, _blk, 0, stream>>>((const uint8_t *)(WP), (const float *)(XP), (float *)(YP), (int)_n, (int)_k, (uint32_t)_ro); \
+            else \
+                ikc_q6_k_matvec<<<_grid, _blk, 0, stream>>>((const uint8_t *)(WP), (const float *)(XP), (float *)(YP), (int)_n, (int)_k, (uint32_t)_ro); \
+            CHECK_L(); \
+        } \
+    } while (0)
+
+    for (uint32_t l = 0; l < d->layer_end - d->layer_begin; ++l) {
+        size_t base = (size_t)l * IKC_TF_M_COUNT;
+        const uint64_t layer_off = (uint64_t)l * d->slots * d->kv_tokens * row_elems;
+        const float *an = (const float *)o->norms_dev + (size_t)(2u * l) * H;
+        const float *fn = (const float *)o->norms_dev + (size_t)(2u * l + 1u) * H;
+        uint64_t n1;
+
+        ikc_tf_rmsnorm_kernel<<<grid_1d_u32(rows, 128u), 128u, 0, stream>>>(x, an, xn, H, rows);
+        CHECK_L();
+        MATVEC(o->layers[base + IKC_TF_M_WQ].dev_packed, xn, q, H, H);
+        MATVEC(o->layers[base + IKC_TF_M_WK].dev_packed, xn, k, kv_dim, H);
+        MATVEC(o->layers[base + IKC_TF_M_WV].dev_packed, xn, v, kv_dim, H);
+
+        n1 = (uint64_t)rows * n_heads * (hd / 2u);
+        ikc_tf_rope_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(q, H, n_heads, hd, rows, position);
+        CHECK_L();
+        n1 = (uint64_t)rows * kv_heads * (hd / 2u);
+        ikc_tf_rope_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(k, kv_dim, kv_heads, hd, rows, position);
+        CHECK_L();
+
+        n1 = (uint64_t)rows * kv_dim;
+        ikc_tf_kv_store_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(
+            k, v, (uint16_t *)pool->data, kv_dim, rows, d->kv_tokens, position, slot,
+            layer_off, k_total_elems, is_fp16);
+        CHECK_L();
+
+        n1 = (uint64_t)rows * n_heads;
+        ikc_tf_gqa_kernel<<<grid_1d_u32(n1, 128u), 128u, 0, stream>>>(
+            q, (const uint16_t *)pool->data, attn, H, hd, kv_heads, rows, position, slot,
+            d->kv_tokens, kv_dim, layer_off, k_total_elems, is_fp16);
+        CHECK_L();
+
+        MATVEC(o->layers[base + IKC_TF_M_WO].dev_packed, attn, o_buf, H, H);
+        n1 = (uint64_t)rows * H;
+        ikc_tf_residual_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(x, o_buf, n1);
+        CHECK_L();
+
+        ikc_tf_rmsnorm_kernel<<<grid_1d_u32(rows, 128u), 128u, 0, stream>>>(x, fn, xn, H, rows);
+        CHECK_L();
+        MATVEC(o->layers[base + IKC_TF_M_WGATE].dev_packed, xn, g, H, H);
+        MATVEC(o->layers[base + IKC_TF_M_WUP].dev_packed, xn, u, H, H);
+        ikc_tf_swiglu_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(g, u, n1);
+        CHECK_L();
+        MATVEC(o->layers[base + IKC_TF_M_WDOWN].dev_packed, g, attn, H, H);
+        ikc_tf_residual_kernel<<<grid_1d_u32(n1, 256u), 256u, 0, stream>>>(x, attn, n1);
+        CHECK_L();
+    }
+#undef MATVEC
+#undef CHECK_L
+    CUDA_CHECK(cudaEventRecord(e->event, stream));
+    e->recorded = 1;
+    DONE();
+}
+
 static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t rows,
                                uint32_t slot, uint64_t position, ArcStream stream, ArcEvent done) {
     Object *o, *b, *s, *e, *pool;
@@ -1044,8 +1518,8 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
     REQUIRE(o->owner == b->owner && o->owner == s->owner && o->owner == e->owner);
     d = &o->desc;
     if (d->wire_dtype != ARC_DT_FP32) FAIL(ARC_INVALID, "stage wire_dtype must be FP32");
-    if (!layout_hidden_valid(o->layout, d->hidden) || pool->layout != o->layout)
-        FAIL(ARC_INVALID, "hidden_size or stage layout is incompatible");
+    if (!mode_shape_valid(o->layout, o->mode, d) || pool->layout != o->layout || pool->mode != o->mode)
+        FAIL(ARC_INVALID, "hidden_size, stage layout or mode is incompatible");
     if (!rows || rows > d->max_rows) FAIL(ARC_INVALID, "rows out of [1, max_rows] bounds");
     if (slot >= d->slots) FAIL(ARC_INVALID, "slot out of bounds");
     if (position > d->kv_tokens || rows > d->kv_tokens - position)
@@ -1063,17 +1537,30 @@ static ArcStatus stage_forward(ArcStage stage, ArcBuffer activations, uint32_t r
     in_ptr = (uint8_t *)b->data;
     out_ptr = scratch_ptr;
 
+    if (o->mode == IKC_STAGE_MODE_TRANSFORMER) {
+        if ((uint64_t)rows * (uint64_t)d->hidden > UINT32_MAX)
+            FAIL(ARC_INVALID, "Transformer activation index exceeds uint32");
+        return stage_forward_tf(o, b, pool, s, e, rows, slot, position);
+    }
+
     for (uint32_t l = 0; l < o->layer_count; ++l) {
         const uint32_t n = d->hidden;
         const uint32_t block = 128u;
         const uint32_t gx = (n + block - 1u) / block;
-        dim3 grid(gx, rows);
-        if (o->layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
-            ikc_q4_k_forward<<<grid, block, 0, s->stream>>>(
-                (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n);
-        else
-            ikc_q8_0_planar_gemv_f32_kernel<<<grid, block, 0, s->stream>>>(
-                (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n);
+        for (uint32_t row_off = 0; row_off < rows; row_off += 65535u) {
+            const uint32_t rem = rows - row_off;
+            const uint32_t chunk = rem < 65535u ? rem : 65535u;
+            dim3 grid(gx, chunk);
+            if (o->layout == ARCANE_IKC_LAYOUT_Q4_K_PACKED)
+                ikc_q4_k_forward<<<grid, block, 0, s->stream>>>(
+                    (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n, (uint32_t)row_off);
+            else if (o->layout == ARCANE_IKC_LAYOUT_Q6_K_PACKED)
+                ikc_q6_k_matvec<<<grid, block, 0, s->stream>>>(
+                    (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n, (uint32_t)row_off);
+            else
+                ikc_q8_0_planar_gemv_f32_kernel<<<grid, block, 0, s->stream>>>(
+                    (const uint8_t *)o->layers[l].dev_packed, (const float *)in_ptr, (float *)out_ptr, (int)n, (int)n, (uint32_t)row_off);
+        }
         cudaError_t lrc = cudaGetLastError();
         if (lrc != cudaSuccess) {
             /* Stop submissions on execution failure; caller drains/quarantines. */
