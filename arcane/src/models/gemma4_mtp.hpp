@@ -32,9 +32,13 @@
 // Q6_K_P. Per draft step rank 0 runs the 4 layers, its output_norm row (n_embd floats) goes to the other cards
 // through pageable host memory, every rank scores its shard + argmax + gathers that logit, and the host keeps the
 // lowest rank among equal maxima (= the lowest global id, exactly the whole-vocab argmax). Same draft tokens.
+//
+// Multi-slot (B70_GEMMA4_WIDE_MTP, tp == 1): draft_wide() drafts k tokens for B slots at once, each slot with the tokens
+// draft() gives it alone. Gemma4Graph::forward_wide_batch_mtp verifies them in one pass.
 
 #include "device.hpp"
 #include "gemv_plan_runtime.hpp"
+#include "gemma4_swa_kv_ring.hpp"
 #include "gguf.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
@@ -46,6 +50,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -437,11 +442,369 @@ struct Gemma4MtpP2pMergePickKernel {
 };
 // END Wave-20C Gemma4 MTP P2P pick kernels
 
+// The same K/V for all slots of a wide batch: kv points at slot 0, and slot s starts slot_kv_cap rows further per s.
+// Linear K/V (static or VMM): slot_kv_cap = the slot context. SWA ring: slot_kv_cap = the ring cap.
+struct Gemma4MtpWideKvView {
+    Gemma4MtpKvView kv;
+    int slot_kv_cap = 0;
+};
+
+#ifndef B70_XE_LPG
+#define B70_GEMMA4_HAS_WIDE_MTP 1   // draft_wide() and the per-slot state of Gemma4Graph are in this build
+// Keeps one host end of asynchronous copies alive until they are known to be complete. Make it before the first copy (if
+// that throws, nothing is in flight) and call done() after the wait. Without done() the destructor drains the queue. If that
+// fails too, the copies may still run: the buffer goes to the quarantine and member_owner is empty, so its user makes a new one.
+template <class T>
+class WideHostDmaGuard {
+public:
+    WideHostDmaGuard(sycl::queue& q, std::shared_ptr<T>& member_owner, uint64_t ctx_id)
+        : q_(q), member_owner_(member_owner), ticket_(::b70::dma::DmaQuarantine::prepare_host_owner(member_owner, ctx_id)) {}
+    ~WideHostDmaGuard() {
+        if (done_) return;
+        try {
+            q_.wait();
+        } catch (...) {
+            ::b70::dma::DmaQuarantine::global().commit_host_owner_noexcept(ticket_);
+            member_owner_.reset();
+        }
+    }
+    void done() noexcept { done_ = true; }
+    WideHostDmaGuard(const WideHostDmaGuard&) = delete;
+    WideHostDmaGuard& operator=(const WideHostDmaGuard&) = delete;
+
+private:
+    sycl::queue& q_;
+    std::shared_ptr<T>& member_owner_;
+    ::b70::dma::HostOwnerTicket ticket_;
+    bool done_ = false;
+};
+
+// rollback() frees what dev has allocated since. Only for buffers that no launch or copy has seen.
+struct Gemma4WideAllocMark {
+    DeviceContext& dev;
+    const size_t n_allocs, vram_bytes;
+    explicit Gemma4WideAllocMark(DeviceContext& d) : dev(d), n_allocs(d.allocs.size()), vram_bytes(d.total_vram_bytes) {}
+    void rollback() noexcept {
+        while (dev.allocs.size() > n_allocs) {
+            try {
+                sycl::free(dev.allocs.back(), dev.ctx);
+            } catch (...) {
+                return;   // still registered and charged: the teardown of dev frees the rest
+            }
+            dev.allocs.pop_back();
+        }
+        dev.total_vram_bytes = vram_bytes;
+    }
+};
+
+// BEGIN Gemma4 wide MTP kernels
+// Split-K attention of B query rows, each on its own slot and position: one 128-lane work-group per (batch row, head).
+// Row m attends to the logical cells [P - len, P) of slot d_slot[m], with P = d_P[m] and len = min(P, window) (window 0:
+// all P cells). IsRing: cell t is in row t % slot_kv_cap of the slot, else in row t.
+// The bits are those of GqaSplitKPartKernel + GqaSplitKMergeKernel at M = 1, pos0 = P - 1: the same splits, lanes,
+// expressions and merge order, with the partials in SLM. Subgroup g runs splits g, g + 8, ...; subgroup 0 merges.
+template <bool Q8, bool IsRing, int HD = 256>
+struct Gemma4MtpWideAttnKernel {
+    static_assert(HD == 256 || HD == 512);
+    static constexpr int SG = 16;
+    static constexpr int NSG = 8;
+    static constexpr int WG = NSG * SG;
+    static constexpr int CHUNKS = HD / (SG * 8);
+
+    const float* Q;                  // [B, n_heads, HD]
+    Gemma4MtpWideKvView view;
+    float* out;                      // [B, n_heads, HD]
+    const int32_t *d_slot, *d_P;     // [B]
+    int n_heads, window;
+    float scale;
+    sycl::local_accessor<float, 1> part_o;    // [max_splits * HD]
+    sycl::local_accessor<float, 1> part_ms;   // [max_splits * 2]: (max, sum)
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        using h8 = sycl::vec<sycl::half, 8>;
+        using i8x8 = sycl::vec<int8_t, 8>;
+        const auto sg = it.get_sub_group();
+        const int g = static_cast<int>(it.get_group(0));
+        const int sg_id = static_cast<int>(sg.get_group_linear_id());
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const int m = g / n_heads, h = g % n_heads;
+        const Gemma4MtpKvView& kv = view.kv;
+        const int cap = view.slot_kv_cap;
+        const int P = d_P[m];
+        const int len = (window > 0 && P > window) ? window : P;
+        const int start = P - len;
+        const int row0 = IsRing ? static_cast<int>(gemma4_ring::native::ring_row(static_cast<uint32_t>(start),
+                                                                                static_cast<uint32_t>(cap))) : start;
+        const size_t base = static_cast<size_t>(d_slot[m]) * static_cast<size_t>(cap);
+        const int n_splits = sycl::max(1, detail::gqa_splitk_row_splits(len, n_heads, HD));
+        const int block = (len + n_splits - 1) / n_splits;
+        const int kv_dim = kv.n_kv_heads * HD;
+        const int kvh = h / (n_heads / kv.n_kv_heads);
+        const size_t head_idx = static_cast<size_t>(g);
+
+        const float* qp = Q + head_idx * HD;
+        float q_reg[CHUNKS * 8];
+        #pragma unroll
+        for (int c = 0; c < CHUNKS; ++c) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) q_reg[c * 8 + e] = qp[c * 128 + lane * 8 + e];
+        }
+
+        for (int sp = sg_id; sp < n_splits; sp += NSG) {
+            const int k0 = sp * block;
+            const int k1 = sycl::min(len, k0 + block);
+            if (k0 >= k1) {   // no keys: the merge skips a part whose sum is 0
+                if (lane == 0) { part_ms[sp * 2] = -1e38f; part_ms[sp * 2 + 1] = 0.0f; }
+                continue;
+            }
+            float acc[CHUNKS * 8];
+            #pragma unroll
+            for (int j = 0; j < CHUNKS * 8; ++j) acc[j] = 0.0f;
+            float max_s = -std::numeric_limits<float>::infinity();
+            float sum_e = 0.0f;
+            for (int k = k0; k < k1; ++k) {
+                int row = row0 + k;
+                if constexpr (IsRing) { if (row >= cap) row -= cap; }
+                const size_t t = base + static_cast<size_t>(row);
+                const size_t kv_off = t * kv_dim + static_cast<size_t>(kvh) * HD;
+                float dot = 0.0f;
+                h8 vf16[CHUNKS];
+                i8x8 vq8[CHUNKS];
+                float vscale[CHUNKS];
+                if constexpr (!Q8) {
+                    #pragma unroll
+                    for (int c = 0; c < CHUNKS; ++c) {
+                        const int d = c * 128 + lane * 8;
+                        const h8 key = *reinterpret_cast<const h8*>(kv.k_f16 + kv_off + d);
+                        vf16[c] = *reinterpret_cast<const h8*>(kv.v_f16 + kv_off + d);
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) dot += q_reg[c * 8 + e] * static_cast<float>(key[e]);
+                    }
+                } else {
+                    const size_t sc_off = t * (kv_dim / 32) + static_cast<size_t>(kvh) * (HD / 32);
+                    #pragma unroll
+                    for (int c = 0; c < CHUNKS; ++c) {
+                        const int d = c * 128 + lane * 8;
+                        const int blk = c * 4 + (lane >> 2);
+                        const float ks = static_cast<float>(kv.k_sc[sc_off + blk]);
+                        const i8x8 key = *reinterpret_cast<const i8x8*>(kv.k_q8 + kv_off + d);
+                        vq8[c] = *reinterpret_cast<const i8x8*>(kv.v_q8 + kv_off + d);
+                        vscale[c] = static_cast<float>(kv.v_sc[sc_off + blk]);
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) dot += q_reg[c * 8 + e] * (ks * static_cast<float>(key[e]));
+                    }
+                }
+                const float score = sycl::reduce_over_group(sg, dot, sycl::plus<float>()) * scale;
+                const float new_max = std::max(score, max_s);
+                const float alpha = (sum_e > 0.0f) ? ((max_s == new_max) ? 1.0f : sycl::exp(max_s - new_max)) : 0.0f;
+                const float beta = (score == -std::numeric_limits<float>::infinity())
+                    ? 0.0f : ((score == new_max) ? 1.0f : sycl::exp(score - new_max));
+                sum_e = sum_e * alpha + beta;
+                max_s = new_max;
+                #pragma unroll
+                for (int c = 0; c < CHUNKS; ++c) {
+                    #pragma unroll
+                    for (int e = 0; e < 8; ++e) {
+                        float vv;
+                        if constexpr (!Q8) vv = static_cast<float>(vf16[c][e]);
+                        else               vv = vscale[c] * static_cast<float>(vq8[c][e]);
+                        acc[c * 8 + e] = (beta > 0.0f) ? (acc[c * 8 + e] * alpha + beta * vv) : (acc[c * 8 + e] * alpha);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int j = 0; j < CHUNKS * 8; ++j) part_o[sp * HD + j * SG + lane] = acc[j];
+            if (lane == 0) { part_ms[sp * 2] = max_s; part_ms[sp * 2 + 1] = sum_e; }
+        }
+        it.barrier(sycl::access::fence_space::local_space);
+        if (sg_id != 0) return;
+
+        bool has_nan = false;
+        float g_max = -std::numeric_limits<float>::infinity();
+        for (int s = 0; s < n_splits; ++s) {
+            const float sm = part_ms[s * 2], se = part_ms[s * 2 + 1];
+            if (sycl::isnan(sm) || sycl::isnan(se)) { has_nan = true; break; }
+            if (se > 0.0f) g_max = std::max(g_max, sm);
+        }
+        float acc[CHUNKS * 8];
+        #pragma unroll
+        for (int j = 0; j < CHUNKS * 8; ++j) acc[j] = 0.0f;
+        float g_sum = 0.0f;
+        if (!has_nan) {
+            for (int s = 0; s < n_splits; ++s) {
+                const float sm = part_ms[s * 2], se = part_ms[s * 2 + 1];
+                if (!(se > 0.0f)) continue;
+                const float w = (sm == g_max) ? 1.0f : sycl::exp(sm - g_max);
+                g_sum += se * w;
+                #pragma unroll
+                for (int j = 0; j < CHUNKS * 8; ++j) acc[j] += part_o[s * HD + j * SG + lane] * w;
+            }
+        }
+        const float inv = sycl::isnan(g_sum) ? g_sum : ((g_sum > 0.0f) ? 1.0f / g_sum : 0.0f);
+        float* op = out + head_idx * HD;
+        #pragma unroll
+        for (int c = 0; c < CHUNKS; ++c) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e)
+                op[c * 128 + lane * 8 + e] = has_nan ? std::numeric_limits<float>::quiet_NaN() : acc[c * 8 + e] * inv;
+        }
+    }
+};
+
+// out[b] = [emb[b], h[row]]: row = h_row[b], or b without a table.
+struct Gemma4MtpWideConcatKernel {
+    const float *emb, *h;
+    const int32_t* h_row;
+    float* out;
+    int E;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+        const size_t b = it.get_group(0);
+        const float* hb = h + static_cast<size_t>(h_row ? h_row[b] : static_cast<int32_t>(b)) * E;
+        const float* eb = emb + b * E;
+        float* ob = out + b * 2 * E;
+        for (int i = static_cast<int>(it.get_local_id(0)); i < E; i += 256) { ob[i] = eb[i]; ob[E + i] = hb[i]; }
+    }
+};
+
+// launch_geglu on rows [gate | up] of 2 * n_ff floats: the same expression.
+struct Gemma4MtpWideGegluKernel {
+    const float* gate_up;
+    float* out;
+    int n_ff;
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>, sycl::ext::oneapi::experimental::sub_group_size<16>};
+    }
+    void operator()(sycl::nd_item<1> it) const {
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+        const size_t b = it.get_group(0);
+        const float* in = gate_up + b * 2 * n_ff;
+        float* ob = out + b * n_ff;
+        for (int i = static_cast<int>(it.get_local_id(0)); i < n_ff; i += 256) {
+            const float x = in[i];
+            constexpr float kSqrt2OverPi = 0.7978845608028654f;
+            const float gelu = 0.5f * x * (1.0f + sycl::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+            ob[i] = gelu * in[n_ff + i];
+        }
+    }
+};
+
+// Row src_row[i] of src to row dst_row[i] of dst, one work-group per row. The tables travel with the kernel.
+// n <= 64 rows, row numbers below 256. No dst row may be a src row of the same buffer.
+// Uses direct D2D q.memcpy per row instead of a struct-array kernel arg (avoids IGC spilling
+// runtime-indexed std::array<uint8_t, 64> to private/thread-buffer memory).
+inline sycl::event launch_gemma4_mtp_copy_rows(sycl::queue& q, const float* src, const int* src_row, float* dst,
+                                               const int* dst_row, int n, int E) {
+    if (n < 1 || n > 64 || E <= 0) throw std::invalid_argument("gemma4 MTP: bad row copy");
+    const size_t row_bytes = static_cast<size_t>(E) * sizeof(float);
+    sycl::event last;
+    for (int i = 0; i < n; ++i) {
+        if (src_row[i] < 0 || src_row[i] > 255 || dst_row[i] < 0 || dst_row[i] > 255)
+            throw std::invalid_argument("gemma4 MTP: bad row copy");
+        const float* a = src + static_cast<size_t>(src_row[i]) * static_cast<size_t>(E);
+        float* b = dst + static_cast<size_t>(dst_row[i]) * static_cast<size_t>(E);
+        last = prof_emit(q.memcpy(b, a, row_bytes));
+    }
+    return last;
+}
+
+// SLM of one Gemma4MtpWideAttnKernel work-group at the longest history.
+inline size_t gemma4_mtp_wide_attn_slm_bytes(int n_heads, int head_dim) noexcept {
+    const int splits = std::max(1, detail::gqa_splitk_row_splits(std::numeric_limits<int>::max(), n_heads, head_dim));
+    return static_cast<size_t>(splits) * (static_cast<size_t>(head_dim) + 2) * sizeof(float);
+}
+
+template <bool Q8, bool IsRing, int HD>
+inline sycl::event launch_gemma4_mtp_wide_splitk(
+    sycl::queue& q, const float* Q, const Gemma4MtpWideKvView& view, float* out, int B, const int32_t* d_slot,
+    const int32_t* d_P, int max_len, int n_heads, int window, float scale
+) {
+    using K = Gemma4MtpWideAttnKernel<Q8, IsRing, HD>;
+    const size_t splits = static_cast<size_t>(std::max(1, detail::gqa_splitk_row_splits(max_len, n_heads, HD)));
+    return prof_emit(q.submit([&](sycl::handler& h) {
+        sycl::local_accessor<float, 1> part_o(splits * HD, h), part_ms(splits * 2, h);
+        h.parallel_for(sycl::nd_range<1>(static_cast<size_t>(B) * n_heads * K::WG, K::WG),
+                       K{Q, view, out, d_slot, d_P, n_heads, window, scale, part_o, part_ms});
+    }));
+}
+
+// Attention of B query rows, each at the cell after its slot's cells [0, P[b]), in the bits of draft()'s attention.
+// draft() (launch_gqa_attn_impl at M = 1) uses split-K from 128 keys on, and the generic striped kernel below that and
+// where the ring window wraps. Rows are launched in runs of the same route: Gemma4MtpWideAttnKernel, or the generic wide
+// kernel. P is the host copy of d_P; d_qpos[b] = P[b] - 1. window 0: no sliding window.
+// splitk_wrapped_ring: split-K also where the ring window wraps. That is the serial target, which puts such a window in order
+// first; draft() does not.
+template <bool Q8>
+inline void launch_gemma4_mtp_wide_attn(
+    sycl::queue& q, const float* Q, const Gemma4MtpWideKvView& view, bool ring, float* out, int B,
+    const int32_t* P, const int32_t* d_slot, const int32_t* d_P, const int32_t* d_qpos, int n_heads, int window,
+    float scale, bool splitk_on, bool splitk_wrapped_ring = false
+) {
+    const Gemma4MtpKvView& kv = view.kv;
+    const int HD = kv.head_dim;
+    const auto misaligned = [](const void* p, uintptr_t mask) { return (reinterpret_cast<uintptr_t>(p) & mask) != 0u; };
+    const bool splitk = splitk_on && (HD == 256 || HD == 512) &&
+                        !(Q8 ? misaligned(kv.k_q8, 7u) || misaligned(kv.v_q8, 7u)
+                             : misaligned(kv.k_f16, 15u) || misaligned(kv.v_f16, 15u));
+    const auto row_len = [&](int b) { return window > 0 ? std::min(P[b], window) : P[b]; };
+    const auto is_splitk = [&](int b) {
+        if (!splitk || row_len(b) < 128 || detail::gqa_splitk_row_splits(row_len(b), n_heads, HD) <= 0) return false;
+        return !ring || splitk_wrapped_ring ||
+               !gemma4_ring::native::read_span(P[b] - 1, 1, window, view.slot_kv_cap).wraps;
+    };
+    for (int b0 = 0; b0 < B; ) {
+        const bool sk = is_splitk(b0);
+        int b1 = b0 + 1, max_len = row_len(b0);
+        for (; b1 < B && is_splitk(b1) == sk; ++b1) max_len = std::max(max_len, row_len(b1));
+        const int n = b1 - b0;
+        const size_t off = static_cast<size_t>(b0) * n_heads * HD;
+        if (sk) {
+            const auto run = [&]<bool IsRing>() {
+                if (HD == 512)
+                    launch_gemma4_mtp_wide_splitk<Q8, IsRing, 512>(q, Q + off, view, out + off, n, d_slot + b0, d_P + b0,
+                                                                  max_len, n_heads, window, scale);
+                else
+                    launch_gemma4_mtp_wide_splitk<Q8, IsRing, 256>(q, Q + off, view, out + off, n, d_slot + b0, d_P + b0,
+                                                                  max_len, n_heads, window, scale);
+            };
+            if (ring) run.template operator()<true>();
+            else      run.template operator()<false>();
+        } else if (ring) {
+            prof_emit(gemma4_ring::native::launch_gqa_attn_ring_auto<Q8, true>(
+                q, Q + off, kv.k_f16, kv.v_f16, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, out + off, n, 0, d_slot + b0,
+                d_qpos + b0, view.slot_kv_cap, n_heads, kv.n_kv_heads, HD, scale, window));
+        } else {
+            launch_gqa_attn_wide_impl<Q8>(q, Q + off, kv.k_f16, kv.v_f16, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, out + off, n,
+                                          d_slot + b0, d_qpos + b0, view.slot_kv_cap, n_heads, kv.n_kv_heads, HD, scale,
+                                          window);
+        }
+        b0 = b1;
+    }
+}
+// END Gemma4 wide MTP kernels
+#endif // B70_XE_LPG
+
 // What the drafter needs to know about the target (validated against the assistant GGUF).
 struct Gemma4MtpTargetInfo {
     int n_embd = 0;
     int vocab = 0;
     int swa_window = 0;
+    int swa_ring_cap = 0;      // > 0: swa_kv is a circular ring of this many rows (position p in row p % cap); 0: linear
     float rms_eps = 1e-6f;
     Gemma4MtpKvView swa_kv;    // target layer n_layer - 2 (resolved through its kv_source)
     Gemma4MtpKvView full_kv;   // target layer n_layer - 1
@@ -483,6 +846,7 @@ public:
     int vocab = 0;
     int lm_rows = 0;         // scored LM-head rows (vocab, or the B70_GEMMA4_MTP_SHORTLIST prefix)
     int swa_window = 0;
+    int swa_ring_cap = 0;    // rows of the target's circular SWA K/V (Gemma4MtpTargetInfo); 0 = linear rows
     float rms_eps = 1e-6f;
     // Wave-15K (B70_GEMMA4_POST_FUSE, default on, the target's Wave-15J switch; in-order queue): each layer's
     // post-attention tail + ffn_norm and post-FFN tail + layer_output_scale + next attn_norm / output_norm run as one
@@ -515,6 +879,22 @@ public:
     float* d_act = nullptr;
     float* d_logits = nullptr;  // [lm_rows] (rank 0's [shard_v] rows when sharded)
     int32_t h_pending_tok = 0;  // pageable host source for the d_ids[0] upload (kept alive across the step)
+
+#ifndef B70_XE_LPG
+    // Scratch of draft_wide(), allocated by init_wide() only: [wide_max_b] rows, except the logits.
+    static constexpr int WIDE_LM_CHUNK = 4;     // LM-head rows per pass: 4 x 262144 logits = 4 MiB
+    static constexpr int WIDE_GEMM_ROWS = 4;    // <= 6: from 7 rows on, wide Q4_0_P outputs are summed in another order than at M = 1
+    int wide_max_b = 0;                         // 0: init_wide() has not run
+    Gemma4MtpWideKvView kv_w_swa, kv_w_full;
+    int32_t* d_w_toks = nullptr;                // [MAX_DRAFT + 1][B]: row 0 = pending tokens, row s + 1 = draft s
+    int32_t* d_w_rows = nullptr;                // [3][B]: slot, P, P - 1
+    float *d_w_emb = nullptr, *d_w_xh = nullptr, *d_w_h = nullptr, *d_w_x = nullptr, *d_w_norm = nullptr;
+    float *d_w_tmp = nullptr, *d_w_q = nullptr, *d_w_attn = nullptr, *d_w_gate = nullptr, *d_w_up = nullptr;
+    float *d_w_act = nullptr, *d_w_logits = nullptr;
+    // Pageable ends of the copies (WideHostDmaGuard). Null after a failed wait: draft_wide() then makes new ones.
+    std::shared_ptr<std::vector<int32_t>> h_w_toks_, h_w_rows_, h_w_out_;
+    uint64_t wide_ctx_id_ = ::b70::dma::kAnyHostContextId;   // quarantine_ctx_id of init_wide()'s device
+#endif
 
     // Wave-14A vocab-sharded LM head (shard_tp > 1). Rank 0 is this object's dev (tok_embd = its shard, d_norm its
     // input, d_logits its scores); ranks 1.. live in shard_ranks[r] on their own cards.
@@ -695,6 +1075,11 @@ public:
         if (key_len != val_len || key_len_swa != val_len_swa) fail("key_length != value_length");
         if (swa_window != tgt.swa_window)
             fail("sliding_window " + std::to_string(swa_window) + " != target " + std::to_string(tgt.swa_window));
+        // draft() reads swa_window - 1 rows: at least one, and no more than the ring holds.
+        swa_ring_cap = tgt.swa_ring_cap;
+        if (swa_ring_cap != 0 && (swa_window < 2 || swa_ring_cap < swa_window))
+            fail("SWA ring of " + std::to_string(swa_ring_cap) + " rows does not hold a sliding window of " +
+                 std::to_string(swa_window));
 
         const TensorInfo& te = g.require("token_embd.weight");
         vocab = static_cast<int>(te.ne[1]);
@@ -1262,13 +1647,34 @@ public:
                 // Row at pos0 = P - 1 reads cells [0, P); a window of swa_window - 1 gives llama's mask for a query
                 // at P (p - p0 < n_swa) over the cells that exist.
                 const int win = lw.is_swa ? swa_window - 1 : 0;
-                if (kv.k_q8) {
+                // On the target's ring, rows that do not wrap are read by the same kernels at a position rebased by a
+                // multiple of cap (same window length, so the same route and bits as linear K/V). Wrapped rows go to the
+                // ring kernel, which may round differently from split-K: that can change a draft, never a target token.
+                int kv_pos0 = P - 1;
+                bool on_ring = false;
+                if (lw.is_swa && swa_ring_cap > 0) {
+                    const auto live = gemma4_ring::native::read_span(P - 1, 1, win, swa_ring_cap);
+                    if (!live.ok) throw std::runtime_error("gemma4 MTP: SWA ring span does not fit cap");
+                    on_ring = live.wraps;
+                    kv_pos0 = live.direct_pos0;
+                }
+                if (on_ring) {
+                    if (kv.k_q8) {
+                        prof_emit(gemma4_ring::native::launch_gqa_attn_ring_auto<true, false>(
+                            q, d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, d_attn, 1, P - 1, nullptr, nullptr,
+                            swa_ring_cap, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win));
+                    } else {
+                        prof_emit(gemma4_ring::native::launch_gqa_attn_ring_auto<false, false>(
+                            q, d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr, d_attn, 1, P - 1, nullptr, nullptr,
+                            swa_ring_cap, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win));
+                    }
+                } else if (kv.k_q8) {
                     launch_gqa_attn_impl<true>(q, d_q, nullptr, nullptr, kv.k_q8, kv.k_sc, kv.v_q8, kv.v_sc, d_attn,
-                                               1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
+                                               1, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
                                                kernel_plan::ops_dispatch_plan<true>());
                 } else {
                     launch_gqa_attn_impl<false>(q, d_q, kv.k_f16, kv.v_f16, nullptr, nullptr, nullptr, nullptr, d_attn,
-                                                1, P - 1, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
+                                                1, kv_pos0, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, win, nullptr, 0, &gqa_splitk_ws,
                                                 kernel_plan::ops_dispatch_plan<false>());
                 }
                 launch_gemm(q, lw.wo.type, lw.wo.ptr, d_attn, d_tmp, n_embd, q_dim, 1);
@@ -1341,6 +1747,216 @@ public:
         }
         q.wait_and_throw();
     }
+
+#ifndef B70_XE_LPG
+    // Device bytes that init_wide(max_b) allocates.
+    size_t wide_scratch_bytes(int max_b) const noexcept {
+        size_t q_dim = 0;
+        for (const Layer& lw : layers) q_dim = std::max(q_dim, static_cast<size_t>(n_heads) * lw.head_dim);
+        const size_t B = static_cast<size_t>(std::max(max_b, 0)), E = static_cast<size_t>(n_embd);
+        const size_t T = static_cast<size_t>(n_embd_tgt), F = static_cast<size_t>(n_ff), V = static_cast<size_t>(lm_rows);
+        const size_t ints = (static_cast<size_t>(MAX_DRAFT) + 1 + 3) * B;
+        const size_t floats = B * (T + 2 * T + T + 3 * E + 2 * q_dim + 2 * F + F + F) + WIDE_LM_CHUNK * V;
+        return ints * sizeof(int32_t) + floats * sizeof(float);
+    }
+    // Back to the state before init_wide(). The device memory is the caller's to free (Gemma4WideAllocMark).
+    void reset_wide() noexcept {
+        wide_max_b = 0;
+        kv_w_swa = {};
+        kv_w_full = {};
+        d_w_toks = d_w_rows = nullptr;
+        d_w_emb = d_w_xh = d_w_h = d_w_x = d_w_norm = d_w_tmp = d_w_q = d_w_attn = d_w_gate = d_w_up = d_w_act = d_w_logits = nullptr;
+        h_w_toks_.reset();
+        h_w_rows_.reset();
+        h_w_out_.reset();
+    }
+    // Scratch for draft_wide() on up to max_b slots of slot_ctx rows each. False (and nothing allocated) when the card
+    // cannot hold it, an allocation fails or the drafter is vocab-sharded; *why then says so.
+    bool init_wide(DeviceContext& dev, int max_b, int slot_ctx, std::string* why = nullptr) {
+        const auto no = [&](const std::string& w) { if (why) *why = w; return false; };
+        if (wide_max_b > 0) return max_b <= wide_max_b ? true : no("already sized for fewer slots");
+        if (max_b < 1 || slot_ctx < 1) return no("no slots");
+        if (shard_tp != 1) return no("the drafter's LM head is sharded");
+        if (!dev.q.is_in_order()) return no("the queue is not in order");
+        size_t q_dim = 0, slm = 0;
+        for (const Layer& lw : layers) {
+            // Serial split-K also takes HD128, the wide kernels do not: other bits.
+            if (lw.head_dim != 256 && lw.head_dim != 512) return no("unsupported drafter head_dim for wide split-K parity");
+            if (lw.is_swa && swa_window < 2) return no("unsupported drafter SWA window < 2 for wide split-K parity");
+            const int kvh = lw.is_swa ? kv_swa.n_kv_heads : kv_full.n_kv_heads;
+            if (lw.head_dim == 256 && !lw.is_swa && kvh > 0 &&
+                (n_heads % kvh) == 0 && ((n_heads / kvh) % 4) == 0 && (n_heads / 4) >= 32) {
+                return no("unsupported drafter FlashDecode geometry for wide split-K parity");
+            }
+            q_dim = std::max(q_dim, static_cast<size_t>(n_heads) * lw.head_dim);
+            slm = std::max(slm, gemma4_mtp_wide_attn_slm_bytes(n_heads, lw.head_dim));
+        }
+        if (slm > dev.q.get_device().get_info<sycl::info::device::local_mem_size>()) return no("too little local memory");
+        const size_t B = static_cast<size_t>(max_b), E = static_cast<size_t>(n_embd), T = static_cast<size_t>(n_embd_tgt);
+        const size_t F = static_cast<size_t>(n_ff), V = static_cast<size_t>(lm_rows);
+        const size_t bytes = wide_scratch_bytes(max_b);
+        if (!vram_alloc_fits(dev.vram_limit(), dev.total_vram_bytes, bytes))
+            return no("no room for " + std::to_string(bytes >> 20) + " MiB of scratch");
+        Gemma4WideAllocMark mark(dev);
+        try {
+            d_w_toks = dev.alloc_dev<int32_t>((static_cast<size_t>(MAX_DRAFT) + 1) * B);
+            d_w_rows = dev.alloc_dev<int32_t>(3 * B);
+            d_w_emb = dev.alloc_dev<float>(B * T);
+            d_w_xh = dev.alloc_dev<float>(B * 2 * T);
+            d_w_h = dev.alloc_dev<float>(B * T);
+            d_w_x = dev.alloc_dev<float>(B * E);
+            d_w_norm = dev.alloc_dev<float>(B * E);
+            d_w_tmp = dev.alloc_dev<float>(B * E);
+            d_w_q = dev.alloc_dev<float>(B * q_dim);
+            d_w_attn = dev.alloc_dev<float>(B * q_dim);
+            d_w_gate = dev.alloc_dev<float>(B * 2 * F);   // [gate | up] rows when fused
+            d_w_up = dev.alloc_dev<float>(B * F);
+            d_w_act = dev.alloc_dev<float>(B * F);
+            d_w_logits = dev.alloc_dev<float>(WIDE_LM_CHUNK * V);
+            h_w_toks_ = std::make_shared<std::vector<int32_t>>(B);
+            h_w_rows_ = std::make_shared<std::vector<int32_t>>(3 * B);
+            h_w_out_ = std::make_shared<std::vector<int32_t>>(static_cast<size_t>(MAX_DRAFT) * B);
+        } catch (const std::exception& e) {
+            mark.rollback();
+            reset_wide();
+            return no(std::string("allocation failed: ") + e.what());
+        }
+        wide_ctx_id_ = dev.quarantine_ctx_id;
+        kv_w_swa = {kv_swa, swa_ring_cap > 0 ? swa_ring_cap : slot_ctx};
+        kv_w_full = {kv_full, slot_ctx};
+        wide_max_b = max_b;
+        return true;
+    }
+
+    // Draft k tokens for each of B slots in one batch. Batch row b stands for slots[b], whose target K/V holds cells
+    // [0, P_arr[b]); pending_toks[b] is the token the target will write at P_arr[b].
+    //   d_wide_h     device, [max slots, n_embd_tgt], indexed by SLOT: row slots[b] is the target's post-output_norm
+    //                hidden row of the token before the pending one. Read only.
+    //   out_drafts   host, out_drafts[b * k + step]
+    // Every slot gets the tokens draft() gives it alone, whatever the other rows are. Needs init_wide(), tp == 1 and the
+    // in-order queue of that device; 1 <= B <= wide_max_b, 1 <= k <= MAX_DRAFT, 1 <= P_arr[b] <= slot context. One host
+    // sync at the end. pr: the draft() profile buckets.
+    void draft_wide(sycl::queue& q, const DevWeight& target_emb, const int32_t* slots, const int32_t* P_arr,
+                    const int32_t* pending_toks, const float* d_wide_h, int B, int k, int32_t* out_drafts,
+                    ProfAccum* pr = nullptr) {
+        if (B <= 0 || k <= 0) return;
+        if (wide_max_b <= 0 || shard_tp != 1) throw std::logic_error("gemma4 MTP: draft_wide without init_wide");
+        if (B > wide_max_b) throw std::invalid_argument("gemma4 MTP: more rows than wide slots");
+        if (k > MAX_DRAFT) throw std::invalid_argument("gemma4 MTP: draft depth > 4");
+        if (!slots || !P_arr || !pending_toks || !d_wide_h || !out_drafts)
+            throw std::invalid_argument("gemma4 MTP: null draft_wide argument");
+        if (!q.is_in_order()) throw std::invalid_argument("gemma4 MTP: draft_wide needs an in-order queue");
+        const size_t BB = static_cast<size_t>(B), max_b = static_cast<size_t>(wide_max_b);
+        if (!h_w_toks_) h_w_toks_ = std::make_shared<std::vector<int32_t>>(max_b);
+        if (!h_w_rows_) h_w_rows_ = std::make_shared<std::vector<int32_t>>(3 * max_b);
+        if (!h_w_out_) h_w_out_ = std::make_shared<std::vector<int32_t>>(static_cast<size_t>(MAX_DRAFT) * max_b);
+        int32_t *h_toks = h_w_toks_->data(), *h_rows = h_w_rows_->data(), *h_out = h_w_out_->data();
+        for (size_t b = 0; b < BB; ++b) {
+            if (slots[b] < 0 || slots[b] >= wide_max_b) throw std::invalid_argument("gemma4 MTP: bad slot");
+            if (P_arr[b] <= 0 || P_arr[b] > kv_w_full.slot_kv_cap)
+                throw std::invalid_argument("gemma4 MTP: nothing in the target KV to attend to");
+            h_toks[b] = pending_toks[b];
+            h_rows[b] = slots[b];
+            h_rows[BB + b] = P_arr[b];
+            h_rows[2 * BB + b] = P_arr[b] - 1;
+        }
+        const float emb_scale = std::sqrt(static_cast<float>(n_embd_tgt));
+        const int32_t *d_slot = d_w_rows, *d_P = d_w_rows + B, *d_qpos = d_w_rows + 2 * BB;
+        // Every row on the kernel family of M = 1.
+        const ::b70::VerifyScope verify(B > 1);
+        const auto gemm = [&](const DevWeight& w, const float* X, float* Y, int N, int K) {
+            for (int off = 0; off < B; off += WIDE_GEMM_ROWS)
+                launch_gemm(q, w.type, w.ptr, X + static_cast<size_t>(off) * K, Y + static_cast<size_t>(off) * N, N, K,
+                            std::min(WIDE_GEMM_ROWS, B - off));
+        };
+        WideHostDmaGuard toks_guard(q, h_w_toks_, wide_ctx_id_), rows_guard(q, h_w_rows_, wide_ctx_id_),
+            out_guard(q, h_w_out_, wide_ctx_id_);
+        q.memcpy(d_w_toks, h_toks, BB * sizeof(int32_t));
+        q.memcpy(d_w_rows, h_rows, 3 * BB * sizeof(int32_t));
+        for (int s = 0; s < k; ++s) {
+            {
+                Gemma4ProfSpan _(q, pr, "mtp_draft_proj");
+                launch_embed_lookup(q, target_emb.type, target_emb.ptr, d_w_toks + static_cast<size_t>(s) * BB, d_w_emb, B,
+                                    n_embd_tgt, emb_scale);
+                prof_emit(q.parallel_for(sycl::nd_range<1>(BB * 256, 256), Gemma4MtpWideConcatKernel{
+                    d_w_emb, s == 0 ? d_wide_h : d_w_h, s == 0 ? d_slot : nullptr, d_w_xh, n_embd_tgt}));
+                gemm(pre_proj, d_w_xh, d_w_x, n_embd, 2 * n_embd_tgt);
+            }
+            Gemma4ProfSpan layers_span(q, pr, "mtp_draft_layers");
+            for (int l = 0; l < N_LAYERS; ++l) {
+                const Layer& lw = layers[l];
+                const int q_dim = n_heads * lw.head_dim;
+                if (!post_fuse || l == 0) launch_rmsnorm(q, d_w_x, lw.attn_norm, d_w_norm, B, n_embd, rms_eps);
+                gemm(lw.wq, d_w_norm, d_w_q, q_dim, n_embd);
+                launch_head_rmsnorm(q, d_w_q, lw.q_norm, B, n_heads, lw.head_dim, rms_eps);
+                launch_rope_wide(q, d_w_q, B, n_heads, lw.head_dim, lw.rope_dim, d_P, lw.rope_theta, true,
+                                 lw.is_swa ? nullptr : rope_freqs);
+                const Gemma4MtpWideKvView& view = lw.is_swa ? kv_w_swa : kv_w_full;
+                const bool ring = lw.is_swa && swa_ring_cap > 0;
+                const int win = lw.is_swa ? swa_window - 1 : 0;   // see draft()
+                if (view.kv.k_q8) {
+                    launch_gemma4_mtp_wide_attn<true>(q, d_w_q, view, ring, d_w_attn, B, P_arr, d_slot, d_P, d_qpos, n_heads,
+                                                      win, 1.0f, kernel_plan::ops_dispatch_plan<true>().splitk);
+                } else {
+                    launch_gemma4_mtp_wide_attn<false>(q, d_w_q, view, ring, d_w_attn, B, P_arr, d_slot, d_P, d_qpos, n_heads,
+                                                       win, 1.0f, kernel_plan::ops_dispatch_plan<false>().splitk);
+                }
+                gemm(lw.wo, d_w_attn, d_w_tmp, n_embd, q_dim);
+                if (post_fuse) {
+                    launch_gemma4_mtp_tail_norm(q, d_w_x, d_w_tmp, lw.post_attn_norm, nullptr, lw.ffn_norm, d_w_norm, B,
+                                                n_embd, rms_eps);
+                } else {
+                    launch_rmsnorm(q, d_w_tmp, lw.post_attn_norm, d_w_norm, B, n_embd, rms_eps);
+                    launch_add_inplace(q, d_w_x, d_w_norm, BB * n_embd);
+                    launch_rmsnorm(q, d_w_x, lw.ffn_norm, d_w_norm, B, n_embd, rms_eps);
+                }
+                if (lw.fused_gu) {
+                    gemm(lw.wgu, d_w_norm, d_w_gate, 2 * n_ff, n_embd);
+                    prof_emit(q.parallel_for(sycl::nd_range<1>(BB * 256, 256),
+                                             Gemma4MtpWideGegluKernel{d_w_gate, d_w_act, n_ff}));
+                } else {
+                    gemm(lw.wgate, d_w_norm, d_w_gate, n_ff, n_embd);
+                    gemm(lw.wup, d_w_norm, d_w_up, n_ff, n_embd);
+                    launch_geglu(q, d_w_gate, d_w_up, d_w_act, B, n_ff);
+                }
+                gemm(lw.wdown, d_w_act, d_w_tmp, n_embd, n_ff);
+                if (post_fuse) {
+                    const float* next_norm = l + 1 < N_LAYERS ? layers[l + 1].attn_norm : output_norm;
+                    launch_gemma4_mtp_tail_norm(q, d_w_x, d_w_tmp, lw.post_ffn_norm, lw.out_scale, next_norm, d_w_norm, B,
+                                                n_embd, rms_eps);
+                } else {
+                    launch_rmsnorm(q, d_w_tmp, lw.post_ffn_norm, d_w_norm, B, n_embd, rms_eps);
+                    launch_add_inplace(q, d_w_x, d_w_norm, BB * n_embd);
+                    launch_scale_by_dev_scalar(q, d_w_x, lw.out_scale, BB * n_embd);
+                }
+            }
+            if (!post_fuse) launch_rmsnorm(q, d_w_x, output_norm, d_w_norm, B, n_embd, rms_eps);
+            layers_span.end();
+            {
+                Gemma4ProfSpan _(q, pr, "mtp_draft_lmhead");
+                int32_t* d_next = d_w_toks + static_cast<size_t>(s + 1) * BB;
+                for (int off = 0; off < B; off += WIDE_LM_CHUNK) {
+                    const int n = std::min(WIDE_LM_CHUNK, B - off);
+                    launch_gemm(q, tok_embd.type, tok_embd.ptr, d_w_norm + static_cast<size_t>(off) * n_embd, d_w_logits,
+                                lm_rows, n_embd, n);
+                    launch_argmax_batched(q, d_w_logits, n, lm_rows, d_next + off);
+                }
+            }
+            if (s + 1 < k) {
+                Gemma4ProfSpan _(q, pr, "mtp_draft_proj");
+                gemm(post_proj, d_w_norm, d_w_h, n_embd_tgt, n_embd);
+            }
+        }
+        q.memcpy(h_out, d_w_toks + BB, static_cast<size_t>(k) * BB * sizeof(int32_t));
+        q.wait_and_throw();
+        toks_guard.done();
+        rows_guard.done();
+        out_guard.done();
+        for (size_t b = 0; b < BB; ++b)
+            for (size_t s = 0; s < static_cast<size_t>(k); ++s)
+                out_drafts[b * static_cast<size_t>(k) + s] = h_out[s * BB + b];
+    }
+#endif // B70_XE_LPG
 };
 
 } // namespace b70

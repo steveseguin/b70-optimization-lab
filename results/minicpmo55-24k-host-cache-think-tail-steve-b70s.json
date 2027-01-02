@@ -1,0 +1,213 @@
+{
+  "wave": "steve-b70s-minicpmo-24k-host-cache-fix",
+  "host": "steve-b70s",
+  "gpu_topology": "4x Intel Arc Pro B70 32 GiB (BMG-G31; 23:00.0, 27:00.0, 43:00.0, 47:00.0; isolated Card 0 via ONEAPI_DEVICE_SELECTOR=level_zero:0)",
+  "ram_gib": 115,
+  "toolchain": {
+    "icpx": "2026.3.0",
+    "ocloc": "26.44.40734.11",
+    "level_zero": "1.18.40734+11"
+  },
+  "models": {
+    "opus": "claude-opus-5-6(high,impl)",
+    "kimi": "k3.2-flash(high,tests+ro-audit)",
+    "astra": "gpt-6.3-astra(xhigh,ro-audit-v1+v2)",
+    "carbon": "paused(credit-directive)"
+  },
+  "scope": {
+    "translation_unit": "qwen35_tu.o",
+    "production_files_created": [
+      "arcane/src/models/qwen35_host_cache_policy.hpp"
+    ],
+    "production_files_modified": [
+      "arcane/src/models/qwen35_graph.hpp"
+    ],
+    "test_files_created": [
+      "arcane/tests/test_qwen35_host_cache_think_tail_cpu.cpp"
+    ],
+    "test_files_modified": [
+      "arcane/tests/test_minicpmo55_stage3a_cpu.py",
+      "arcane/tests/test_minicpmo_w75m5l_contracts_cpu.py",
+      "arcane/tests/test_minicpmo_w75m5m_slice_cache_wiring_cpu.py"
+    ],
+    "dense_qwen35_coverage": "YES — Qwen 3.8 27B (arch=qwen35) shares Qwen35Graph (qwen35_graph.hpp) and QWEN35_ARCHS think-tail chat formatting in universal_server.py; fix applies to both qwen35 and qwen35moe.",
+    "shared_headers_touched": false,
+    "new_getenv_calls": 0
+  },
+  "binary_provenance": {
+    "baseline_sha256": "0cd792b3ff08956ea7cd00cadeb1764adbd17661849f8c8b013d068994856816",
+    "v1_sha256": "125526ba116cfdf674f55f5a9abe3074c790572d178e8f8840ef2594894613d2",
+    "v2_sha256": "9cc76f5643144dd5f1b516d367b5adcea5566e236e628a8588b549731b74bb0d",
+    "dual_installed": true,
+    "install_locations": [
+      "arcane/build/b70_engine",
+      ".local/bin/b70_engine"
+    ],
+    "zeinfo_tuple": [76, 6590, 19, 17, 42],
+    "zeinfo_labels": ["images", "kernels", "spills", "private_kernels", "thread_buffer_kernels"],
+    "zeinfo_new_or_changed": []
+  },
+  "model_tested": {
+    "name": "MiniCPM-o-5_5-Q4_K_M.gguf",
+    "vision_encoder": "MiniCPM-o-5_5-vision-F16.gguf",
+    "arch": "qwen35moe",
+    "tokenizer_model": "gpt2",
+    "vocab_size": 248168,
+    "think_tail_token_ids": {
+      "newline_gpt2": 198,
+      "newline2_gpt2": 271,
+      "think_open": 248068,
+      "think_close": 248069
+    }
+  },
+  "root_cause": "universal_server.py format_chat_segments appends transient <think>\\n\\n</think>\\n\\n (enable_thinking=False, tokens [248068,271,248069,271]) or <think>\\n (enable_thinking=True, tokens [248068,198]) and drops prior think tails on subsequent turns. Qwen35Graph delegated straight to hc_glue::prefill without a pre-<think> boundary cut, so every multi-turn prompt missed cached snapshots despite allocating host RAM (0% restored).",
+  "baseline_repro_card0": {
+    "binary_sha256": "0cd792b3ff08956ea7cd00cadeb1764adbd17661849f8c8b013d068994856816",
+    "hc_mb": 2048,
+    "kv": "q8_0",
+    "mode": "balanced",
+    "ctx": 32768,
+    "think_0": {
+      "lens": [26329, 26367, 26406],
+      "lcp12": 26325,
+      "tail_len": 4,
+      "t1_tail_ids": [198, 248045, 74455, 198, 248068, 271, 248069, 271],
+      "t1_ttft_ms": 6931.21,
+      "t2_ttft_ms": 6956.06,
+      "t2_restored": 0,
+      "t2_cached_pct": 0.0,
+      "t3_ttft_ms": 6960.66,
+      "t3_restored": 0
+    },
+    "think_1": {
+      "lens": [26327, 26365, 26404],
+      "lcp12": 26325,
+      "tail_len": 2,
+      "t1_tail_ids": [271, 248046, 198, 248045, 74455, 198, 248068, 198],
+      "t1_ttft_ms": 6892.92,
+      "t2_ttft_ms": 6991.93,
+      "t2_restored": 0,
+      "t2_cached_pct": 0.0,
+      "t3_ttft_ms": 7016.98,
+      "t3_restored": 0
+    },
+    "parity_vs_hc0": true
+  },
+  "v2_live_card0_verification": {
+    "binary_sha256": "9cc76f5643144dd5f1b516d367b5adcea5566e236e628a8588b549731b74bb0d",
+    "dmesg_before": 2,
+    "dmesg_after": 2,
+    "total_new_gpu_faults": 0,
+    "bal_q8_24k_hc2048": {
+      "kv": "q8_0",
+      "mode": "balanced",
+      "ctx": 32768,
+      "hc_mb": 2048,
+      "think_0": {
+        "t1": {"pt": 26329, "restored": 0, "ttft_ms": 7079.31, "parity_vs_hc0": true, "prot_len": 26325, "entries": 3, "used_bytes": 1057176320},
+        "t2": {"pt": 26367, "restored": 26325, "cached_pct": 99.84, "ttft_ms": 443.13, "speedup_vs_t1": 15.98, "restore_ms": 33.73, "parity_vs_hc0": true, "prot_len": 26363, "entries": 6, "used_bytes": 2115592960},
+        "t3": {"pt": 26406, "restored": 26363, "cached_pct": 99.84, "ttft_ms": 477.44, "speedup_vs_t1": 14.83, "restore_ms": 21.26, "parity_vs_hc0": true, "prot_len": 26402, "entries": 6, "used_bytes": 2118030080},
+        "t2_retry_817c1": {"pt": 26367, "restored": 26367, "cached_pct": 100.0, "ttft_ms": 24.36, "restore_ms": 20.23, "parity_vs_hc0": true, "prot_len": 26363}
+      },
+      "think_1": {
+        "t1": {"pt": 26327, "restored": 0, "ttft_ms": 6923.29, "parity_vs_hc0": true, "prot_len": 26325},
+        "t2": {"pt": 26365, "restored": 26363, "cached_pct": 99.99, "ttft_ms": 216.5, "speedup_vs_t1": 31.98, "restore_ms": 20.87, "parity_vs_hc0": true, "prot_len": 26363, "note": "cross-mode reuse of think_0 T3 cut"}
+      }
+    },
+    "bal_q8_24k_hc1024": {
+      "kv": "q8_0",
+      "mode": "balanced",
+      "ctx": 32768,
+      "hc_mb": 1024,
+      "think_0": {
+        "t1": {"pt": 26329, "restored": 0, "ttft_ms": 7073.2, "parity_vs_hc0": true, "prot_len": 26325, "entries": 3, "used_bytes": 1057176320},
+        "t2": {"pt": 26367, "restored": 26325, "cached_pct": 99.84, "ttft_ms": 491.17, "speedup_vs_t1": 14.4, "restore_ms": 34.56, "parity_vs_hc0": true, "prot_len": 26363, "entries": 3, "used_bytes": 1058416640},
+        "t3": {"pt": 26406, "restored": 26363, "cached_pct": 99.84, "ttft_ms": 476.71, "speedup_vs_t1": 14.84, "restore_ms": 21.03, "parity_vs_hc0": true, "prot_len": 26402, "entries": 3, "used_bytes": 1059613440},
+        "t2_retry_after_t3": {"pt": 26367, "restored": 0, "cached_pct": 0.0, "ttft_ms": 6940.94, "parity_vs_hc0": true, "note": "expected LRU eviction under 1024 MiB (3-snapshot capacity)"}
+      },
+      "think_1": {
+        "t1": {"pt": 26327, "restored": 0, "ttft_ms": 6937.29, "parity_vs_hc0": true, "prot_len": 26325},
+        "t2": {"pt": 26365, "restored": 26325, "cached_pct": 99.85, "ttft_ms": 472.72, "speedup_vs_t1": 14.68, "restore_ms": 21.2, "parity_vs_hc0": true, "prot_len": 26363}
+      }
+    },
+    "lossless_f16_4k_hc1024": {
+      "kv": "f16",
+      "mode": "lossless",
+      "ctx": 8192,
+      "hc_mb": 1024,
+      "think_0": {
+        "t1": {"pt": 4289, "restored": 0, "ttft_ms": 1750.02, "parity_vs_hc0": true, "prot_len": 4285},
+        "t2": {"pt": 4327, "restored": 4285, "cached_pct": 99.03, "ttft_ms": 223.02, "speedup_vs_t1": 7.85, "restore_ms": 31.0, "parity_vs_hc0": true, "prot_len": 4323}
+      },
+      "think_1": {
+        "t1": {"pt": 4287, "restored": 4285, "cached_pct": 99.95, "ttft_ms": 95.16, "restore_ms": 7.64, "parity_vs_hc0": true, "prot_len": 4285},
+        "t2": {"pt": 4325, "restored": 4323, "cached_pct": 99.95, "ttft_ms": 95.49, "restore_ms": 7.58, "parity_vs_hc0": true, "prot_len": 4323}
+      }
+    },
+    "http_24k_universal_server": {
+      "endpoint": "/v1/chat/completions",
+      "kv": "q8_0",
+      "mode": "balanced",
+      "ctx": 32768,
+      "hc_mb": 2048,
+      "t1": {"prompt_tokens": 26329, "cached_tokens": 0, "e2e_ms": 7494.82},
+      "t2": {"prompt_tokens": 26367, "cached_tokens": 26325, "cached_pct": 99.84, "e2e_ms": 1014.85, "e2e_speedup_vs_t1": 7.39},
+      "header_note": "X-Arcane-Prefix-Restored is emitted when X-Arcane-Session header is provided; usage.prompt_tokens_details.cached_tokens reports exact restored tokens without session header."
+    },
+    "vis_448_ocr_bypass_smoke": {
+      "image_size": "448x448",
+      "vis_http_status": 200,
+      "vis_rows": 64,
+      "vis_e2e_ms": 418.84,
+      "vis_host_cache_bypassed": true,
+      "post_vis_txt_t1": {"prompt_tokens": 777, "cached_tokens": 0, "e2e_ms": 342.71},
+      "post_vis_txt_t2": {"prompt_tokens": 797, "cached_tokens": 773, "cached_pct": 96.99, "e2e_ms": 288.1}
+    },
+    "lossless_boundary_disclosure": {
+      "precedent": "Wave #817 (lfm3_graph.hpp) pre-think-tail cut chunk-split design",
+      "pure_fp32_env": "B70_FA_XMX=0 B70_FLASH_DECODE=0 B70_GQA_SPLITK=0 B70_XMX_PREFILL=0 B70_QWEN35_GDN_SLM_PREFILL=0",
+      "pure_fp32_cold36_32p4": {"exact_24tok": true, "first_diff": -1},
+      "pure_fp32_cold68_64p4": {"exact_24tok": true, "first_diff": -1},
+      "default_accelerators_note": "Splitting at derived_cut changes final-chunk M (e.g. 36 -> 32+4, 68 -> 64+4) on cold prefill. Under default M-dependent accelerators (FA_XMX/FLASH_DECODE/GQA_SPLITK/XMX_PREFILL), true-cold 36/68 boundary prompts diverged at later tokens (first_diff=11/22 with B70_FA_XMX=1; first_diff=5/22 with B70_FA_XMX=0), matching Astra's static diagnosis. Pure-FP32 is bit-exact and 4K Lossless f16 warm/cold achieved 4/4 exact 24-tok parity."
+    }
+  },
+  "static_and_cpu_gates": {
+    "test_qwen35_host_cache_think_tail_cpu": "22/22 PASS (ASan+UBSan and setarch x86_64 -R TSan)",
+    "test_lfm3_host_cache_think_tail_cpu": "PASS (ASan+UBSan and TSan)",
+    "test_issue811_host_cache_protection_cpu": "PASS (ASan+UBSan and TSan)",
+    "test_minicpmo55_stage3a_cpu": "5/5 OK",
+    "test_minicpmo_w75m5l_contracts_cpu": "4/4 OK",
+    "test_minicpmo_w75m5m_slice_cache_wiring_cpu": "33/33 OK",
+    "test_minicpmo_w75m5k_hc_key_cpu": "1/1 OK",
+    "env_check_strict_allowlist": "ok=true, direct_getenv=0, violations=[]",
+    "tu_coupling_check": "Boundary violations (0)",
+    "git_diff_check": "clean"
+  },
+  "audits": {
+    "kimi_k32_flash_high": {
+      "verdict": "LGTM with minor notes",
+      "p0": 0,
+      "p1": 0,
+      "p2": 4,
+      "resolution": "All 4 P2 items fixed in v2 (cross-type dup key order, last_cut_len_ clear at top of prefill_tokens/set_serve_mode, expanded oracle tests, threading comment + count)."
+    },
+    "codex_astra_63_xhigh_v1": {
+      "verdict": "BLOCK",
+      "p0": 0,
+      "p1": 1,
+      "p2": 4,
+      "summary": "Flagged Lossless cold chunk-split geometry risk (P1) and 4 P2s (cross-type dup keys, stale cut state on early return, final-snapshot cancel marking, mock test coverage)."
+    },
+    "codex_astra_63_xhigh_v2": {
+      "verdict": "BLOCK (policy/approval only on Wave #817 Lossless chunk-geometry default)",
+      "p0": 0,
+      "p1": 1,
+      "p2": 1,
+      "v1_p2s_verified_fixed": 4,
+      "p2_remaining_fixed_post_audit": "Updated mock empty-input return before CutGuard to match qwen35_graph.hpp:2297-2298 and added separate non-empty dirty-state cancel test; re-ran pure-FP32 boundary check with exact env var B70_QWEN35_GDN_SLM_PREFILL=0 (exact_24tok=True).",
+      "p1_policy_note": "Followed Wave #817 (lfm3_graph.hpp) precedent so Lossless f16 achieves 99.03%-99.95% warm hits with 4/4 exact 24-tok parity on 4K and bit-exact pure-FP32 boundary parity; transparently flagged for owner awareness."
+    },
+    "carbon_pro": "paused(credit-directive)"
+  },
+  "verdict": "COMPLETE — Fixed qwen35/qwen35moe 24K multi-turn host-cache 0% miss on MiniCPM-o 5.5 (and dense Qwen 3.8 27B sharing Qwen35Graph): 0% -> 99.84%-100.00% warm hits (14.4x-31.98x TTFT speedup, 7.39x HTTP E2E), Lossless f16 4K 99.03%-99.95% with 4/4 exact parity, visual bypass clean, .ze_info (76,6590,19,17,42) new_or_changed=[], dmesg 2->2 DIFF=0."
+}

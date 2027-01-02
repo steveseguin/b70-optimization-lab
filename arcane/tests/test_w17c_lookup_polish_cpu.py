@@ -308,6 +308,7 @@ struct Lfm : ModelGraph {
     Device* dev=&storage;
     int cur_pos=0, max_ctx=4096, lookup_draft_k_=7, l_cache, kv_dim=1;
     bool seq_had_picture_=false, vision_=false, in_prefill_=false, q8_kv=false;
+    size_t last_cut_len_=7;
     RuntimePromptLookup lookup_;
     Tokens lookup_hist_;
     hc_glue::GraphHostCache hc;
@@ -345,6 +346,7 @@ struct Lfm : ModelGraph {
         }
         lookup_.configure(7);
         reset();
+        assert(last_cut_len_==0);
         commit_tokens(prefix.data(),int(prefix.size()));
     }
     int current_pos() const override { return cur_pos; }
@@ -389,7 +391,9 @@ static void test_lfm_decode() {
         std::vector<unsigned char> bytes;
         snapshot(bytes,false);
         for (int a=0; a<=7; ++a) for (int eos=0; eos<=1; ++eos) {
+            g.last_cut_len_=7;
             g.reset();
+            assert(g.last_cut_len_==0);
             for (size_t i=0;i<words;++i) assert(g.conv_states_[i]==0);
             snapshot(bytes,true);
             g.commit_tokens(prefix.data(),int(prefix.size()));

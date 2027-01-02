@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: MIT-0
+//
+// Portable Vulkan GLSL 450 compute consumer for ikc:layout/q8_0-planar@1.
+//
+// Layout contract (spec/ikc/layouts/q8_0_planar_v1.md):
+//   qs_u32     : [N][K / 4] packed little-endian signed int8 codes (byte offset 0)
+//   scales_u32 : [N][K / 64] paired IEEE-754 binary16 scales (2 halfs per uint)
+//                (K % 64 == 0 guarantees every row starts on a 4-byte boundary)
+//   x4         : [K / 4] IEEE-754 binary32 activations as vec4
+//   y          : [N] IEEE-754 binary32 outputs
+//
+// Launch configuration:
+//   gl_NumWorkGroups = uvec3(N, 1, 1), local_size_x = 64
+//
+// Zero vendor-specific extensions required: uses only core GLSL 450
+// unpackHalf2x16 and bitfieldExtract, compiling cleanly via glslc or
+// glslangValidator across desktop and mobile Vulkan compute drivers.
+
+#version 450
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, set = 0, binding = 0) readonly buffer QsPlane {
+    uint qs_u32[];
+};
+
+layout(std430, set = 0, binding = 1) readonly buffer ScalesPlane {
+    uint scales_u32[];
+};
+
+layout(std430, set = 0, binding = 2) readonly buffer InputX {
+    vec4 x4[];
+};
+
+layout(std430, set = 0, binding = 3) writeonly buffer OutputY {
+    float y[];
+};
+
+layout(push_constant) uniform PushParams {
+    int N;
+    int K;
+} pc;
+
+shared float scratch[64];
+
+float dot_q8_block32(uint row_q4_base, uint block_idx) {
+    uint base4 = block_idx << 3; // 8 vec4 / uint32 words = 32 elements
+    float dot_sum = 0.0;
+    for (uint v = 0u; v < 8u; ++v) {
+        uint word = qs_u32[row_q4_base + base4 + v];
+        vec4 q = vec4(
+            float(bitfieldExtract(int(word),  0, 8)),
+            float(bitfieldExtract(int(word),  8, 8)),
+            float(bitfieldExtract(int(word), 16, 8)),
+            float(bitfieldExtract(int(word), 24, 8))
+        );
+        dot_sum += dot(q, x4[base4 + v]);
+    }
+    return dot_sum;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint lid = gl_LocalInvocationID.x;
+    if (int(row) >= pc.N) {
+        return;
+    }
+
+    uint blocks_per_row = uint(pc.K) >> 5;   // K / 32 (always even since K % 64 == 0)
+    uint pairs_per_row  = blocks_per_row >> 1;
+    uint row_q4_base    = row * (uint(pc.K) >> 2);
+    uint row_s2_base    = row * pairs_per_row;
+
+    float acc = 0.0;
+    for (uint p = lid; p < pairs_per_row; p += 64u) {
+        vec2 scales = unpackHalf2x16(scales_u32[row_s2_base + p]);
+        uint b0 = p << 1;
+        acc = fma(scales.x, dot_q8_block32(row_q4_base, b0), acc);
+        acc = fma(scales.y, dot_q8_block32(row_q4_base, b0 + 1u), acc);
+    }
+
+    scratch[lid] = acc;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1) {
+        if (lid < stride) {
+            scratch[lid] += scratch[lid + stride];
+        }
+        barrier();
+    }
+
+    if (lid == 0u) {
+        y[row] = scratch[0];
+    }
+}

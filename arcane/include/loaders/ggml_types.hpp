@@ -99,6 +99,7 @@ inline size_t ggml_block_elems(uint32_t t) {
         case GGML_PQ2_0:
         case GGML_PTQ1_0: return 128;
         case GGML_Q5_0:   return 32;
+        case GGML_Q5_1:   return 32;
         case GGML_Q8_0:   return 32;
         case GGML_Q8_0_P: return 32;
         case GGML_Q4_0_P: return 32;
@@ -140,6 +141,7 @@ inline size_t ggml_block_bytes(uint32_t t) {
         case GGML_PQ2_0:  return 34;
         case GGML_PTQ1_0: return 28;
         case GGML_Q5_0:   return 22;
+        case GGML_Q5_1:   return 24; // fp16 d, fp16 m, u32 qh, 16 B of low nibbles
         case GGML_Q8_0:   return 34;
         case GGML_Q8_0_P: return 34;
         case GGML_Q4_0_P: return 18;
@@ -191,6 +193,7 @@ inline const char* ggml_type_name(uint32_t t) {
         case GGML_PQ2_0:  return "PQ2_0";
         case GGML_PTQ1_0: return "PTQ1_0";
         case GGML_Q5_0:   return "Q5_0";
+        case GGML_Q5_1:   return "Q5_1";
         case GGML_Q8_0:   return "Q8_0";
         case GGML_Q8_0_P: return "Q8_0_P";
         case GGML_Q4_0_P: return "Q4_0_P";
@@ -1537,6 +1540,15 @@ inline float q5_0(const uint8_t* blk, int i) {
     return static_cast<float>(v) * f16_bits_to_f32(rd_u16(blk));
 }
 
+// dequantize_row_q5_1: bit i of qh is element i's fifth bit; y = q * d + m. q * d is exact in FP32 (5 + 11 bits), so the
+// sum rounds once and a fused multiply-add gives the same bits.
+inline float q5_1(const uint8_t* blk, int i) {
+    const uint32_t qh = rd_u32(blk + 4);
+    const uint32_t q = blk[8 + (i & 15)];
+    const uint32_t v = (i < 16 ? (q & 15u) : (q >> 4)) | (((qh >> i) & 1u) << 4);
+    return static_cast<float>(v) * f16_bits_to_f32(rd_u16(blk)) + f16_bits_to_f32(rd_u16(blk + 2));
+}
+
 inline float iq_sign(uint32_t signs, int j) { return (signs & (1u << j)) ? -1.0f : 1.0f; }
 
 // The I-quants: r is the element of a 256-value block, ib its 32-value sub-block, l its 8-value group, j the lane.
@@ -1722,8 +1734,8 @@ inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n,
         return;
     }
     // Wave-22Y: the remaining GGML block formats, one ggml_elem decoder per element (the device lookup's expression).
-    if (wtype == GGML_MXFP4 || wtype == GGML_MXFP8 || wtype == GGML_Q5_0 || wtype == GGML_IQ1_M ||
-        wtype == GGML_IQ2_XXS || wtype == GGML_IQ2_XS || wtype == GGML_IQ2_S || wtype == GGML_IQ3_XXS ||
+    if (wtype == GGML_MXFP4 || wtype == GGML_MXFP8 || wtype == GGML_Q5_0 || wtype == GGML_Q5_1 ||
+        wtype == GGML_IQ1_M || wtype == GGML_IQ2_XXS || wtype == GGML_IQ2_XS || wtype == GGML_IQ2_S || wtype == GGML_IQ3_XXS ||
         wtype == GGML_IQ3_S) {
         const int qk = static_cast<int>(ggml_block_elems(wtype));
         if (n < 0 || n % qk || (n && (!src || !dst)))
@@ -1743,6 +1755,7 @@ inline void dequant_row(uint32_t wtype, const uint8_t* src, float* dst, int n,
             case GGML_MXFP4:   rows([](const uint8_t* b, int i) { return ggml_elem::mxfp4(b, i); }); break;
             case GGML_MXFP8:   rows([](const uint8_t* b, int i) { return ggml_elem::mxfp8(b, i); }); break;
             case GGML_Q5_0:    rows([](const uint8_t* b, int i) { return ggml_elem::q5_0(b, i); }); break;
+            case GGML_Q5_1:    rows([](const uint8_t* b, int i) { return ggml_elem::q5_1(b, i); }); break;
             case GGML_IQ1_M:   rows([&](const uint8_t* b, int i) { return ggml_elem::iq1_m(b, i, iq1s_grid); }); break;
             case GGML_IQ2_XXS:
                 rows([](const uint8_t* b, int i) { return ggml_elem::iq2_xxs(b, i, iq2xxs_grid, ksigns_iq2xs); });

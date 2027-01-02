@@ -136,15 +136,12 @@ uint32_t apply_vram_cap_from_env(Device& d, size_t rank, size_t n_ranks, const c
 #include <unordered_map>
 #include <sycl/sycl.hpp>
 #include "pci_bdf.hpp"
-#if __has_include(<level_zero/ze_api.h>) && __has_include(<sycl/ext/oneapi/backend/level_zero.hpp>)
+#if __has_include(<sycl/ext/oneapi/backend/level_zero.hpp>)
 #include "ze_dyn_loader.hpp"
-#include <level_zero/ze_api.h>
 #include <sycl/ext/oneapi/backend/level_zero.hpp>
+#include "ze_api_compat.hpp"
 #define B70_HAS_L0_PCI_INTEROP 1
-#if defined(__linux__)
-#include <dlfcn.h>
 #define B70_HAS_L0_BCS_INTEROP 1
-#endif
 #endif
 #include <algorithm>
 #include <chrono>
@@ -1985,23 +1982,17 @@ inline std::vector<std::string> enumerate_intel_gpu_pci_bdfs() {
 // Engine (BCS, copy-only command queue group) via Level Zero immediate-command-list interop.
 // Works even when UR_L0_V2_FORCE_DISABLE_COPY_OFFLOAD=1 is set process-wide (keeping primary
 // compute queues on pure CCS for lowest decode AllReduce latency while enabling 100% hardware
-// BCS || CCS concurrency on pipelined prefill!). Uses dlopen(RTLD_NOLOAD) so no extra link flag
-// is required, and falls back cleanly to a standard SYCL in-order queue if unavailable.
+// BCS || CCS concurrency on pipelined prefill!). Uses ZeDynLoader so no extra link flag
+// is required on Linux or Windows, and falls back cleanly to a standard SYCL in-order queue if unavailable.
 inline sycl::queue make_bcs_copy_queue(const DeviceContext& dc, bool prof_on) {
 #if defined(B70_HAS_L0_BCS_INTEROP)
     if (dc.dev.get_backend() == sycl::backend::ext_oneapi_level_zero) {
-        void* h = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
-        if (!h) h = dlopen("libze_loader.so", RTLD_LAZY | RTLD_NOLOAD);
-        if (h) {
-            using FnGetProps = ze_result_t (*)(ze_device_handle_t, uint32_t*,
-                                               ze_command_queue_group_properties_t*);
-            using FnCreateImm = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t,
-                                                const ze_command_queue_desc_t*,
-                                                ze_command_list_handle_t*);
-            auto fn_get_props = reinterpret_cast<FnGetProps>(
-                dlsym(h, "zeDeviceGetCommandQueueGroupProperties"));
-            auto fn_create_imm = reinterpret_cast<FnCreateImm>(
-                dlsym(h, "zeCommandListCreateImmediate"));
+        static const ZeDynLoader loader;
+        if (loader) {
+            static const auto fn_get_props =
+                loader.symbol<decltype(&zeDeviceGetCommandQueueGroupProperties)>("zeDeviceGetCommandQueueGroupProperties");
+            static const auto fn_create_imm =
+                loader.symbol<decltype(&zeCommandListCreateImmediate)>("zeCommandListCreateImmediate");
             if (fn_get_props && fn_create_imm) {
                 auto ze_dev = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dc.dev);
                 auto ze_ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(dc.ctx);
@@ -2053,42 +2044,34 @@ inline sycl::queue make_bcs_copy_queue(const DeviceContext& dc, bool prof_on) {
 }
 
 #if defined(B70_HAS_L0_BCS_INTEROP)
-// Documented Level Zero C API fast-dispatch table (resolved via dlopen(RTLD_NOLOAD), zero extra link flags).
+// Documented Level Zero C API fast-dispatch table (resolved dynamically via ZeDynLoader, zero extra link flags).
 // Enables zero-SYCL-event, zero-UR-lock D2H/H2D memory copies and direct CCS <-> hardware BCS event handoff
 // using strictly ordinary 4096B pageable host RAM (ZERO sycl::malloc_host / ZERO mlock). Wave-8K adds the optional
 // peer-import set (ipc_ok) for the direct GPU peer-read allreduce (TPAllReduce::init_p2p).
 struct L0FastApi {
-    using FnAppendCopy  = ze_result_t (*)(ze_command_list_handle_t, void*, const void*, size_t,
-                                          ze_event_handle_t, uint32_t, ze_event_handle_t*);
-    using FnAppendBar   = ze_result_t (*)(ze_command_list_handle_t, ze_event_handle_t,
-                                          uint32_t, ze_event_handle_t*);
-    using FnAppendWait  = ze_result_t (*)(ze_command_list_handle_t, uint32_t, ze_event_handle_t*);
-    using FnEvQuery     = ze_result_t (*)(ze_event_handle_t);
-    using FnEvReset     = ze_result_t (*)(ze_event_handle_t);
-    using FnEvSync      = ze_result_t (*)(ze_event_handle_t, uint64_t);
-    using FnEvHostSig   = ze_result_t (*)(ze_event_handle_t);
-    using FnPoolCreate  = ze_result_t (*)(ze_context_handle_t, const ze_event_pool_desc_t*,
-                                          uint32_t, ze_device_handle_t*, ze_event_pool_handle_t*);
-    using FnPoolDestroy = ze_result_t (*)(ze_event_pool_handle_t);
-    using FnEvCreate    = ze_result_t (*)(ze_event_pool_handle_t, const ze_event_desc_t*,
-                                          ze_event_handle_t*);
-    using FnEvDestroy   = ze_result_t (*)(ze_event_handle_t);
-    using FnGetProps    = ze_result_t (*)(ze_device_handle_t, uint32_t*,
-                                          ze_command_queue_group_properties_t*);
-    using FnCreateImm   = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t,
-                                          const ze_command_queue_desc_t*,
-                                          ze_command_list_handle_t*);
-    using FnDestroyCl   = ze_result_t (*)(ze_command_list_handle_t);
-    using FnClSync      = ze_result_t (*)(ze_command_list_handle_t, uint64_t);
+    using FnAppendCopy  = decltype(&zeCommandListAppendMemoryCopy);
+    using FnAppendBar   = decltype(&zeCommandListAppendBarrier);
+    using FnAppendWait  = decltype(&zeCommandListAppendWaitOnEvents);
+    using FnEvQuery     = decltype(&zeEventQueryStatus);
+    using FnEvReset     = decltype(&zeEventHostReset);
+    using FnEvSync      = decltype(&zeEventHostSynchronize);
+    using FnEvHostSig   = decltype(&zeEventHostSignal);
+    using FnPoolCreate  = decltype(&zeEventPoolCreate);
+    using FnPoolDestroy = decltype(&zeEventPoolDestroy);
+    using FnEvCreate    = decltype(&zeEventCreate);
+    using FnEvDestroy   = decltype(&zeEventDestroy);
+    using FnGetProps    = decltype(&zeDeviceGetCommandQueueGroupProperties);
+    using FnCreateImm   = decltype(&zeCommandListCreateImmediate);
+    using FnDestroyCl   = decltype(&zeCommandListDestroy);
+    using FnClSync      = decltype(&zeCommandListHostSynchronize);
     // Wave-8K peer access (per-card contexts; a peer's buffer is imported into the reader's context by IPC handle).
-    using FnCanPeer     = ze_result_t (*)(ze_device_handle_t, ze_device_handle_t, ze_bool_t*);
-    using FnAddrRange   = ze_result_t (*)(ze_context_handle_t, const void*, void**, size_t*);
-    using FnGetIpc      = ze_result_t (*)(ze_context_handle_t, const void*, ze_ipc_mem_handle_t*);
-    using FnOpenIpc     = ze_result_t (*)(ze_context_handle_t, ze_device_handle_t, ze_ipc_mem_handle_t,
-                                          ze_ipc_memory_flags_t, void**);
-    using FnCloseIpc    = ze_result_t (*)(ze_context_handle_t, const void*);
-    using FnPutIpc      = ze_result_t (*)(ze_context_handle_t, ze_ipc_mem_handle_t);
-    using FnDriverProps = ze_result_t (*)(ze_driver_handle_t, ze_driver_properties_t*);
+    using FnCanPeer     = decltype(&zeDeviceCanAccessPeer);
+    using FnAddrRange   = decltype(&zeMemGetAddressRange);
+    using FnGetIpc      = decltype(&zeMemGetIpcHandle);
+    using FnOpenIpc     = decltype(&zeMemOpenIpcHandle);
+    using FnCloseIpc    = decltype(&zeMemCloseIpcHandle);
+    using FnPutIpc      = decltype(&zeMemPutIpcHandle);
+    using FnDriverProps = decltype(&zeDriverGetProperties);
 
     FnAppendCopy  append_copy  = nullptr;
     FnAppendBar   append_bar   = nullptr;
@@ -2116,33 +2099,32 @@ struct L0FastApi {
     bool ipc_ok = false; // the peer-import set above resolved (independent of `ok`)
 
     static const L0FastApi& get() noexcept {
+        static const ZeDynLoader loader;
         static const L0FastApi api = []() noexcept {
             L0FastApi a;
-            void* h = dlopen("libze_loader.so.1", RTLD_LAZY | RTLD_NOLOAD);
-            if (!h) h = dlopen("libze_loader.so", RTLD_LAZY | RTLD_NOLOAD);
-            if (!h) return a;
-            a.append_copy  = reinterpret_cast<FnAppendCopy>(dlsym(h, "zeCommandListAppendMemoryCopy"));
-            a.append_bar   = reinterpret_cast<FnAppendBar>(dlsym(h, "zeCommandListAppendBarrier"));
-            a.append_wait  = reinterpret_cast<FnAppendWait>(dlsym(h, "zeCommandListAppendWaitOnEvents"));
-            a.ev_query     = reinterpret_cast<FnEvQuery>(dlsym(h, "zeEventQueryStatus"));
-            a.ev_reset     = reinterpret_cast<FnEvReset>(dlsym(h, "zeEventHostReset"));
-            a.ev_sync      = reinterpret_cast<FnEvSync>(dlsym(h, "zeEventHostSynchronize"));
-            a.ev_host_sig  = reinterpret_cast<FnEvHostSig>(dlsym(h, "zeEventHostSignal"));
-            a.pool_create  = reinterpret_cast<FnPoolCreate>(dlsym(h, "zeEventPoolCreate"));
-            a.pool_destroy = reinterpret_cast<FnPoolDestroy>(dlsym(h, "zeEventPoolDestroy"));
-            a.ev_create    = reinterpret_cast<FnEvCreate>(dlsym(h, "zeEventCreate"));
-            a.ev_destroy   = reinterpret_cast<FnEvDestroy>(dlsym(h, "zeEventDestroy"));
-            a.get_props    = reinterpret_cast<FnGetProps>(dlsym(h, "zeDeviceGetCommandQueueGroupProperties"));
-            a.create_imm   = reinterpret_cast<FnCreateImm>(dlsym(h, "zeCommandListCreateImmediate"));
-            a.destroy_cl   = reinterpret_cast<FnDestroyCl>(dlsym(h, "zeCommandListDestroy"));
-            a.cl_sync      = reinterpret_cast<FnClSync>(dlsym(h, "zeCommandListHostSynchronize"));
-            a.can_peer     = reinterpret_cast<FnCanPeer>(dlsym(h, "zeDeviceCanAccessPeer"));
-            a.addr_range   = reinterpret_cast<FnAddrRange>(dlsym(h, "zeMemGetAddressRange"));
-            a.get_ipc      = reinterpret_cast<FnGetIpc>(dlsym(h, "zeMemGetIpcHandle"));
-            a.open_ipc     = reinterpret_cast<FnOpenIpc>(dlsym(h, "zeMemOpenIpcHandle"));
-            a.close_ipc    = reinterpret_cast<FnCloseIpc>(dlsym(h, "zeMemCloseIpcHandle"));
-            a.put_ipc      = reinterpret_cast<FnPutIpc>(dlsym(h, "zeMemPutIpcHandle"));
-            a.driver_props = reinterpret_cast<FnDriverProps>(dlsym(h, "zeDriverGetProperties"));
+            if (!loader) return a;
+            a.append_copy  = loader.symbol<FnAppendCopy>("zeCommandListAppendMemoryCopy");
+            a.append_bar   = loader.symbol<FnAppendBar>("zeCommandListAppendBarrier");
+            a.append_wait  = loader.symbol<FnAppendWait>("zeCommandListAppendWaitOnEvents");
+            a.ev_query     = loader.symbol<FnEvQuery>("zeEventQueryStatus");
+            a.ev_reset     = loader.symbol<FnEvReset>("zeEventHostReset");
+            a.ev_sync      = loader.symbol<FnEvSync>("zeEventHostSynchronize");
+            a.ev_host_sig  = loader.symbol<FnEvHostSig>("zeEventHostSignal");
+            a.pool_create  = loader.symbol<FnPoolCreate>("zeEventPoolCreate");
+            a.pool_destroy = loader.symbol<FnPoolDestroy>("zeEventPoolDestroy");
+            a.ev_create    = loader.symbol<FnEvCreate>("zeEventCreate");
+            a.ev_destroy   = loader.symbol<FnEvDestroy>("zeEventDestroy");
+            a.get_props    = loader.symbol<FnGetProps>("zeDeviceGetCommandQueueGroupProperties");
+            a.create_imm   = loader.symbol<FnCreateImm>("zeCommandListCreateImmediate");
+            a.destroy_cl   = loader.symbol<FnDestroyCl>("zeCommandListDestroy");
+            a.cl_sync      = loader.symbol<FnClSync>("zeCommandListHostSynchronize");
+            a.can_peer     = loader.symbol<FnCanPeer>("zeDeviceCanAccessPeer");
+            a.addr_range   = loader.symbol<FnAddrRange>("zeMemGetAddressRange");
+            a.get_ipc      = loader.symbol<FnGetIpc>("zeMemGetIpcHandle");
+            a.open_ipc     = loader.symbol<FnOpenIpc>("zeMemOpenIpcHandle");
+            a.close_ipc    = loader.symbol<FnCloseIpc>("zeMemCloseIpcHandle");
+            a.put_ipc      = loader.symbol<FnPutIpc>("zeMemPutIpcHandle");
+            a.driver_props = loader.symbol<FnDriverProps>("zeDriverGetProperties");
             a.ok = a.append_copy && a.append_bar && a.append_wait &&
                    a.ev_query && a.ev_reset && a.ev_sync && a.ev_host_sig &&
                    a.pool_create && a.pool_destroy && a.ev_create && a.ev_destroy &&

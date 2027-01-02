@@ -18,12 +18,13 @@
 static const struct {
     const char *name;
     uint32_t type;
-} kTypes[13] = {
-    {"Q2_K", IKC_XETILE16_Q2_K},       {"Q3_K", IKC_XETILE16_Q3_K},     {"Q4_K", IKC_XETILE16_Q4_K},
-    {"IQ2_XXS", IKC_XETILE16_IQ2_XXS}, {"IQ2_XS", IKC_XETILE16_IQ2_XS}, {"IQ3_XXS", IKC_XETILE16_IQ3_XXS},
-    {"IQ1_S", IKC_XETILE16_IQ1_S},     {"IQ3_S", IKC_XETILE16_IQ3_S},   {"IQ2_S", IKC_XETILE16_IQ2_S},
-    {"IQ4_XS", IKC_XETILE16_IQ4_XS},   {"IQ1_M", IKC_XETILE16_IQ1_M},   {"MXFP4", IKC_XETILE16_MXFP4},
-    {"Q2_0", IKC_XETILE16_Q2_0},
+} kTypes[16] = {
+    {"Q4_0", IKC_XETILE16_Q4_0},       {"Q2_K", IKC_XETILE16_Q2_K},     {"Q3_K", IKC_XETILE16_Q3_K},
+    {"Q4_K", IKC_XETILE16_Q4_K},       {"Q6_K", IKC_XETILE16_Q6_K},     {"IQ2_XXS", IKC_XETILE16_IQ2_XXS},
+    {"IQ2_XS", IKC_XETILE16_IQ2_XS},   {"IQ3_XXS", IKC_XETILE16_IQ3_XXS}, {"IQ1_S", IKC_XETILE16_IQ1_S},
+    {"IQ3_S", IKC_XETILE16_IQ3_S},     {"IQ2_S", IKC_XETILE16_IQ2_S},   {"IQ4_XS", IKC_XETILE16_IQ4_XS},
+    {"IQ1_M", IKC_XETILE16_IQ1_M},     {"MXFP4", IKC_XETILE16_MXFP4},   {"Q2_0", IKC_XETILE16_Q2_0},
+    {"MXFP8", IKC_XETILE16_MXFP8},
 };
 
 static int g_checks, g_fails;
@@ -151,7 +152,7 @@ static void check_vectors(const char *dir) {
     static uint8_t text[MAX_VECTOR_BYTES + 1];
     const size_t size = read_file(dir, "manifest.json", text, MAX_VECTOR_BYTES);
     const char *p = strstr((const char *)text, "\"vectors\"");
-    int covered[13] = {0}, q8 = 0, i;
+    int covered[16] = {0}, q8 = 0, i;
     check(size > 0 && p, dir, "manifest.json readable");
     if (!size || !p) return;
     while ((p = strchr(p, '{')) != NULL) {
@@ -181,8 +182,8 @@ static void check_vectors(const char *dir) {
                 check(0, what, "size");
             }
         } else {
-            for (i = 0; i < 13 && strcmp(type, kTypes[i].name) != 0; ++i) {}
-            if (strcmp(layout, "xetile16_v0") == 0 && i < 13 && ikc_xetile16_valid_shape(kTypes[i].type, N, K) &&
+            for (i = 0; i < 16 && strcmp(type, kTypes[i].name) != 0; ++i) {}
+            if (strcmp(layout, "xetile16_v0") == 0 && i < 16 && ikc_xetile16_valid_shape(kTypes[i].type, N, K) &&
                 (size_t)(N / 16) * ikc_xetile16_required_scratch_hw(kTypes[i].type, K) * 2 == n) {
                 check_xetile16(what, kTypes[i].type, n, N, K);
                 ++covered[i];
@@ -193,7 +194,7 @@ static void check_vectors(const char *dir) {
         p = end;
     }
     check(q8 > 0, "q8_0-planar", "has a vector");
-    for (i = 0; i < 13; ++i) check(covered[i] > 0, kTypes[i].name, "has a vector");
+    for (i = 0; i < 16; ++i) check(covered[i] > 0, kTypes[i].name, "has a vector");
 }
 
 static void check_q8_refusals(void) {
@@ -257,7 +258,7 @@ static void check_xetile16_refusals(void) {
                   !ikc_xetile16_pack_inplace(t, g_raw, 16, 256, g_scratch, MAX_VECTOR_BYTES),
               "xetile16", "unknown type refused");
     }
-    for (k = 0; k < 13; ++k) {
+    for (k = 0; k < 16; ++k) {
         const uint32_t t = kTypes[k].type;
         const char *name = kTypes[k].name;
         const size_t band = ikc_xetile16_required_scratch_hw(t, 256), bytes = band * 2;

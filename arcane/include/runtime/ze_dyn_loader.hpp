@@ -11,6 +11,9 @@
     #define WIN32_LEAN_AND_MEAN
   #endif
   #include <windows.h>
+  #undef OUT
+  #undef small
+  #undef near
   #include <bit>
 #else
   #include <dlfcn.h>

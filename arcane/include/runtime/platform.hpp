@@ -71,6 +71,37 @@ inline bool env_flag(const char* name, bool default_val = false) {
     return std::atoi(v) != 0;
 }
 
+// Set an environment variable only if not already set (cross-platform setenv(..., 0)).
+inline void set_env_if_unset(const char* name, const char* value) noexcept {
+    if (!name || !*name || !value) return;
+    if (std::getenv(name) != nullptr) return;
+#ifdef _WIN32
+    (void)::_putenv_s(name, value);
+#else
+    (void)::setenv(name, value, 0);
+#endif
+}
+
+// Path of the running executable ("" if unavailable).
+inline std::string executable_path() {
+#ifdef _WIN32
+    char buf[4096];
+    const DWORD n = ::GetModuleFileNameA(nullptr, buf, static_cast<DWORD>(sizeof(buf)));
+    if (n > 0 && n < sizeof(buf)) return std::string(buf, n);
+    return {};
+#elif defined(__linux__)
+    char buf[4096];
+    const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = '\0';
+        return std::string(buf);
+    }
+    return {};
+#else
+    return {};
+#endif
+}
+
 // 4096-byte page-aligned ordinary pageable RAM (ZERO mlock / ZERO USM-host).
 constexpr size_t PAGE_ALIGN_BYTES = 4096u;
 

@@ -70,7 +70,7 @@ _FORBIDDEN_OVERWRITE_RELPATHS = frozenset({
 # Category rules in priority order for Wave 8 release-notes grouping.
 _CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("3-Model Co-Residency, #810 Hot-Swap & Mixed Soak", ("waveey", "wavefd", "wavefg", "804-810", "hotswap", "coresidency", "3model", "mixed-soak")),
-    ("Packaging (env -i), Graceful SIGTERM & #804 Budget", ("waveev", "waveew", "wavefa-wavefi", "wavefi", "autoclamp", "sigterm", "env-i", "waveel")),
+    ("Packaging (env -i), Graceful SIGTERM & #804 Budget", ("waveev", "waveew", "wavefa-wavefi", "wavefi", "autoclamp", "sigterm", "env-i", "waveel", "host-cache-811", "811-self-eviction")),
     ("#580 DPAS & Attention", ("attn-580", "580-")),
     ("Qwen4-35B-A3B 6x B70 Burst & Chaos", ("qwen4-35b", "qwen4-")),
     ("Inkling-2-Mini 6x B70 Burst & Chaos", ("inkling2-", "inkling-")),
@@ -4177,13 +4177,18 @@ def _check_qwen4_dp_scaling_ladder_block(
     findings: list[AuditFinding],
     verified: list[dict[str, Any]],
 ) -> None:
-    """Reconcile Qwen4+DBlaze-V4 matched 1x->2x->4x->6x DP scaling ladder, fdinfo totals, and speedup/efficiency arithmetic."""
-    ladder = node.get("scaling_ladder_summary")
-    if not (isinstance(ladder, list) and isinstance(node.get("rung_1x_meta"), dict)):
+    """Reconcile matched 1x->2x->4x->6x TP1 DP scaling ladders (Qwen4+DBlaze-V4 & Muse-Glimmer-1.5), fdinfo totals, and speedup/efficiency arithmetic."""
+    ladder_key = (
+        "scaling_ladder_summary"
+        if isinstance(node.get("scaling_ladder_summary"), list)
+        else ("muse_scaling_ladder_summary" if isinstance(node.get("muse_scaling_ladder_summary"), list) else None)
+    )
+    if ladder_key is None or not isinstance(node.get("rung_1x_meta"), dict):
         return
+    ladder = node[ladder_key]
     if not ladder:
         stats["checks"] += 1
-        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.scaling_ladder_summary", message="Empty scaling_ladder_summary[]"))
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.{ladder_key}", message=f"Empty {ladder_key}[]"))
         return
 
     for meta_k in ("rung_1x_meta", "rung_2x_meta", "rung_4x_meta"):
@@ -4196,9 +4201,10 @@ def _check_qwen4_dp_scaling_ladder_block(
         if isinstance(bv, dict):
             _check_burst_requests_extra(bv, f"{loc}.{bk}", stats, findings, verified)
 
-    ref6 = node.get("ref_6x_burst96_ast_8d462803d")
-    if isinstance(ref6, dict):
-        rloc = f"{loc}.ref_6x_burst96_ast_8d462803d"
+    ref6_key = next((k for k, v in node.items() if k.startswith("ref_6x_burst96_ast_") and isinstance(v, dict)), None)
+    ref6 = node.get(ref6_key) if ref6_key else None
+    if isinstance(ref6, dict) and ref6_key:
+        rloc = f"{loc}.{ref6_key}"
         w6 = ref6.get("wall_s")
         ct6 = ref6.get("total_completion_tokens")
         agg6 = ref6.get("agg_decode_goodput_tok_s")
@@ -4217,27 +4223,32 @@ def _check_qwen4_dp_scaling_ladder_block(
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.per_replica_requests_delta", message=f"sum(per_replica_requests_delta)={sum(int(x) for x in rep6)} != total_requests={ref6['total_requests']}"))
 
     src_by_cards: dict[int, tuple[str, dict[str, Any]]] = {}
-    for c_n, key_n in ((1, "burst16_ast"), (2, "burst32_ast"), (4, "burst64_ast"), (6, "ref_6x_burst96_ast_8d462803d")):
+    for c_n, key_n in ((1, "burst16_ast"), (2, "burst32_ast"), (4, "burst64_ast")):
         bv = node.get(key_n)
         if isinstance(bv, dict):
             src_by_cards[c_n] = (key_n, bv)
+    if ref6_key and isinstance(ref6, dict):
+        src_by_cards[6] = (ref6_key, ref6)
 
     b1 = node.get("burst16_ast")
     base_1x_agg = float(b1["agg_decode_goodput_tok_s"]) if isinstance(b1, dict) and _is_num(b1.get("agg_decode_goodput_tok_s")) and float(b1["agg_decode_goodput_tok_s"]) > 0.0 else None
     seen_cards: set[int] = set()
+    observed_cards_order: list[int] = []
+    metric_prefix = "muse_dp" if ladder_key == "muse_scaling_ladder_summary" else "qwen4_dp"
 
     for idx, row in enumerate(ladder):
-        rloc = f"{loc}.scaling_ladder_summary[{idx}]"
+        rloc = f"{loc}.{ladder_key}[{idx}]"
         if not isinstance(row, dict) or not _is_int(row.get("cards")) or int(row["cards"]) <= 0:
             stats["checks"] += 1
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message=f"Malformed scaling_ladder_summary row: {row!r}"))
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message=f"Malformed {ladder_key} row: {row!r}"))
             continue
         cards = int(row["cards"])
         stats["checks"] += 1
         if cards in seen_cards:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.cards", message=f"Duplicate cards={cards} in scaling_ladder_summary"))
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.cards", message=f"Duplicate cards={cards} in {ladder_key}"))
             continue
         seen_cards.add(cards)
+        observed_cards_order.append(cards)
         stats["passed"] += 1
 
         src = src_by_cards.get(cards)
@@ -4266,9 +4277,9 @@ def _check_qwen4_dp_scaling_ladder_block(
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.rsn0", message=f"rsn0={row['rsn0']!r} != {src_k} {exp_rsn!r}"))
 
         for row_k, src_fk, tol, mname in (
-            ("agg_tok_s", "agg_decode_goodput_tok_s", 0.05, "qwen4_dp_rung_agg_tok_s"),
-            ("tasks_per_s", "pass_only_tasks_per_s", 0.005, "qwen4_dp_rung_tasks_per_s"),
-            ("usr_p50_tok_s", "per_user_decode_p50_tok_s", 0.05, "qwen4_dp_rung_usr_p50"),
+            ("agg_tok_s", "agg_decode_goodput_tok_s", 0.05, f"{metric_prefix}_rung_agg_tok_s"),
+            ("tasks_per_s", "pass_only_tasks_per_s", 0.005, f"{metric_prefix}_rung_tasks_per_s"),
+            ("usr_p50_tok_s", "per_user_decode_p50_tok_s", 0.05, f"{metric_prefix}_rung_usr_p50"),
         ):
             rv, sv = row.get(row_k), src_b.get(src_fk)
             if rv is not None and sv is not None:
@@ -4288,14 +4299,29 @@ def _check_qwen4_dp_scaling_ladder_block(
                     stats["checks"] += 1
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.speedup_vs_1x", message=f"Non-numeric speedup_vs_1x={sp_v!r}"))
                 else:
-                    _verify_close(float(sp_v), recomp_sp, 0.02, f"{rloc}.speedup_vs_1x", "qwen4_dp_scaling_speedup_vs_1x", f"{rung_agg:.2f}/{base_1x_agg:.2f}", stats, findings, verified)
+                    _verify_close(float(sp_v), recomp_sp, 0.02, f"{rloc}.speedup_vs_1x", f"{metric_prefix}_scaling_speedup_vs_1x", f"{rung_agg:.2f}/{base_1x_agg:.2f}", stats, findings, verified)
             eff_v = row.get("efficiency_pct")
             if eff_v is not None:
                 if not _is_num(eff_v):
                     stats["checks"] += 1
                     findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.efficiency_pct", message=f"Non-numeric efficiency_pct={eff_v!r}"))
                 else:
-                    _verify_close(float(eff_v), recomp_eff, 0.25, f"{rloc}.efficiency_pct", "qwen4_dp_scaling_efficiency_pct", f"100*({rung_agg:.2f}/{base_1x_agg:.2f})/{cards}", stats, findings, verified)
+                    _verify_close(float(eff_v), recomp_eff, 0.25, f"{rloc}.efficiency_pct", f"{metric_prefix}_scaling_efficiency_pct", f"100*({rung_agg:.2f}/{base_1x_agg:.2f})/{cards}", stats, findings, verified)
+
+    # #799 c20: require exact complete ordered {1, 2, 4, 6} rung set (never silently accept dropped or reordered rungs).
+    expected_rung_order = [1, 2, 4, 6]
+    stats["checks"] += 1
+    if observed_cards_order == expected_rung_order and all(c in src_by_cards for c in expected_rung_order):
+        stats["passed"] += 1
+    else:
+        findings.append(
+            AuditFinding(
+                check="arithmetic",
+                severity="error",
+                location=f"{loc}.{ladder_key}",
+                message=f"Incomplete or out-of-order scaling ladder rungs: observed={observed_cards_order}, backing={sorted(src_by_cards.keys())}, expected={expected_rung_order}",
+            )
+        )
 
 
 def _check_qwen4_longctx_coding_ladder_block(
@@ -5230,15 +5256,35 @@ def _check_release_env_i_smoke_block(
     findings: list[AuditFinding],
     verified: list[dict[str, Any]],
 ) -> None:
-    """Reconcile Wave 8C strict env -i release tarball smoke receipt (e.g. 49d0c16ead turind8)."""
+    """Reconcile Wave 8C strict env -i release tarball smoke receipt fail-closed (#799 c19)."""
     sha = node.get("sha256_verification")
     off = node.get("env_i_offline_smoke")
     imp = node.get("env_i_serve_module_imports")
     live = node.get("live_card4_env_i_smoke")
-    if not (isinstance(sha, dict) and isinstance(off, dict) and isinstance(imp, dict) and isinstance(live, dict)):
+    if not any(isinstance(x, dict) for x in (sha, off, imp, live)):
+        return
+    if not (
+        isinstance(sha, dict)
+        and isinstance(off, dict)
+        and isinstance(imp, dict)
+        and isinstance(live, dict)
+    ):
+        # Require all 4 sections whenever any release env-i smoke section is present (fail closed on partial evidence).
+        if any(k in node for k in ("sha256_verification", "env_i_offline_smoke", "env_i_serve_module_imports", "live_card4_env_i_smoke")):
+            stats["checks"] += 1
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=loc,
+                    message="Incomplete release env -i smoke receipt: requires sha256_verification, env_i_offline_smoke, env_i_serve_module_imports, and live_card4_env_i_smoke dicts",
+                )
+            )
         return
 
-    # 1. SHA-256 verification flags & file counts
+    is_pinned_v211 = node.get("release_archive") == "arcane-v2.11-universal-bmg_g31-ubuntu2404-x86_64.tar.gz"
+
+    # 1. SHA-256 verification flags, digests & positive expected file inventory (all required, fail closed if omitted)
     for k in (
         "release_root_checksums_pass",
         "internal_checksums_pass",
@@ -5246,87 +5292,833 @@ def _check_release_env_i_smoke_block(
         "manifest_matches_expected",
         "bin_arcane_matches_expected",
     ):
-        if k in sha:
-            stats["checks"] += 1
-            if sha[k] is True:
-                stats["passed"] += 1
-            else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.{k}", message=f"Release SHA-256 check {k}={sha[k]!r} must be True"))
+        stats["checks"] += 1
+        if sha.get(k) is True:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.{k}", message=f"Release SHA-256 check {k}={sha.get(k)!r} must be True"))
     for k in ("tarball_sha256", "manifest_sha256", "bin_arcane_sha256"):
         v = sha.get(k)
-        if isinstance(v, str):
-            stats["checks"] += 1
-            if re.fullmatch(r"[0-9a-f]{64}", v):
-                stats["passed"] += 1
-            else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.{k}", message=f"Invalid SHA-256 hex digest: {v!r}"))
-
-    # 2. Offline env -i smoke & zero oneAPI leaks
-    for k, want in (("smoke_test_sh_rc", 0), ("ldd_oneapi_leaks_with_bundled_lib", 0), ("ldd_missing_with_bundled_lib", 0)):
-        if k in off:
-            stats["checks"] += 1
-            if off[k] == want:
-                stats["passed"] += 1
-            else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_offline_smoke.{k}", message=f"Offline env -i smoke {k}={off[k]!r} != {want}"))
-
-    # 3. serve/*.py import parity
-    mods = imp.get("modules")
-    if isinstance(mods, list) and _is_int(imp.get("modules_checked")) and _is_int(imp.get("modules_passed")):
         stats["checks"] += 1
-        if imp["modules_checked"] == len(mods) and imp["modules_passed"] == len(mods):
+        if isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v):
             stats["passed"] += 1
-            verified.append({"location": f"{loc}.env_i_serve_module_imports", "metric": "serve_module_imports", "reported": imp["modules_passed"], "recomputed": len(mods)})
         else:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_serve_module_imports", message=f"modules_passed={imp['modules_passed']} / modules_checked={imp['modules_checked']} != len(modules)={len(mods)}"))
-        if isinstance(imp.get("all_passed"), bool):
-            stats["checks"] += 1
-            if imp["all_passed"] == (imp["modules_passed"] == imp["modules_checked"] == len(mods)):
-                stats["passed"] += 1
-            else:
-                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_serve_module_imports.all_passed", message=f"all_passed={imp['all_passed']!r} contradicts module counts"))
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.{k}", message=f"Missing or invalid SHA-256 hex digest: {v!r}"))
+    root_n = sha.get("release_root_files_checked")
+    int_n = sha.get("internal_files_checked")
+    stats["checks"] += 1
+    if _is_int(root_n) and ((root_n == 2) if is_pinned_v211 else (root_n >= 2)):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.release_root_files_checked", message=f"release_root_files_checked={root_n!r} must be {'2' if is_pinned_v211 else '>=2'}"))
+    stats["checks"] += 1
+    if _is_int(int_n) and ((int_n == 29) if is_pinned_v211 else (int_n > 0)):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.sha256_verification.internal_files_checked", message=f"internal_files_checked={int_n!r} must be {'29' if is_pinned_v211 else '>0'}"))
 
-    # 4. Live Card-4 fdinfo sum, chat_completion rate & byte length, SIGTERM & hygiene parity
+    # 2. Offline env -i smoke, zero oneAPI leaks, and unique ELF inventory (all required)
+    for k, want in (("smoke_test_sh_rc", 0), ("ldd_oneapi_leaks_with_bundled_lib", 0), ("ldd_missing_with_bundled_lib", 0)):
+        stats["checks"] += 1
+        if _is_int(off.get(k)) and off[k] == want:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_offline_smoke.{k}", message=f"Offline env -i smoke {k}={off.get(k)!r} != {want}"))
+    elfs = off.get("elf_binaries_scanned")
+    stats["checks"] += 1
+    if (
+        isinstance(elfs, list)
+        and elfs
+        and all(isinstance(x, str) and x.strip() for x in elfs)
+        and len(set(elfs)) == len(elfs)
+        and (len(elfs) >= 4 if is_pinned_v211 else len(elfs) >= 1)
+    ):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_offline_smoke.elf_binaries_scanned", message=f"elf_binaries_scanned must be a non-empty unique list ({'>=4' if is_pinned_v211 else '>=1'}): {elfs!r}"))
+    lib_cnt = off.get("bundled_lib_so_count")
+    stats["checks"] += 1
+    if _is_int(lib_cnt) and lib_cnt > 0:
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_offline_smoke.bundled_lib_so_count", message=f"bundled_lib_so_count={lib_cnt!r} must be a positive int"))
+
+    # 3. serve/*.py import parity (positive unique module inventory; exact 9 for pinned v2.11 archive)
+    mods = imp.get("modules")
+    mc = imp.get("modules_checked")
+    mp = imp.get("modules_passed")
+    all_str_mods = isinstance(mods, list) and all(isinstance(m, str) and m.strip() for m in mods)
+    unique_mods_len = len(set(mods)) if all_str_mods else None
+    unique_mods = bool(all_str_mods and len(mods) > 0 and unique_mods_len == len(mods))
+    stats["checks"] += 1
+    if unique_mods and _is_int(mc) and _is_int(mp) and mc == len(mods) and mp == len(mods) and ((len(mods) == 9) if is_pinned_v211 else (len(mods) > 0)):
+        stats["passed"] += 1
+        verified.append({"location": f"{loc}.env_i_serve_module_imports", "metric": "serve_module_imports", "reported": mp, "recomputed": len(mods)})
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_serve_module_imports", message=f"Invalid/incomplete serve module inventory: modules_passed={mp!r}, modules_checked={mc!r}, unique_len={unique_mods_len!r}, raw_len={len(mods) if isinstance(mods, list) else None!r}"))
+    stats["checks"] += 1
+    if imp.get("all_passed") is True and unique_mods and mp == mc == len(mods):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.env_i_serve_module_imports.all_passed", message=f"all_passed={imp.get('all_passed')!r} must be True with complete unique module imports"))
+
+    # 4. Live Card-4 health, fdinfo sum, chat_completion success/rate/bytes, SIGTERM, and independent zero faults/orphans
+    stats["checks"] += 1
+    if _is_int(live.get("health_http_status")) and live["health_http_status"] == 200 and live.get("health_status_field") == "ready":
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.health_http_status", message=f"Live /health gate failed: status={live.get('health_http_status')!r}, field={live.get('health_status_field')!r} (expected 200/'ready')"))
+
     _check_fdinfo_total(live, "fdinfo_ready_gib", "fdinfo_ready_total_gib", f"{loc}.live_card4_env_i_smoke", stats, findings, verified)
+    stats["checks"] += 1
+    if _is_num(live.get("fdinfo_ready_total_gib")) and float(live["fdinfo_ready_total_gib"]) > 0.0:
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.fdinfo_ready_total_gib", message=f"Missing or non-positive fdinfo_ready_total_gib={live.get('fdinfo_ready_total_gib')!r}"))
 
     chat = live.get("chat_completion")
-    if isinstance(chat, dict):
+    if not isinstance(chat, dict):
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion", message="Missing chat_completion dict"))
+    else:
+        stats["checks"] += 1
+        if (
+            _is_int(chat.get("http_status"))
+            and chat["http_status"] == 200
+            and chat.get("finish_reason") == "stop"
+            and chat.get("non_empty_valid") is True
+            and _is_int(chat.get("prompt_tokens"))
+            and chat["prompt_tokens"] > 0
+            and _is_int(chat.get("completion_tokens"))
+            and chat["completion_tokens"] > 0
+            and _is_num(chat.get("total_ms"))
+            and float(chat["total_ms"]) > 0.0
+        ):
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{loc}.live_card4_env_i_smoke.chat_completion",
+                    message=(
+                        f"Live chat_completion failed success contract: http_status={chat.get('http_status')!r}, "
+                        f"finish_reason={chat.get('finish_reason')!r}, non_empty_valid={chat.get('non_empty_valid')!r}, "
+                        f"pt={chat.get('prompt_tokens')!r}, ct={chat.get('completion_tokens')!r}, total_ms={chat.get('total_ms')!r}"
+                    ),
+                )
+            )
         ct = chat.get("completion_tokens")
         tot_ms = chat.get("total_ms")
         rep_tps = chat.get("e2e_completion_tok_s")
-        if _is_int(ct) and _is_num(tot_ms) and float(tot_ms) > 0.0 and _is_num(rep_tps):
+        stats["checks"] += 1
+        if _is_int(ct) and ct > 0 and _is_num(tot_ms) and float(tot_ms) > 0.0 and _is_num(rep_tps):
             recomp = float(ct) / (float(tot_ms) / 1000.0)
-            stats["checks"] += 1
             if abs(float(rep_tps) - recomp) <= max(0.05, 0.005 * max(abs(float(rep_tps)), abs(recomp))):
                 stats["passed"] += 1
                 verified.append({"location": f"{loc}.live_card4_env_i_smoke.chat_completion.e2e_completion_tok_s", "metric": "env_i_chat_e2e_tok_s", "reported": float(rep_tps), "recomputed": round(recomp, 4)})
             else:
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion.e2e_completion_tok_s", message=f"e2e_completion_tok_s={rep_tps} != {ct}/({tot_ms}/1000)={recomp:.4f}"))
-        if isinstance(chat.get("response_text"), str) and _is_int(chat.get("response_bytes")):
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion.e2e_completion_tok_s", message=f"Missing/invalid completion rate inputs: ct={ct!r}, total_ms={tot_ms!r}, e2e_completion_tok_s={rep_tps!r}"))
+
+        stats["checks"] += 1
+        if isinstance(chat.get("response_text"), str) and chat["response_text"].strip() and _is_int(chat.get("response_bytes")):
             exp_b = len(chat["response_text"].encode("utf-8"))
-            stats["checks"] += 1
-            if chat["response_bytes"] == exp_b:
+            if chat["response_bytes"] == exp_b and exp_b > 0:
                 stats["passed"] += 1
             else:
                 findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion.response_bytes", message=f"response_bytes={chat['response_bytes']} != utf8_len(response_text)={exp_b}"))
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.chat_completion.response_bytes", message="Missing non-empty response_text or integer response_bytes"))
 
     sig = live.get("sigterm")
-    if isinstance(sig, dict) and _is_int(sig.get("returncode")):
-        stats["checks"] += 1
-        if sig["returncode"] == 0 and sig.get("forced_sigkill") is False:
-            stats["passed"] += 1
-        else:
-            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.sigterm", message=f"SIGTERM not clean: rc={sig.get('returncode')!r}, forced_sigkill={sig.get('forced_sigkill')!r}"))
+    stats["checks"] += 1
+    if isinstance(sig, dict) and _is_int(sig.get("returncode")) and sig["returncode"] == 0 and sig.get("forced_sigkill") is False and _is_num(sig.get("sigterm_to_exit_s")) and float(sig["sigterm_to_exit_s"]) >= 0.0:
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_card4_env_i_smoke.sigterm", message=f"SIGTERM missing or unclean: {sig!r}"))
 
     hyg = node.get("hygiene")
-    if isinstance(hyg, dict):
+    if not isinstance(hyg, dict):
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.hygiene", message="Missing hygiene dict"))
+    else:
+        # #799 c19: require BOTH live and hygiene journal_fault_delta == 0 and orphans_after_exit == 0 independently
+        # (matched nonzero faults/orphans MUST fail closed; keep dmesg_fault_delta=null honestly unknown).
         for k in ("journal_fault_delta", "orphans_after_exit"):
-            if _is_int(live.get(k)) and _is_int(hyg.get(k)):
+            lv, hv = live.get(k), hyg.get(k)
+            stats["checks"] += 1
+            if _is_int(lv) and lv == 0 and _is_int(hv) and hv == 0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.hygiene.{k}", message=f"Zero-fault/zero-orphan gate failed: live.{k}={lv!r}, hygiene.{k}={hv!r} (both must be 0)"))
+
+
+_LFM25_817_EXPECTED_TURNS: dict[str, tuple[tuple[str, int], ...]] = {
+    "balanced_q8_0": (
+        ("32k_off", 1),
+        ("32k_off", 2),
+        ("32k_off", 3),
+        ("64k_off", 1),
+        ("64k_off", 2),
+        ("64k_off", 3),
+        ("32k_on", 1),
+        ("32k_on", 2),
+    ),
+    "q8_0_xmx_prefill_on": (
+        ("32k_off", 1),
+        ("32k_off", 2),
+        ("64k_off", 1),
+        ("64k_off", 2),
+    ),
+    "exact_q8_0_noxmx": (
+        ("4k_off", 1),
+        ("4k_off", 2),
+        ("4k_off", 3),
+        ("4k_on", 1),
+        ("4k_on", 2),
+        ("32k_off", 1),
+        ("32k_off", 2),
+    ),
+    "lossless_f16_4k": (
+        ("4k_off", 1),
+        ("4k_off", 2),
+        ("4k_off", 3),
+        ("4k_on", 1),
+        ("4k_on", 2),
+    ),
+}
+
+
+def _is_lfm25_817_think_tail_receipt(node: dict[str, Any]) -> bool:
+    if node.get("wave") == "b70-issue817-lfm3-host-cache-think-tail" or node.get("issue") == "#817":
+        return True
+    suites = node.get("suites")
+    return isinstance(suites, dict) and any(k in suites for k in _LFM25_817_EXPECTED_TURNS)
+
+
+def _check_lfm25_817_think_tail_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile #817 LFM2.5 host-cache pre-<think> boundary cut receipt fail-closed (#799 c21)."""
+    if not _is_lfm25_817_think_tail_receipt(node):
+        return
+    suites = node.get("suites")
+    if not isinstance(suites, dict):
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites", message="Missing suites dict on #817 receipt"))
+        return
+
+    tok_ids = node.get("tokenizer_ids") if isinstance(node.get("tokenizer_ids"), dict) else {}
+    tail_off = tok_ids.get("tail_thinking_off") if isinstance(tok_ids.get("tail_thinking_off"), list) else None
+    tail_on = tok_ids.get("tail_thinking_on") if isinstance(tok_ids.get("tail_thinking_on"), list) else None
+
+    def _check_turn_row(
+        skey: str,
+        idx: int,
+        row: dict[str, Any],
+        *,
+        is_balanced: bool,
+        prev_by_case: dict[str, tuple[int, int]],
+    ) -> None:
+        tloc = f"{loc}.suites.{skey}.turns[{idx}]"
+        pt = row.get("prompt_tokens")
+        nr = row.get("new_restored")
+        ne = row.get("new_evaluated")
+        nhp = row.get("new_hit_pct")
+        np_ms = row.get("new_prefill_ms")
+
+        stats["checks"] += 1
+        if _is_int(pt) and pt > 0 and _is_int(nr) and 0 <= nr <= pt and _is_int(ne) and 0 <= ne <= pt and (nr + ne == pt):
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.new_restored", message=f"new_restored({nr!r}) + new_evaluated({ne!r}) != prompt_tokens({pt!r})"))
+
+        stats["checks"] += 1
+        if _is_num(np_ms) and float(np_ms) > 0.0:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.new_prefill_ms", message=f"Missing or non-positive new_prefill_ms={np_ms!r}"))
+
+        if _is_int(pt) and pt > 0 and _is_int(nr) and _is_num(nhp):
+            _verify_close(float(nhp), 100.0 * nr / pt, 0.01, f"{tloc}.new_hit_pct", "lfm25_817_new_hit_pct", f"100*{nr}/{pt}", stats, findings, verified)
+        else:
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.new_hit_pct", message=f"Missing/invalid new_hit_pct={nhp!r}"))
+
+        if is_balanced:
+            br = row.get("base_restored")
+            bhp = row.get("base_hit_pct")
+            bp_ms = row.get("base_prefill_ms")
+            off_ms = row.get("off_prefill_ms")
+            nrest_ms = row.get("new_restore_ms")
+            sp_b = row.get("speedup_vs_base_raw")
+            exp_cut = row.get("expected_restored_from_prev_cut")
+            stats["checks"] += 1
+            if _is_num(bp_ms) and float(bp_ms) > 0.0 and _is_num(off_ms) and float(off_ms) > 0.0 and _is_num(nrest_ms) and float(nrest_ms) >= 0.0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.base_prefill_ms", message=f"Invalid balanced timings: base={bp_ms!r}, off={off_ms!r}, restore={nrest_ms!r}"))
+            if _is_int(pt) and pt > 0 and _is_int(br) and 0 <= br <= pt and _is_num(bhp):
+                _verify_close(float(bhp), 100.0 * br / pt, 0.01, f"{tloc}.base_hit_pct", "lfm25_817_base_hit_pct", f"100*{br}/{pt}", stats, findings, verified)
+            else:
                 stats["checks"] += 1
-                if live[k] == hyg[k]:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.base_hit_pct", message=f"Missing/invalid base_restored={br!r} or base_hit_pct={bhp!r}"))
+            # #799 c21: bind expected_restored_from_prev_cut directly to prior turn's (prompt_tokens - tail_len)
+            case_name = row.get("case")
+            turn_num = row.get("turn")
+            tlen = row.get("tail_len")
+            if isinstance(case_name, str) and _is_int(turn_num):
+                expected_from_prev = 0 if turn_num == 1 else (
+                    prev_by_case[case_name][0] - prev_by_case[case_name][1]
+                    if case_name in prev_by_case
+                    else None
+                )
+                stats["checks"] += 1
+                if (
+                    expected_from_prev is not None
+                    and _is_int(exp_cut)
+                    and _is_int(nr)
+                    and exp_cut == expected_from_prev
+                    and nr == exp_cut
+                ):
                     stats["passed"] += 1
                 else:
-                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.hygiene.{k}", message=f"hygiene.{k}={hyg[k]} != live_card4_env_i_smoke.{k}={live[k]}"))
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.expected_restored_from_prev_cut", message=f"expected_restored_from_prev_cut={exp_cut!r} / new_restored={nr!r} != prev_prompt-prev_tail ({expected_from_prev!r})"))
+                if _is_int(pt) and pt > 0 and _is_int(tlen) and tlen in (1, 3):
+                    prev_by_case[case_name] = (pt, tlen)
+            if _is_num(bp_ms) and float(bp_ms) > 0.0 and _is_num(np_ms) and float(np_ms) > 0.0 and _is_num(sp_b):
+                recomp_sp = float(bp_ms) / float(np_ms)
+                _verify_close(float(sp_b), recomp_sp, max(0.01, 0.002 * abs(recomp_sp)), f"{tloc}.speedup_vs_base_raw", "lfm25_817_speedup_vs_base", f"{bp_ms}/{np_ms}", stats, findings, verified)
+            else:
+                stats["checks"] += 1
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.speedup_vs_base_raw", message=f"Missing/invalid speedup_vs_base_raw={sp_b!r}"))
+            tids = row.get("tail_ids")
+            stats["checks"] += 1
+            want_tail = tail_off if tlen == 3 else (tail_on if tlen == 1 else None)
+            if isinstance(tids, list) and _is_int(tlen) and want_tail is not None and len(tids) >= tlen and tids[-tlen:] == want_tail:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.tail_ids", message=f"tail_ids={tids!r} (tail_len={tlen!r}) does not match expected {want_tail!r}"))
+        else:
+            op_ms = row.get("off_prefill_ms")
+            sp_o = row.get("speedup_vs_off_raw")
+            if _is_num(op_ms) and float(op_ms) > 0.0 and _is_num(np_ms) and float(np_ms) > 0.0 and _is_num(sp_o):
+                recomp_sp = float(op_ms) / float(np_ms)
+                _verify_close(float(sp_o), recomp_sp, max(0.01, 0.002 * abs(recomp_sp)), f"{tloc}.speedup_vs_off_raw", "lfm25_817_speedup_vs_off", f"{op_ms}/{np_ms}", stats, findings, verified)
+            else:
+                stats["checks"] += 1
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.speedup_vs_off_raw", message=f"Missing/invalid speedup_vs_off_raw={sp_o!r} or off_prefill_ms={op_ms!r}"))
+
+        ep = row.get("exact_parity_vs_off")
+        fd = row.get("first_diff")
+        stats["checks"] += 1
+        if isinstance(ep, bool) and _is_int(fd) and (ep == (fd == -1)):
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.exact_parity_vs_off", message=f"exact_parity_vs_off={ep!r} contradicts first_diff={fd!r}"))
+
+    # 1. Require ALL FOUR suites with exact unique (case, turn) tables (#799 c21)
+    for skey, expected_ct in _LFM25_817_EXPECTED_TURNS.items():
+        sobj = suites.get(skey)
+        if not isinstance(sobj, dict):
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}", message=f"Missing required #817 suite dict {skey!r}"))
+            continue
+        turns = sobj.get("turns")
+        if not isinstance(turns, list) or not turns:
+            stats["checks"] += 1
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.turns", message=f"Missing or empty turns[] in {skey}"))
+            continue
+        observed_ct: list[tuple[Any, Any]] = []
+        prev_by_case: dict[str, tuple[int, int]] = {}
+        for idx, row in enumerate(turns):
+            if isinstance(row, dict):
+                observed_ct.append((row.get("case"), row.get("turn")))
+                _check_turn_row(skey, idx, row, is_balanced=(skey == "balanced_q8_0"), prev_by_case=prev_by_case)
+            else:
+                stats["checks"] += 1
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.turns[{idx}]", message="Non-dict turn row"))
+
+        stats["checks"] += 1
+        if tuple(observed_ct) == expected_ct:
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.turns", message=f"Incomplete/duplicate/out-of-order {skey} (case, turn) table: observed={observed_ct!r}, expected={list(expected_ct)!r}"))
+
+        if skey == "balanced_q8_0":
+            ex_cnt = sum(1 for r in turns if isinstance(r, dict) and r.get("exact_parity_vs_off") is True)
+            stats["checks"] += 1
+            if sobj.get("total_turns") == len(turns) == len(expected_ct) and sobj.get("exact_matches") == ex_cnt:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.balanced_q8_0.exact_matches", message=f"exact_matches={sobj.get('exact_matches')!r}/total_turns={sobj.get('total_turns')!r} != recomputed {ex_cnt}/{len(expected_ct)}"))
+
+            # #817 c1 retries in balanced_q8_0 (all positive typed fields + nonnegative timings required)
+            retries = sobj.get("retries_817_c1")
+            if not isinstance(retries, dict) or not {"64k_retry", "32k_retry"}.issubset(retries.keys()):
+                stats["checks"] += 1
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.balanced_q8_0.retries_817_c1", message="Missing required 64k_retry and 32k_retry in retries_817_c1"))
+            else:
+                for rk in ("64k_retry", "32k_retry"):
+                    rv = retries[rk]
+                    rloc = f"{loc}.suites.balanced_q8_0.retries_817_c1.{rk}"
+                    if not isinstance(rv, dict):
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=rloc, message="Non-dict retry block"))
+                        continue
+                    for p_k, r_k, e_k, hp_k in (
+                        ("prompt_tokens_t1", "new_retry_restored", "new_retry_evaluated", "new_retry_hit_pct"),
+                        ("prompt_tokens_t2", "new_t2_restored", "new_t2_evaluated", "new_t2_hit_pct"),
+                    ):
+                        pv, rsv, ev, hpv = rv.get(p_k), rv.get(r_k), rv.get(e_k), rv.get(hp_k)
+                        stats["checks"] += 1
+                        if _is_int(pv) and pv > 0 and _is_int(rsv) and 0 <= rsv <= pv and _is_int(ev) and 0 <= ev <= pv and (rsv + ev == pv):
+                            stats["passed"] += 1
+                        else:
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{r_k}", message=f"{r_k}({rsv!r}) + {e_k}({ev!r}) != {p_k}({pv!r})"))
+                        if _is_int(pv) and pv > 0 and _is_int(rsv) and _is_num(hpv):
+                            _verify_close(float(hpv), 100.0 * rsv / pv, 0.01, f"{rloc}.{hp_k}", "lfm25_817_retry_hit_pct", f"100*{rsv}/{pv}", stats, findings, verified)
+                        else:
+                            stats["checks"] += 1
+                            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.{hp_k}", message=f"Missing/invalid {hp_k}={hpv!r}"))
+                    bt2, nt2, sp2 = rv.get("base_t2_prefill_ms"), rv.get("new_t2_prefill_ms"), rv.get("t2_speedup_vs_base_raw")
+                    if _is_num(bt2) and float(bt2) > 0.0 and _is_num(nt2) and float(nt2) > 0.0 and _is_num(sp2):
+                        recomp_sp2 = float(bt2) / float(nt2)
+                        _verify_close(float(sp2), recomp_sp2, max(0.01, 0.002 * abs(recomp_sp2)), f"{rloc}.t2_speedup_vs_base_raw", "lfm25_817_retry_t2_speedup", f"{bt2}/{nt2}", stats, findings, verified)
+                    else:
+                        stats["checks"] += 1
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.t2_speedup_vs_base_raw", message=f"Missing/invalid retry speedup inputs: base={bt2!r}, new={nt2!r}, sp={sp2!r}"))
+                    stats["checks"] += 1
+                    if (
+                        _is_num(rv.get("new_retry_prefill_ms")) and float(rv["new_retry_prefill_ms"]) > 0.0
+                        and _is_num(rv.get("new_retry_restore_ms")) and float(rv["new_retry_restore_ms"]) >= 0.0
+                        and _is_num(rv.get("new_t2_restore_ms")) and float(rv["new_t2_restore_ms"]) >= 0.0
+                    ):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.new_retry_prefill_ms", message="Missing/negative retry prefill or restore timings"))
+                    stats["checks"] += 1
+                    if rv.get("retry_next_tok_match") is True and _is_int(rv.get("new_t1_next_tok")) and rv.get("new_t1_next_tok") == rv.get("new_retry_next_tok"):
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.retry_next_tok_match", message=f"retry_next_tok_match={rv.get('retry_next_tok_match')!r}, t1={rv.get('new_t1_next_tok')!r} vs retry={rv.get('new_retry_next_tok')!r}"))
+        elif skey in ("exact_q8_0_noxmx", "lossless_f16_4k"):
+            r4 = sobj.get("retry_4k")
+            r4_ok = False
+            if not isinstance(r4, dict):
+                stats["checks"] += 1
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.retry_4k", message=f"Missing retry_4k dict in {skey}"))
+            else:
+                rloc = f"{loc}.suites.{skey}.retry_4k"
+                p1, rr, rh = r4.get("prompt_tokens_t1"), r4.get("new_retry_restored"), r4.get("new_retry_hit_pct")
+                p2, t2r, t2h = r4.get("prompt_tokens_t2"), r4.get("new_t2_restored"), r4.get("new_t2_hit_pct")
+                # #799 c21: positive typed prompt_tokens_t1/t2 & constrained restored required (never accept None == None!)
+                stats["checks"] += 1
+                if _is_int(p1) and p1 > 0 and _is_int(rr) and 0 <= rr <= p1 and _is_num(rh):
+                    stats["passed"] += 1
+                    _verify_close(float(rh), 100.0 * rr / p1, 0.01, f"{rloc}.new_retry_hit_pct", "lfm25_817_exact_retry_hit_pct", f"100*{rr}/{p1}", stats, findings, verified)
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.new_retry_restored", message=f"Missing/invalid retry_4k T1 inputs: p1={p1!r}, restored={rr!r}, hit_pct={rh!r}"))
+                stats["checks"] += 1
+                if _is_int(p2) and p2 > 0 and _is_int(t2r) and 0 <= t2r <= p2 and _is_num(t2h):
+                    stats["passed"] += 1
+                    _verify_close(float(t2h), 100.0 * t2r / p2, 0.01, f"{rloc}.new_t2_hit_pct", "lfm25_817_exact_t2_hit_pct", f"100*{t2r}/{p2}", stats, findings, verified)
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.new_t2_restored", message=f"Missing/invalid retry_4k T2 inputs: p2={p2!r}, restored={t2r!r}, hit_pct={t2h!r}"))
+                stats["checks"] += 1
+                if (
+                    _is_num(r4.get("new_retry_prefill_ms")) and float(r4["new_retry_prefill_ms"]) > 0.0
+                    and _is_num(r4.get("new_t2_prefill_ms")) and float(r4["new_t2_prefill_ms"]) > 0.0
+                    and _is_num(r4.get("off_t2_prefill_ms")) and float(r4["off_t2_prefill_ms"]) > 0.0
+                ):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.new_retry_prefill_ms", message="Missing or non-positive retry_4k prefill timings"))
+                stats["checks"] += 1
+                if r4.get("exact_full_retry") is True and _is_int(p1) and p1 > 0 and _is_int(rr) and rr == p1:
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{rloc}.exact_full_retry", message=f"exact_full_retry={r4.get('exact_full_retry')!r} with restored={rr!r} vs p1={p1!r}"))
+                r4_ok = r4.get("exact_parity_vs_off") is True
+            all_turns_exact = (
+                tuple(observed_ct) == expected_ct
+                and all(isinstance(r, dict) and r.get("exact_parity_vs_off") is True for r in turns)
+                and r4_ok
+            )
+            stats["checks"] += 1
+            if sobj.get("all_exact") is True and all_turns_exact:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites.{skey}.all_exact", message=f"all_exact={sobj.get('all_exact')!r} contradicts complete turns/retry exact parity ({all_turns_exact})"))
+
+    # 2. v2 dmesg zero-diff/zero-new-faults + honest v1 SIGINT reset disclosure
+    dm = node.get("dmesg")
+    if not isinstance(dm, dict):
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.dmesg", message="Missing dmesg dict"))
+    else:
+        for pref in ("v2_3suite", "q8_noxmx"):
+            lb, la, ld = dm.get(f"{pref}_lines_before"), dm.get(f"{pref}_lines_after"), dm.get(f"{pref}_diff")
+            fb, fa, fn = dm.get(f"{pref}_faults_before"), dm.get(f"{pref}_faults_after"), dm.get(f"{pref}_new_faults")
+            stats["checks"] += 1
+            if _is_int(lb) and _is_int(la) and _is_int(ld) and (la - lb == ld) and ld == 0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.dmesg.{pref}_diff", message=f"{pref} dmesg lines {lb!r}->{la!r} diff={ld!r} must be 0"))
+            stats["checks"] += 1
+            if _is_int(fb) and _is_int(fa) and _is_int(fn) and (fa - fb == fn) and fn == 0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.dmesg.{pref}_new_faults", message=f"{pref} dmesg faults {fb!r}->{fa!r} new={fn!r} must be 0"))
+        stats["checks"] += 1
+        if isinstance(dm.get("v1_prior_disclosure"), str) and dm["v1_prior_disclosure"].strip():
+            stats["passed"] += 1
+        else:
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.dmesg.v1_prior_disclosure", message="Missing v1_prior_disclosure documenting prior v1 SIGINT teardown reset"))
+
+
+_HOST_CACHE_811_EXPECTED_SUITES: tuple[str, ...] = (
+    "qwen3_4b__balanced__kvq8_0",
+    "qwen3_4b__lossless__kvf16",
+    "qwen35_9b__balanced__kvq8_0",
+    "qwen35_9b__lossless__kvf16",
+)
+_HOST_CACHE_811_EXPECTED_ARMS: tuple[str, ...] = (
+    "OFF",
+    "BASE_tight",
+    "NEW_tight",
+    "BASE_generous",
+    "NEW_generous",
+)
+_HOST_CACHE_811_EXPECTED_GEN_TOKENS = 64
+_HEX64_811_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def _is_host_cache_811_receipt(node: Any) -> bool:
+    if not isinstance(node, dict):
+        return False
+    if node.get("wave") == "b70-issue811-host-cache-self-eviction-fix":
+        return True
+    suites = node.get("suites")
+    return isinstance(suites, dict) and any(k in suites for k in _HOST_CACHE_811_EXPECTED_SUITES)
+
+
+def _check_host_cache_811_block(
+    node: dict[str, Any],
+    loc: str,
+    stats: dict[str, int],
+    findings: list[AuditFinding],
+    verified: list[dict[str, Any]],
+) -> None:
+    """Reconcile Wave #811 host-cache self-eviction fix receipt (daa328a20a steve-b70s) fail-closed."""
+    if not _is_host_cache_811_receipt(node):
+        return
+
+    suites = node.get("suites")
+    if not isinstance(suites, dict):
+        stats["checks"] += 1
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.suites", message="Missing suites dict in #811 receipt"))
+        return
+
+    # 1. All 4 suites & all 5 arms per suite required; verify probe budgets, per-turn arithmetic,
+    #    OFF sha256 ground-truth parity, warm prefix reuse, and NEW hc_req_done telemetry.
+    for skey in _HOST_CACHE_811_EXPECTED_SUITES:
+        sloc = f"{loc}.suites.{skey}"
+        sobj = suites.get(skey)
+        stats["checks"] += 1
+        if not isinstance(sobj, dict):
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=sloc, message=f"Missing required #811 suite {skey}"))
+            continue
+        stats["passed"] += 1
+
+        probe = sobj.get("probe")
+        stats["checks"] += 1
+        if not isinstance(probe, dict):
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{sloc}.probe", message="Missing probe dict"))
+            continue
+        snap_b = probe.get("snap_bytes")
+        tight_mb = probe.get("tight_mb")
+        gen_mb = probe.get("generous_mb")
+        if (
+            _is_int(snap_b) and snap_b > 0
+            and _is_int(tight_mb) and tight_mb > 0
+            and _is_int(gen_mb) and gen_mb > 0
+            and snap_b <= tight_mb * 1024 * 1024 < 2 * snap_b
+            and gen_mb * 1024 * 1024 >= 2 * snap_b
+        ):
+            stats["passed"] += 1
+        else:
+            findings.append(
+                AuditFinding(
+                    check="arithmetic",
+                    severity="error",
+                    location=f"{sloc}.probe",
+                    message=f"Invalid tight/generous budget bounds: snap_bytes={snap_b!r}, tight_mb={tight_mb!r}, generous_mb={gen_mb!r}",
+                )
+            )
+
+        arms = sobj.get("arms")
+        stats["checks"] += 1
+        if not isinstance(arms, dict):
+            findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{sloc}.arms", message="Missing arms dict"))
+            continue
+        stats["passed"] += 1
+
+        off_by_turn: dict[int, dict[str, Any]] = {}
+        for akey in _HOST_CACHE_811_EXPECTED_ARMS:
+            aloc = f"{sloc}.arms.{akey}"
+            aobj = arms.get(akey)
+            stats["checks"] += 1
+            if not isinstance(aobj, dict):
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=aloc, message=f"Missing required arm {akey}"))
+                continue
+            stats["passed"] += 1
+
+            expected_mb = tight_mb if akey in ("OFF", "BASE_tight", "NEW_tight") else gen_mb
+            cache_mb = aobj.get("cache_mb")
+            stats["checks"] += 1
+            if _is_int(cache_mb) and _is_int(expected_mb) and cache_mb == expected_mb:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.cache_mb", message=f"cache_mb={cache_mb!r} != expected {expected_mb!r}"))
+
+            stats["checks"] += 1
+            if aobj.get("graceful_exit") is True and _is_int(aobj.get("exit_code")) and aobj["exit_code"] == 0:
+                stats["passed"] += 1
+            else:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.graceful_exit", message=f"Arm did not exit gracefully with code 0: graceful={aobj.get('graceful_exit')!r}, exit_code={aobj.get('exit_code')!r}"))
+
+            turns = aobj.get("turns")
+            stats["checks"] += 1
+            if not isinstance(turns, list) or len(turns) != 3 or not all(isinstance(t, dict) for t in turns):
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.turns", message=f"Expected exactly 3 turn dicts, got {len(turns) if isinstance(turns, list) else type(turns).__name__}"))
+                continue
+            turn_nums = [t.get("turn") for t in turns]
+            if turn_nums != [1, 2, 3]:
+                findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{aloc}.turns", message=f"Expected turns [1, 2, 3], got {turn_nums!r}"))
+                continue
+            stats["passed"] += 1
+
+            all_turns_exact = True
+            prev_prompt: int | None = None
+            for idx, trow in enumerate(turns):
+                tnum = idx + 1
+                tloc = f"{aloc}.turns[{idx}]"
+                pt = trow.get("prompt_tokens")
+                rs = trow.get("restored")
+                ev = trow.get("evaluated")
+                hp = trow.get("hit_pct")
+                pf_ms = trow.get("prefill_ms")
+                rs_ms = trow.get("restore_ms")
+                dc_ms = trow.get("decode_ms")
+                gcnt = trow.get("generated_count")
+                gsha = trow.get("generated_sha256")
+                ex_flag = trow.get("exact_token_stream_vs_off")
+
+                # Prompt/restored/evaluated conservation + hit_pct
+                stats["checks"] += 1
+                if _is_int(pt) and pt > 0 and _is_int(rs) and rs >= 0 and _is_int(ev) and ev >= 0 and (rs + ev == pt):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=tloc, message=f"Invalid prompt/restored/evaluated: pt={pt!r}, restored={rs!r}, evaluated={ev!r}"))
+
+                stats["checks"] += 1
+                if _is_int(pt) and pt > 0 and _is_int(rs) and _is_num(hp):
+                    stats["checks"] -= 1
+                    _verify_close(float(hp), 100.0 * rs / pt, 1e-3, f"{tloc}.hit_pct", "host_cache_811_hit_pct", f"100*{rs}/{pt}", stats, findings, verified)
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.hit_pct", message=f"Missing/invalid hit_pct={hp!r}"))
+
+                # Positive/nonnegative timings
+                stats["checks"] += 1
+                if (
+                    _is_num(pf_ms) and float(pf_ms) > 0.0
+                    and _is_num(rs_ms) and float(rs_ms) >= 0.0
+                    and _is_num(dc_ms) and float(dc_ms) > 0.0
+                    and (not (_is_int(rs) and rs == 0) or float(rs_ms) == 0.0)
+                ):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=tloc, message=f"Invalid timings: prefill_ms={pf_ms!r}, restore_ms={rs_ms!r}, decode_ms={dc_ms!r}"))
+
+                # Generated count (pinned 64-token #811 experiment) + 64-hex sha256 + OFF ground-truth cross-check
+                stats["checks"] += 1
+                sha_ok = isinstance(gsha, str) and bool(_HEX64_811_RE.match(gsha))
+                if _is_int(gcnt) and gcnt == _HOST_CACHE_811_EXPECTED_GEN_TOKENS and sha_ok and isinstance(ex_flag, bool):
+                    stats["passed"] += 1
+                else:
+                    findings.append(AuditFinding(check="arithmetic", severity="error", location=tloc, message=f"Invalid generated_count/sha256/exact flag: cnt={gcnt!r} (expected {_HOST_CACHE_811_EXPECTED_GEN_TOKENS}), sha={gsha!r}, exact={ex_flag!r}"))
+
+                if akey == "OFF":
+                    off_by_turn[tnum] = trow
+                    stats["checks"] += 1
+                    if ex_flag is True:
+                        stats["passed"] += 1
+                    else:
+                        all_turns_exact = False
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.exact_token_stream_vs_off", message="OFF baseline turn must have exact_token_stream_vs_off=True"))
+                else:
+                    off_row = off_by_turn.get(tnum)
+                    stats["checks"] += 1
+                    if isinstance(off_row, dict):
+                        off_sha = off_row.get("generated_sha256")
+                        sha_matches = isinstance(gsha, str) and isinstance(off_sha, str) and (gsha == off_sha)
+                        dims_match = (pt == off_row.get("prompt_tokens")) and (gcnt == off_row.get("generated_count"))
+                        if dims_match and isinstance(ex_flag, bool) and (ex_flag is sha_matches) and (ex_flag is True):
+                            stats["passed"] += 1
+                        else:
+                            all_turns_exact = False
+                            findings.append(
+                                AuditFinding(
+                                    check="arithmetic",
+                                    severity="error",
+                                    location=f"{tloc}.exact_token_stream_vs_off",
+                                    message=f"OFF parity mismatch: exact={ex_flag!r}, sha_matches={sha_matches}, dims_match={dims_match}",
+                                )
+                            )
+                    else:
+                        all_turns_exact = False
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=tloc, message="Missing OFF reference turn for parity verification"))
+
+                # Expected restored-token behavior per arm & turn
+                stats["checks"] += 1
+                if akey in ("OFF", "BASE_tight"):
+                    if _is_int(rs) and rs == 0:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.restored", message=f"{akey} T{tnum} expected restored=0, got {rs!r}"))
+                else:
+                    expected_rs = 0 if tnum == 1 else prev_prompt
+                    if _is_int(rs) and expected_rs is not None and rs == expected_rs:
+                        stats["passed"] += 1
+                    else:
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{tloc}.restored", message=f"{akey} T{tnum} restored={rs!r} != expected prev prompt {expected_rs!r}"))
+
+                # NEW arms must include reconciled hc_req_done telemetry
+                if akey in ("NEW_tight", "NEW_generous"):
+                    hcd = trow.get("hc_req_done")
+                    hloc = f"{tloc}.hc_req_done"
+                    stats["checks"] += 1
+                    if not isinstance(hcd, dict):
+                        findings.append(AuditFinding(check="arithmetic", severity="error", location=hloc, message=f"Missing hc_req_done dict on {akey} T{tnum}"))
+                    else:
+                        entries = hcd.get("entries")
+                        used_b = hcd.get("used_bytes")
+                        max_b = hcd.get("max_bytes")
+                        hits = hcd.get("hits")
+                        misses = hcd.get("misses")
+                        evicts = hcd.get("evictions")
+                        sk_ov = hcd.get("skips_oversize")
+                        sk_pr = hcd.get("skips_protected")
+                        prot_l = hcd.get("prot_len")
+                        fin_ms = hcd.get("finish_keep_ms")
+                        common_ok = (
+                            _is_int(entries) and _is_int(used_b) and _is_int(max_b)
+                            and _is_int(hits) and _is_int(misses) and _is_int(evicts)
+                            and _is_int(sk_ov) and _is_int(sk_pr) and _is_int(prot_l)
+                            and _is_num(fin_ms)
+                            and _is_int(cache_mb) and max_b == cache_mb * 1024 * 1024
+                            and 0 < used_b <= max_b
+                            and _is_int(pt) and prot_l == pt
+                            and sk_ov == 0
+                            and hits == tnum - 1
+                            and misses == 1
+                        )
+                        if common_ok:
+                            if akey == "NEW_tight":
+                                mode_ok = (
+                                    entries == 1
+                                    and evicts == tnum - 1
+                                    and sk_pr == tnum
+                                    and float(fin_ms) == 0.0
+                                )
+                            else:
+                                mode_ok = (
+                                    entries == 2
+                                    and evicts == 2 * (tnum - 1)
+                                    and sk_pr == 0
+                                    and float(fin_ms) > 0.0
+                                )
+                        else:
+                            mode_ok = False
+                        if common_ok and mode_ok:
+                            stats["passed"] += 1
+                        else:
+                            findings.append(
+                                AuditFinding(
+                                    check="arithmetic",
+                                    severity="error",
+                                    location=hloc,
+                                    message=f"hc_req_done invariant violation on {akey} T{tnum}: {hcd!r}",
+                                )
+                            )
+
+                if _is_int(pt) and pt > 0:
+                    prev_prompt = pt
+
+            stats["checks"] += 1
+            if aobj.get("exact_all_turns_vs_off") is True and all_turns_exact:
+                stats["passed"] += 1
+            else:
+                findings.append(
+                    AuditFinding(
+                        check="arithmetic",
+                        severity="error",
+                        location=f"{aloc}.exact_all_turns_vs_off",
+                        message=f"exact_all_turns_vs_off={aobj.get('exact_all_turns_vs_off')!r} inconsistent with per-turn OFF parity ({all_turns_exact})",
+                    )
+                )
+
+    # 2. Top-level dmesg, binary, ze_info, and honest live_coverage_note gates
+    dm = node.get("dmesg")
+    stats["checks"] += 1
+    if (
+        isinstance(dm, dict)
+        and _is_int(dm.get("lines_before")) and _is_int(dm.get("lines_after")) and _is_int(dm.get("diff"))
+        and _is_int(dm.get("faults_before")) and _is_int(dm.get("faults_after")) and _is_int(dm.get("new_faults"))
+        and (dm["lines_after"] - dm["lines_before"] == dm["diff"]) and dm["diff"] == 0
+        and (dm["faults_after"] - dm["faults_before"] == dm["new_faults"]) and dm["new_faults"] == 0
+    ):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.dmesg", message=f"Invalid or nonzero dmesg diff/faults: {dm!r}"))
+
+    bn = node.get("binary")
+    stats["checks"] += 1
+    if (
+        isinstance(bn, dict)
+        and isinstance(bn.get("sha256"), str) and bool(_HEX64_811_RE.match(bn["sha256"]))
+        and isinstance(bn.get("baseline_sha256"), str) and bool(_HEX64_811_RE.match(bn["baseline_sha256"]))
+        and bn["sha256"] != bn["baseline_sha256"]
+        and bn.get("dual_install_synced") is True
+    ):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.binary", message=f"Invalid binary metadata: {bn!r}"))
+
+    zi = node.get("ze_info")
+    stats["checks"] += 1
+    if (
+        isinstance(zi, dict)
+        and isinstance(zi.get("tuple"), list) and len(zi["tuple"]) == 5 and all(_is_int(x) and x >= 0 for x in zi["tuple"])
+        and isinstance(zi.get("new_or_changed"), list) and len(zi["new_or_changed"]) == 0
+    ):
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.ze_info", message=f"Invalid or drifting .ze_info: {zi!r}"))
+
+    note = node.get("live_coverage_note")
+    stats["checks"] += 1
+    if isinstance(note, str) and note.strip():
+        stats["passed"] += 1
+    else:
+        findings.append(AuditFinding(check="arithmetic", severity="error", location=f"{loc}.live_coverage_note", message="Missing honest live_coverage_note disclosing Muse/DeepSeek weight scope"))
 
 
 def _check_w75m5kl_abba_duplex_slab_block(
@@ -5554,6 +6346,8 @@ def check_arithmetic(data: Any) -> tuple[int, int, list[AuditFinding], list[dict
             _check_qwen4_longctx_coding_ladder_block(node, loc, stats, findings, verified)
             _check_w75m5m_e2e_block(node, loc, stats, findings, verified)
             _check_release_env_i_smoke_block(node, loc, stats, findings, verified)
+            _check_lfm25_817_think_tail_block(node, loc, stats, findings, verified)
+            _check_host_cache_811_block(node, loc, stats, findings, verified)
             _check_w75m5kl_abba_duplex_slab_block(node, loc, stats, findings, verified)
             _check_6x_tp1_burst_and_chaos_block(node, loc, stats, findings, verified)
             for k, v in node.items():
@@ -8166,7 +8960,11 @@ def extract_wave8_highlights(
         })
 
     # 4b-iv. 6x B70 Pure-AST Verified Goodput Table (Qwen4, Inkling-2-Mini, Muse-1.5, DeepSeek-V4.1 EP6, etc.)
-    if not isinstance(data.get("terse_burst24_suite_meta"), dict) and not isinstance(data.get("scaling_ladder_summary"), list):
+    if (
+        not isinstance(data.get("terse_burst24_suite_meta"), dict)
+        and not isinstance(data.get("scaling_ladder_summary"), list)
+        and not isinstance(data.get("muse_scaling_ladder_summary"), list)
+    ):
         ast_bursts = [
             (k, v)
             for k, v in data.items()
@@ -8377,17 +9175,29 @@ def extract_wave8_highlights(
             "caveat": "; ".join(cav_parts),
         })
 
-    # 4b-vi. Qwen4+DBlaze-V4 matched 1x->2x->4x->6x TP1 DP scaling ladder
-    if isinstance(data.get("scaling_ladder_summary"), list) and data["scaling_ladder_summary"] and isinstance(data.get("rung_1x_meta"), dict):
-        ladder = [r for r in data["scaling_ladder_summary"] if isinstance(r, dict)]
+    # 4b-vi. Matched 1x->2x->4x->6x TP1 DP scaling ladders (Qwen4+DBlaze-V4 & Muse-Glimmer-1.5)
+    ladder_hl_key = (
+        "scaling_ladder_summary"
+        if isinstance(data.get("scaling_ladder_summary"), list) and data["scaling_ladder_summary"]
+        else ("muse_scaling_ladder_summary" if isinstance(data.get("muse_scaling_ladder_summary"), list) and data["muse_scaling_ladder_summary"] else None)
+    )
+    if ladder_hl_key is not None and isinstance(data.get("rung_1x_meta"), dict):
+        is_muse_ladder = ladder_hl_key == "muse_scaling_ladder_summary"
+        ladder = [r for r in data[ladder_hl_key] if isinstance(r, dict)]
         rung_parts: list[str] = []
         tot_reqs_l = 0
+        new_reqs_l = 0
+        ref_reqs_l = 0
         tot_ast_l = 0
         tot_rsn0_l = 0
         rsn0_known_l = True
         usr_p50s: list[float] = []
+        tasks_ps: list[float] = []
+        observed_cards_l: list[int] = []
         for r in ladder:
             cards_n = r.get("cards")
+            if _is_int(cards_n):
+                observed_cards_l.append(int(cards_n))
             agg_s = _fmt_num(r.get("agg_tok_s"))
             sp_s = f"{float(r['speedup_vs_1x']):.2f}x" if _is_num(r.get("speedup_vs_1x")) else "unknown"
             eff_s = f"{float(r['efficiency_pct']):.1f}%" if _is_num(r.get("efficiency_pct")) else "unknown"
@@ -8398,6 +9208,10 @@ def extract_wave8_highlights(
                 if a_p.isdigit() and t_p.isdigit():
                     tot_ast_l += int(a_p)
                     tot_reqs_l += int(t_p)
+                    if cards_n == 6:
+                        ref_reqs_l += int(t_p)
+                    else:
+                        new_reqs_l += int(t_p)
             if "/" in rsn_str:
                 r_p = rsn_str.split("/", 1)[0]
                 if r_p.isdigit():
@@ -8408,6 +9222,8 @@ def extract_wave8_highlights(
                 rsn0_known_l = False
             if _is_num(r.get("usr_p50_tok_s")):
                 usr_p50s.append(float(r["usr_p50_tok_s"]))
+            if _is_num(r.get("tasks_per_s")):
+                tasks_ps.append(float(r["tasks_per_s"]))
             tag = "6x ref" if cards_n == 6 else f"{cards_n}x"
             rung_parts.append(f"{tag}={agg_s} tok/s ({sp_s}, {eff_s}, {ast_str} ast_ok)")
         sig_l = [
@@ -8419,25 +9235,47 @@ def extract_wave8_highlights(
         faults_l = str(int(hyg["journal_fault_delta"])) if _is_int(hyg.get("journal_fault_delta")) else "unknown"
         usr_range = f"{min(usr_p50s):.2f}-{max(usr_p50s):.2f} tok/s" if usr_p50s else "unknown"
         rsn0_l_s = f"{tot_rsn0_l}/{tot_reqs_l}" if rsn0_known_l else f"unknown/{tot_reqs_l}"
+        tasks_bit = f", tasks/s={tasks_ps[0]:.3f}->{tasks_ps[-1]:.3f}" if len(tasks_ps) >= 2 else ""
+        split_bit = f"({new_reqs_l} new + {ref_reqs_l} ref 6x)" if ref_reqs_l > 0 else f"({new_reqs_l} new)"
+        ladder_complete_l = observed_cards_l == [1, 2, 4, 6]
+        rung_span_lbl = "1x->2x->4x->6x" if ladder_complete_l else ("->".join(f"{c}x" for c in observed_cards_l) or "empty")
+        ladder_prefix_lbl = "Matched" if ladder_complete_l else "Partial"
         s_parts_l = [
             " -> ".join(rung_parts),
-            f"total={tot_ast_l}/{tot_reqs_l} ast_ok (112 new + 96 ref 6x), rsn0={rsn0_l_s}, usr_p50={usr_range}"
+            f"total={tot_ast_l}/{tot_reqs_l} ast_ok {split_bit}, rsn0={rsn0_l_s}, usr_p50={usr_range}{tasks_bit}"
             + (f", SIGTERM={'/'.join(sig_l)}" if sig_l else "")
             + f", faults={faults_l}",
         ]
         r4_meta = data.get("rung_4x_meta") if isinstance(data.get("rung_4x_meta"), dict) else {}
         r4_mem = f"{float(r4_meta['mem_avail_min_mib']):,.1f} MiB" if _is_num(r4_meta.get("mem_avail_min_mib")) else "unknown"
-        cav_parts_l = [
-            "#805 short templated Python class AST workload (ast.parse+class-name checks; rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; different prompt suite from prior heuristic/capped runs)",
-            f"6x rung references sibling receipt qwen4-35b-a3b-xebit4-6x-tp1-ast-verified-goodput-turind8.json (ref 8d462803d); 4x rung efficiency dip coincided with transient host RAM pressure (mem_min={r4_mem})",
-        ]
-        highlights.append({
-            "group": "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)",
-            "rel_path": rel_path,
-            "label": "Matched 1x->2x->4x->6x TP1 DP Scaling Ladder (DBlaze-V4)",
-            "summary": "; ".join(s_parts_l),
-            "caveat": "; ".join(cav_parts_l),
-        })
+        if is_muse_ladder:
+            cav_parts_l = [
+                "#805 short templated Python class AST workload (ast.parse+class-name checks; rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; near-linear aggregate scaling under similar load, not strict matched-output ABBA)",
+                "Muse ATEM maps reasoning-off to 'low' (0/208 strict rsn0, 0 leaked <think> tags); 6x ref (58e717d41) ran earlier with HC=256 vs HC=0 on 1x/2x/4x; journal_fault_delta=0 is host-scoped (dmesg unavailable)",
+            ]
+            if not ladder_complete_l:
+                cav_parts_l.append(f"partial scaling ladder rungs={observed_cards_l} (expected [1, 2, 4, 6])")
+            highlights.append({
+                "group": "Muse-Glimmer-1.5 Multi-GPU & Chaos",
+                "rel_path": rel_path,
+                "label": f"{ladder_prefix_lbl} {rung_span_lbl} TP1 DP Scaling Ladder (Muse-Glimmer-1.5 INT4)",
+                "summary": "; ".join(s_parts_l),
+                "caveat": "; ".join(cav_parts_l),
+            })
+        else:
+            cav_parts_l = [
+                "#805 short templated Python class AST workload (ast.parse+class-name checks; rows retain ast_ok/ast_reason without raw per-reply source text or per-method execution vectors; different prompt suite from prior heuristic/capped runs)",
+                f"6x rung references sibling receipt qwen4-35b-a3b-xebit4-6x-tp1-ast-verified-goodput-turind8.json (ref 8d462803d); 4x rung efficiency dip coincided with transient host RAM pressure (mem_min={r4_mem})",
+            ]
+            if not ladder_complete_l:
+                cav_parts_l.append(f"partial scaling ladder rungs={observed_cards_l} (expected [1, 2, 4, 6])")
+            highlights.append({
+                "group": "Qwen4-35B-A3B-XeBit4 (6x B70 Burst & 96-Req Chaos)",
+                "rel_path": rel_path,
+                "label": f"{ladder_prefix_lbl} {rung_span_lbl} TP1 DP Scaling Ladder (DBlaze-V4)",
+                "summary": "; ".join(s_parts_l),
+                "caveat": "; ".join(cav_parts_l),
+            })
 
     # 4b-vii. 1x Card-4 Long-Context #805 Coding-Agent Ladder (Qwen4 / Inkling-2-Mini 32K/64K/120K)
     if (
@@ -9065,22 +9903,193 @@ def extract_wave8_highlights(
         off_s = data["env_i_offline_smoke"]
         imp_s = data["env_i_serve_module_imports"]
         live_s = data["live_card4_env_i_smoke"]
+        hyg_s = data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}
         chat_s = live_s.get("chat_completion") if isinstance(live_s.get("chat_completion"), dict) else {}
         sig_s = live_s.get("sigterm") if isinstance(live_s.get("sigterm"), dict) else {}
+        # #799 c20: reuse the exact audit predicate so renderer NEVER disagrees with strict audit or crashes on unhashable items.
+        env_i_findings: list[AuditFinding] = []
+        _check_release_env_i_smoke_block(data, "$", {"checks": 0, "passed": 0}, env_i_findings, [])
+        sha_ok = not any(f.location.startswith("$.sha256_verification") for f in env_i_findings)
+        sha_lbl = "OK" if sha_ok else "FAIL"
+        gate_lbl = "PASS" if not env_i_findings else "FAIL/INCOMPLETE"
         s_parts_e = [
-            f"SHA256 {sha_s.get('release_root_files_checked')}/{sha_s.get('release_root_files_checked')} root + {sha_s.get('internal_files_checked')}/{sha_s.get('internal_files_checked')} internal OK",
+            f"gate={gate_lbl}",
+            f"SHA256 {sha_s.get('release_root_files_checked')}/{sha_s.get('release_root_files_checked')} root + {sha_s.get('internal_files_checked')}/{sha_s.get('internal_files_checked')} internal {sha_lbl}",
             f"env -i smoke-test.sh rc={off_s.get('smoke_test_sh_rc')}, {off_s.get('ldd_oneapi_leaks_with_bundled_lib')} oneAPI leaks",
             f"{imp_s.get('modules_passed')}/{imp_s.get('modules_checked')} serve/*.py imports",
-            f"live Card-4 {live_s.get('model')} HTTP {chat_s.get('http_status')} {_fmt_num(chat_s.get('e2e_completion_tok_s'))} t/s (load={_fmt_num(live_s.get('load_s'))}s, VRAM={_fmt_num(live_s.get('fdinfo_ready_total_gib'), 3)} GiB)",
-            f"SIGTERM={_fmt_num(sig_s.get('sigterm_to_exit_s'), 3)}s rc={sig_s.get('returncode')}, faults={live_s.get('journal_fault_delta')}",
+            f"live Card-4 {live_s.get('model')} health={live_s.get('health_http_status')} chat HTTP {chat_s.get('http_status')} {_fmt_num(chat_s.get('e2e_completion_tok_s'))} t/s (load={_fmt_num(live_s.get('load_s'))}s, VRAM={_fmt_num(live_s.get('fdinfo_ready_total_gib'), 3)} GiB)",
+            f"SIGTERM={_fmt_num(sig_s.get('sigterm_to_exit_s'), 3)}s rc={sig_s.get('returncode')}, faults={live_s.get('journal_fault_delta')}, orphans={live_s.get('orphans_after_exit')}",
         ]
-        cav_e = _sanitize_md_text(str(off_s.get("non_blocking_polish_note") or ""), 240)
+        cav_bits_e = []
+        if isinstance(off_s.get("non_blocking_polish_note"), str) and off_s["non_blocking_polish_note"].strip():
+            cav_bits_e.append(_sanitize_md_text(off_s["non_blocking_polish_note"], 200))
+        if hyg_s.get("dmesg_fault_delta") is None:
+            cav_bits_e.append("dmesg_fault_delta=null (unprivileged; host journalctl cursor delta used)")
         highlights.append({
             "group": "Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
             "rel_path": rel_path,
             "label": f"Wave 8C {data.get('release_archive') or 'v2.11'} env -i Card-4 Smoke",
             "summary": "; ".join(s_parts_e),
-            "caveat": cav_e,
+            "caveat": "; ".join(cav_bits_e),
+        })
+
+    # #817 LFM2.5 host prefix cache pre-<think> boundary cut (77611b3b07 steve-b70s; #799 c21 dynamic counts & fail-closed)
+    if _is_lfm25_817_think_tail_receipt(data):
+        suites_817 = data.get("suites") if isinstance(data.get("suites"), dict) else {}
+        f_817: list[AuditFinding] = []
+        _check_lfm25_817_think_tail_block(data, "$", {"checks": 0, "passed": 0}, f_817, [])
+        gate_817 = "PASS" if not f_817 else "FAIL/INCOMPLETE"
+        bal_s = suites_817.get("balanced_q8_0") if isinstance(suites_817.get("balanced_q8_0"), dict) else {}
+        xmx_s = suites_817.get("q8_0_xmx_prefill_on") if isinstance(suites_817.get("q8_0_xmx_prefill_on"), dict) else {}
+        ex_q8 = suites_817.get("exact_q8_0_noxmx") if isinstance(suites_817.get("exact_q8_0_noxmx"), dict) else {}
+        ex_f16 = suites_817.get("lossless_f16_4k") if isinstance(suites_817.get("lossless_f16_4k"), dict) else {}
+        bal_turns = [t for t in (bal_s.get("turns") or []) if isinstance(t, dict)]
+        xmx_turns = [t for t in (xmx_s.get("turns") or []) if isinstance(t, dict)]
+        q8_turns = [t for t in (ex_q8.get("turns") or []) if isinstance(t, dict)]
+        f16_turns = [t for t in (ex_f16.get("turns") or []) if isinstance(t, dict)]
+        w32 = [t for t in bal_turns if str(t.get("case", "")).startswith("32k_") and _is_int(t.get("turn")) and t["turn"] >= 2]
+        w64 = [t for t in bal_turns if str(t.get("case", "")).startswith("64k_") and _is_int(t.get("turn")) and t["turn"] >= 2]
+        ret_s = bal_s.get("retries_817_c1") if isinstance(bal_s.get("retries_817_c1"), dict) else {}
+        r64 = ret_s.get("64k_retry") if isinstance(ret_s.get("64k_retry"), dict) else {}
+        r32 = ret_s.get("32k_retry") if isinstance(ret_s.get("32k_retry"), dict) else {}
+        dm_s = data.get("dmesg") if isinstance(data.get("dmesg"), dict) else {}
+        s_parts_817 = [f"gate={gate_817}"]
+        if w32:
+            h32 = [float(t["new_hit_pct"]) for t in w32 if _is_num(t.get("new_hit_pct"))]
+            sp32 = [float(t["speedup_vs_base_raw"]) for t in w32 if _is_num(t.get("speedup_vs_base_raw"))]
+            if h32 and sp32:
+                s_parts_817.append(f"32K warm={min(h32):.2f}%-{max(h32):.2f}% ({min(sp32):.1f}x-{max(sp32):.1f}x vs BASE)")
+        if w64:
+            h64 = [float(t["new_hit_pct"]) for t in w64 if _is_num(t.get("new_hit_pct"))]
+            sp64 = [float(t["speedup_vs_base_raw"]) for t in w64 if _is_num(t.get("speedup_vs_base_raw"))]
+            if h64 and sp64:
+                s_parts_817.append(f"64K warm={min(h64):.2f}%-{max(h64):.2f}% ({min(sp64):.1f}x-{max(sp64):.1f}x vs BASE)")
+        if _is_num(r64.get("t2_speedup_vs_base_raw")) and _is_num(r32.get("t2_speedup_vs_base_raw")):
+            s_parts_817.append(f"#817 c1 retries: 64k={float(r64['t2_speedup_vs_base_raw']):.1f}x / 32k={float(r32['t2_speedup_vs_base_raw']):.1f}x")
+        bal_ex = sum(1 for t in bal_turns if t.get("exact_parity_vs_off") is True)
+        xmx_ex = sum(1 for t in xmx_turns if t.get("exact_parity_vs_off") is True)
+        q8_r4 = ex_q8.get("retry_4k") if isinstance(ex_q8.get("retry_4k"), dict) else None
+        f16_r4 = ex_f16.get("retry_4k") if isinstance(ex_f16.get("retry_4k"), dict) else None
+        q8_tot = len(q8_turns) + (1 if q8_r4 is not None else 0)
+        q8_ex = sum(1 for t in q8_turns if t.get("exact_parity_vs_off") is True) + (1 if q8_r4 and q8_r4.get("exact_parity_vs_off") is True else 0)
+        f16_tot = len(f16_turns) + (1 if f16_r4 is not None else 0)
+        f16_ex = sum(1 for t in f16_turns if t.get("exact_parity_vs_off") is True) + (1 if f16_r4 and f16_r4.get("exact_parity_vs_off") is True else 0)
+        s_parts_817.append(
+            f"parity: balanced={bal_ex}/{len(bal_turns)}, "
+            f"xmx_on={xmx_ex}/{len(xmx_turns)}, "
+            f"exact_q8_0_noxmx={q8_ex}/{q8_tot} ({ex_q8.get('all_exact')}), "
+            f"lossless_f16_4k={f16_ex}/{f16_tot} ({ex_f16.get('all_exact')})"
+        )
+        s_parts_817.append(
+            f"v2 dmesg DIFF={dm_s.get('v2_3suite_diff')}/{dm_s.get('q8_noxmx_diff')}, "
+            f"new_faults={dm_s.get('v2_3suite_new_faults')}/{dm_s.get('q8_noxmx_new_faults')}"
+        )
+        cav_817: list[str] = [
+            f"Direct pipe suite (not HTTP TTFT): balanced {bal_ex}/{len(bal_turns)} & xmx_on {xmx_ex}/{len(xmx_turns)} exact (XMX M>=8 vs M<8 tail split); exact_q8_0_noxmx ({q8_ex}/{q8_tot}) & lossless_f16_4k ({f16_ex}/{f16_tot}) exact token-stream parity"
+        ]
+        if isinstance(dm_s.get("v1_prior_disclosure"), str) and dm_s["v1_prior_disclosure"].strip():
+            cav_817.append(_sanitize_md_text(dm_s["v1_prior_disclosure"], 240))
+        highlights.append({
+            "group": "LFM2.5-24B-A2B (Card-4 Long-Context #805 & Planar/DPAS)",
+            "rel_path": rel_path,
+            "label": "Wave #817 Host-Cache Pre-<think> Boundary Cut (1x Card-0)",
+            "summary": "; ".join(s_parts_817),
+            "caveat": "; ".join(cav_817),
+        })
+
+    # #811 Host prefix cache self-eviction fix (daa328a20a steve-b70s; single-source fail-closed predicate)
+    if _is_host_cache_811_receipt(data):
+        f_811: list[AuditFinding] = []
+        _check_host_cache_811_block(data, "$", {"checks": 0, "passed": 0}, f_811, [])
+        gate_811 = "PASS" if not f_811 else "FAIL/INCOMPLETE"
+        suites_811 = data.get("suites") if isinstance(data.get("suites"), dict) else {}
+        present_suites = [k for k in _HOST_CACHE_811_EXPECTED_SUITES if isinstance(suites_811.get(k), dict)]
+        base_tight_warm_hits: list[float] = []
+        new_tight_warm_hits: list[float] = []
+        tight_speedups: list[float] = []
+        gen_speedups: list[float] = []
+        exact_turns_811 = 0
+        total_turns_811 = 0
+        graceful_arms_811 = 0
+        total_arms_811 = 0
+        def _arm_turn_map_811(arms_d: dict[str, Any], ak_name: str) -> dict[int, dict[str, Any]]:
+            arm_o = arms_d.get(ak_name)
+            if not isinstance(arm_o, dict):
+                return {}
+            t_list = arm_o.get("turns")
+            if not isinstance(t_list, list):
+                return {}
+            out_m: dict[int, dict[str, Any]] = {}
+            for tr_o in t_list:
+                if isinstance(tr_o, dict) and _is_int(tr_o.get("turn")):
+                    out_m[int(tr_o["turn"])] = tr_o
+            return out_m
+
+        for sk in present_suites:
+            arms_s = suites_811[sk].get("arms") if isinstance(suites_811[sk].get("arms"), dict) else {}
+            off_turns_s = _arm_turn_map_811(arms_s, "OFF")
+            for ak in _HOST_CACHE_811_EXPECTED_ARMS:
+                ao = arms_s.get(ak)
+                if not isinstance(ao, dict):
+                    continue
+                total_arms_811 += 1
+                if ao.get("graceful_exit") is True and _is_int(ao.get("exit_code")) and ao["exit_code"] == 0:
+                    graceful_arms_811 += 1
+                ao_turns = ao.get("turns") if isinstance(ao.get("turns"), list) else []
+                for tr in ao_turns:
+                    if not isinstance(tr, dict):
+                        continue
+                    total_turns_811 += 1
+                    tnum = tr.get("turn")
+                    off_tr = off_turns_s.get(int(tnum)) if _is_int(tnum) else None
+                    if (
+                        tr.get("exact_token_stream_vs_off") is True
+                        and isinstance(off_tr, dict)
+                        and isinstance(tr.get("generated_sha256"), str)
+                        and tr.get("generated_sha256") == off_tr.get("generated_sha256")
+                    ):
+                        exact_turns_811 += 1
+            bt_turns = _arm_turn_map_811(arms_s, "BASE_tight")
+            nt_turns = _arm_turn_map_811(arms_s, "NEW_tight")
+            bg_turns = _arm_turn_map_811(arms_s, "BASE_generous")
+            ng_turns = _arm_turn_map_811(arms_s, "NEW_generous")
+            for wt in (2, 3):
+                bt, nt = bt_turns.get(wt), nt_turns.get(wt)
+                if isinstance(bt, dict) and _is_num(bt.get("hit_pct")):
+                    base_tight_warm_hits.append(float(bt["hit_pct"]))
+                if isinstance(nt, dict) and _is_num(nt.get("hit_pct")):
+                    new_tight_warm_hits.append(float(nt["hit_pct"]))
+                if isinstance(bt, dict) and isinstance(nt, dict) and _is_num(bt.get("prefill_ms")) and _is_num(nt.get("prefill_ms")) and float(nt["prefill_ms"]) > 0:
+                    tight_speedups.append(float(bt["prefill_ms"]) / float(nt["prefill_ms"]))
+                bg, ng = bg_turns.get(wt), ng_turns.get(wt)
+                if isinstance(bg, dict) and isinstance(ng, dict) and _is_num(bg.get("prefill_ms")) and _is_num(ng.get("prefill_ms")) and float(ng["prefill_ms"]) > 0:
+                    gen_speedups.append(float(bg["prefill_ms"]) / float(ng["prefill_ms"]))
+
+        dm_811 = data.get("dmesg") if isinstance(data.get("dmesg"), dict) else {}
+        zi_811 = data.get("ze_info") if isinstance(data.get("ze_info"), dict) else {}
+        s_parts_811 = [f"gate={gate_811}", f"suites={len(present_suites)}/{len(_HOST_CACHE_811_EXPECTED_SUITES)}"]
+        if base_tight_warm_hits and new_tight_warm_hits:
+            s_parts_811.append(
+                f"tight warm hits: {min(base_tight_warm_hits):.2f}%-{max(base_tight_warm_hits):.2f}% -> {min(new_tight_warm_hits):.2f}%-{max(new_tight_warm_hits):.2f}%"
+            )
+        if tight_speedups:
+            s_parts_811.append(f"tight warm prefill speedup={min(tight_speedups):.1f}x-{max(tight_speedups):.1f}x vs BASE")
+        if gen_speedups:
+            s_parts_811.append(f"generous warm prefill={min(gen_speedups):.2f}x-{max(gen_speedups):.2f}x")
+        s_parts_811.append(f"exact={exact_turns_811}/{total_turns_811} vs OFF, graceful={graceful_arms_811}/{total_arms_811}")
+        s_parts_811.append(
+            f"dmesg DIFF={dm_811.get('diff')}, new_faults={dm_811.get('new_faults')}, "
+            f".ze_info changed={len(zi_811['new_or_changed']) if isinstance(zi_811.get('new_or_changed'), list) else 'unknown'}"
+        )
+        cav_811: list[str] = ["Direct pipe A/B warm-prefill timings (not whole-turn or HTTP TTFT; Qwen3-4B DenseGraph & Qwen3.5-9B Qwen35Graph)"]
+        if isinstance(data.get("live_coverage_note"), str) and data["live_coverage_note"].strip():
+            cav_811.append(_sanitize_md_text(data["live_coverage_note"], 240))
+        highlights.append({
+            "group": "Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+            "rel_path": rel_path,
+            "label": "Wave #811 Host-Cache Decode-End Self-Eviction Fix (1x Card-0)",
+            "summary": "; ".join(s_parts_811),
+            "caveat": "; ".join(cav_811),
         })
 
     return highlights

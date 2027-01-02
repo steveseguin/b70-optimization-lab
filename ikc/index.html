@@ -125,7 +125,7 @@
     <div class="ikc-actions">
       <a class="ikc-btn primary" href="#start-here">Start here in 60 seconds ↓</a>
       <a class="ikc-btn" href="walkthrough.html">Step-by-step walkthrough →</a>
-      <a class="ikc-btn ghost" href="ikc.pyz" download>Download ikc.pyz (108.3 KiB) ↓</a>
+      <a class="ikc-btn ghost" href="ikc.pyz" download>Download ikc.pyz (143.6 KiB) ↓</a>
     </div>
     <nav class="ikc-toc" aria-label="On this page">
       <a href="#start-here">1. Plain-English intro</a>
@@ -157,7 +157,7 @@
           </div>
           <div class="ikc-pillar">
             <strong>3. AI-Agent Friendly &amp; Honest Speed Checks</strong>
-            <span>Hand any human developer or coding agent an IKC blueprint and a 108 KiB standalone verifier to port a speedup cleanly and benchmark it honestly.</span>
+            <span>Hand any human developer or coding agent an IKC blueprint and a 143.6 KiB standalone verifier to port a speedup cleanly and benchmark it honestly.</span>
           </div>
         </div>
         <p>You never have to adopt a framework or switch runtimes. Take just one C99 layout header, run the offline spill scanner in CI for peer engines like <strong>xe-serve</strong>, <strong>b-line</strong>, or <strong>llama.cpp</strong>, or combine all four layers.</p>
@@ -237,8 +237,8 @@
     <div class="ikc-dl">
       <div class="ikc-dl-head">
         <div>
-          <strong>ikc.pyz · 110,875 bytes (108.3 KiB)</strong>
-          <p class="ikc-sha">SHA-256: <code>c6de5ebbd1032bc2555ecd86b685c8112e3bc8acadba94e90fed48a1eb9419e3</code></p>
+          <strong>ikc.pyz · 147,051 bytes (143.6 KiB)</strong>
+          <p class="ikc-sha">SHA-256: <code>6e2894d9c285c63f8e4b746fdd5586cab6f8f9e29d6a351ae52b4bd14e274f1f</code></p>
         </div>
         <a class="ikc-btn primary" href="ikc.pyz" download>Download ikc.pyz ↓</a>
       </div>
@@ -257,9 +257,17 @@ python3 ikc.pyz check-layout q8_0-planar
 
 # 4. Generate a preregistered A/B timing plan and compare two scan/timing reports
 python3 ikc.pyz plan --help
-python3 ikc.pyz compare baseline.json candidate.json --md</code></pre>
+python3 ikc.pyz compare baseline.json candidate.json --md
+
+# 5. Export SARIF 2.1.0 and status badge (JSON or SVG) for CI
+python3 ikc.pyz scan my_kernels.bin --profile intel-xe --sarif ikc.sarif --badge ikc-badge.svg
+python3 ikc.pyz verify --cmd "./my_runner" --sarif ikc-verify.sarif --badge ikc-badge.json</code></pre>
     </div>
     <p class="ikc-note"><code>scan</code> prints a concise one-line summary plus offenders by default (add <code>--json</code> for full structured output). Register spills fail closed; private/scratch usage reports as an explicit warning without false-failing zero-spill kernels.</p>
+    <div class="callout key">
+      <span class="tag">IKC v2 Highlights · Commit 1537421400 · ikc.pyz v2.0.0</span>
+      <p><strong>C99 SDK &amp; <code>subgroup-528</code> canary:</strong> zero-<code>malloc</code> C99 conformance SDK (<strong>89/89</strong> checks) plus <strong>101/101</strong> <code>subgroup-528</code> cross-vendor reduction canary checks (catches AMD PAL <code>sub_group_reduce_add</code> 136 vs 528 cliffs and Xe2 subgroup drift). <strong>CI reporting:</strong> <code>ikc.pyz</code> v2.0.0 adds <code>--sarif</code> (SARIF 2.1.0) and <code>--badge</code> (JSON/SVG, plus <code>--badge-format</code>) across <code>scan</code>, <code>check</code>, <code>verify</code>, <code>check-layout</code>, and <code>check-oracle</code>. <strong>Pure C99 <code>ikc_iq_lut_ref</code>:</strong> standalone <code>IQ2_XS</code>/<code>IQ2_S</code>/<code>IQ3_XXS</code>/<code>IQ3_S</code> + mixed <code>gate</code>/<code>up</code> SwiGLU FP64 oracle (<strong>516,510/516,510</strong> GCC/Clang, <strong>129,060/129,060</strong> bit-exact vs <code>llama.cpp e65d5a0c</code>) — reference bundle pending <code>main</code> merge link.</p>
+    </div>
   </section>
 
   <section id="layers" class="ikc-section" aria-labelledby="layers-title">

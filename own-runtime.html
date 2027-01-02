@@ -161,8 +161,8 @@
 
     <figure class="arch-figure">
       <svg class="arch-svg" viewBox="0 0 960 410" role="img" aria-labelledby="arch-diagram-title arch-diagram-desc">
-        <title id="arch-diagram-title">Arcane architecture: clients and launchers on top, the Arcane engine in the middle, Intel Arc GPUs underneath</title>
-        <desc id="arch-diagram-desc">Three ways to use Arcane (b70 CLI on Linux, Arcane Desktop on Windows, or OpenAI/Ollama-compatible apps) all send requests to one program, the Arcane engine. It runs on one to six Intel Arc Pro B70 cards, and experimentally on integrated graphics and other Arc cards.</desc>
+        <title id="arch-diagram-title">Arcane architecture: clients and launchers on top, unified arcane engine binary in the middle, Intel Arc GPUs underneath</title>
+        <desc id="arch-diagram-desc">Three ways to use Arcane (b70 CLI on Linux, Arcane Desktop on Windows, or OpenAI/Ollama-compatible apps) all send requests to the single self-contained arcane C++20 SYCL ESIMD binary, which runs on one to six Intel Arc Pro B70 GPUs or experimentally on Xe-LPG and other Arc GPUs.</desc>
 
         <!-- Layer 1: Clients / Launchers -->
         <text x="20" y="24" class="arch-band-label">1. How you talk to it (pick one)</text>
@@ -190,26 +190,26 @@
         <polygon points="789,150 801,150 795,162" class="arch-arrow-head"/>
 
         <!-- Layer 2: Unified Engine Binary -->
-        <text x="20" y="182" class="arch-band-label">2. The engine (one program)</text>
+        <text x="20" y="182" class="arch-band-label">2. The inference engine (one self-contained binary)</text>
         <rect x="20" y="194" width="920" height="122" class="arch-engine"/>
         <text x="40" y="226" class="arch-title-lg">arcane</text>
-        <text x="150" y="224" class="arch-sub">Runs the model on your cards · brings its own Intel libraries</text>
+        <text x="150" y="224" class="arch-sub">C++20 / SYCL / ESIMD · bundles Intel SYCL + Level Zero runtimes (no oneAPI install needed)</text>
 
         <rect x="40" y="244" width="208" height="56" class="arch-pill"/>
-        <text x="54" y="268" class="arch-pill-title">Quality modes</text>
-        <text x="54" y="287" class="arch-pill-sub">Lossless · Balanced · Speed</text>
+        <text x="54" y="268" class="arch-pill-title">Quality Modes</text>
+        <text x="54" y="287" class="arch-pill-sub">Lossless 0-ULP · Balanced · Speed</text>
 
         <rect x="264" y="244" width="212" height="56" class="arch-pill"/>
-        <text x="278" y="268" class="arch-pill-title">Drafting</text>
-        <text x="278" y="287" class="arch-pill-sub">A helper guesses ahead</text>
+        <text x="278" y="268" class="arch-pill-title">Speculative Decoding</text>
+        <text x="278" y="287" class="arch-pill-sub">DFlash-2 · DDTree · MTP · DSpark</text>
 
         <rect x="492" y="244" width="216" height="56" class="arch-pill"/>
-        <text x="506" y="268" class="arch-pill-title">Several cards</text>
-        <text x="506" y="287" class="arch-pill-sub">Cards share work directly</text>
+        <text x="506" y="268" class="arch-pill-title">Memory &amp; Multi-GPU</text>
+        <text x="506" y="287" class="arch-pill-sub">2 MiB Paged KV · L0 P2P · TP / EP</text>
 
         <rect x="724" y="244" width="196" height="56" class="arch-pill"/>
-        <text x="738" y="268" class="arch-pill-title">More than text</text>
-        <text x="738" y="287" class="arch-pill-sub">Images, video and sound</text>
+        <text x="738" y="268" class="arch-pill-title">Multimodal</text>
+        <text x="738" y="287" class="arch-pill-sub">XMX ViT · 3D M-RoPE · ASR</text>
 
         <!-- Arrows 2 -> 3 -->
         <line x1="340" y1="316" x2="340" y2="338" class="arch-arrow"/>
@@ -220,11 +220,11 @@
         <!-- Layer 3: Hardware -->
         <rect x="20" y="348" width="605" height="54" class="arch-hw"/>
         <text x="38" y="373" class="arch-title">1× to 6× Intel Arc Pro B70</text>
-        <text x="38" y="392" class="arch-sub">32 GiB of memory each · needs the Linux GPU driver</text>
+        <text x="38" y="392" class="arch-sub">32 GiB GDDR6 each · Xe2 XMX DPAS · Linux GPU driver (or Windows Level Zero)</text>
 
         <rect x="645" y="348" width="295" height="54" class="arch-hw-exp"/>
         <text x="663" y="373" class="arch-pill-title">Experimental · Other Intel Arc</text>
-        <text x="663" y="392" class="arch-pill-sub">Integrated graphics and B-series cards</text>
+        <text x="663" y="392" class="arch-pill-sub">Xe-LPG iGPU &amp; B-series · driver only</text>
       </svg>
       <figcaption>You only need the Intel GPU driver. Arcane brings its own Intel libraries.</figcaption>
     </figure>
@@ -250,17 +250,17 @@
     <p>Choose one with <code>--quality</code>.</p>
     <div class="mode-grid">
       <div class="mode-card lossless">
-        <span class="mode-tag">Default · exact</span>
+        <span class="mode-tag">Default · 0-ULP</span>
         <h3>Lossless</h3>
         <p>The same words your weights would give without our shortcuts. Uses full 16-bit KV.</p>
       </div>
       <div class="mode-card">
-        <span class="mode-tag">Faster</span>
+        <span class="mode-tag">Opt-in · Higher speed</span>
         <h3>Balanced</h3>
         <p>Faster, with room for longer chats. Many models use 8-bit KV here. Answers can change.</p>
       </div>
       <div class="mode-card speed">
-        <span class="mode-tag">Fastest</span>
+        <span class="mode-tag">Opt-in · Max throughput</span>
         <h3>Speed</h3>
         <p>The fastest and least exact, for the models that support it.</p>
       </div>
@@ -275,7 +275,8 @@
       <li><strong>Memory that grows with the chat.</strong> Arcane adds 2 MiB at a time instead of reserving it all up front. <a href="downloads.html#context">Tested context sizes</a></li>
       <li><strong>Room for models bigger than your cards.</strong> DeepSeek V4.1 can spill into system RAM and an NVMe drive.</li>
       <li><strong>Pictures, speech and video.</strong> Chat models can read images, and MiniMax-H3 and LTX 2.5 make video with sound. <a href="minicpm-o.html">MiniCPM-o 5.5</a> also listens and speaks, all on one card.</li>
-      <li><strong>Several models on one server.</strong> The API server can load models when they are needed and put idle ones aside. <a href="downloads.html#several-models">How to turn it on</a></li>
+      <li><strong>Several models on one server.</strong> The API server can load models when they are needed and put idle ones aside. <a href="downloads.html#universal-release">How to turn it on</a></li>
+      <li><strong>Wave 5 Wide Split-K GQA (<code>6db478aa61</code>):</strong> <code>222/222</code> oracle pass, <code>0</code> spills, <code>3.54–12.02×</code> multi-user Balanced attention kernel speedups, and <code>+8.8%</code> end-to-end on <code>Qwen3-4B B=4</code> (<code>ARC_WIDE_SPLITK=0</code> rollback; Lossless keeps FP32-accum path). <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/r6-perf-wide-splitk-mtp-gate-steve-b70s.md">Receipt</a></li>
       <li><strong>Works with your apps.</strong> It speaks the OpenAI, Ollama and Anthropic APIs, and has its own dashboard.</li>
     </ul>
     <p><a href="index.html#supported-models">Models it runs</a> · <a href="index.html#recent-benchmarks">Speeds</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/ARCHITECTURE.md">Technical design</a></p>
@@ -294,20 +295,18 @@
     <thead><tr><th>Model and weights</th><th>B70s</th><th>Decode (tok/s)</th><th>Details</th></tr></thead>
     <tbody>
     <tr id="deepseek-v41"><td>DeepSeek V4.1 Flash<br><small>UD-IQ2_XXS, DSpark draft · November</small></td><td>6</td><td><strong>130.3</strong></td><td>After a 194,000-token prompt that took 302 seconds to read. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/data/dsv41-bringup-20261109/round19-serve/t135-summary.txt">Test</a> · <a href="https://github.com/steveseguin/deepseek-v4.1-flash-b70">Setup</a></td></tr>
-    <tr id="current-sc117"><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 64K context · October</small></td><td>4</td><td><strong>94.26</strong></td><td>Twelve short prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">Test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Test with 128K context</a></td></tr>
+    <tr id="current-sc117"><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 64K context · October</small></td><td>4</td><td><strong>94.26</strong></td><td>Twelve short prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/aot-tp-2026-10-31/RESULT.md">Test</a></td></tr>
+    <tr><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 128K context · October</small></td><td>4</td><td><strong>78.2 to 78.5</strong></td><td>Twelve short prompts. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/research/tp/prefill-shexp-split-2026-10-31/RESULT.md">Test</a></td></tr>
     <tr><td>Qwen3.8 Flash-Next<br><small>SC117 IQ3_S, FP8 draft, 64K context · October</small></td><td>2</td><td><strong>66.21</strong></td><td>Twelve short prompts, from another build. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json">Data (JSON)</a></td></tr>
     <tr id="flash-next-unsloth"><td>Qwen3.8 Flash-Next<br><small>UD-IQ3_XXS, 4K context · October</small></td><td>2</td><td><strong>58.6</strong></td><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html">Recipe</a></td></tr>
     <tr><td>Qwen3.8 Flash-Next<br><small>UD-IQ3_XXS, 4K context · October</small></td><td>1</td><td><strong>31.5 to 31.8</strong></td><td><a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html">Recipe</a></td></tr>
     </tbody>
   </table></div>
-  <p>DeepSeek wrote the same text as a run without the draft.</p>
-  <details class="lab-notes">
-  <summary>How the Flash-Next output was checked</summary>
   <ul>
-    <li><strong>SC117:</strong> the 64K and 128K tests gave the same words, with full 32-bit chat memory. Six of 5,965 tokens differ from a CPU run, each where two words were almost equally likely. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">Results and limits</a> · <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">Recipe</a></li>
+    <li><strong>DeepSeek:</strong> the text matched a run without the draft.</li>
+    <li><strong>SC117:</strong> all three setups gave the same words, with full 32-bit chat memory. Six of 5,965 tokens differ from a CPU run, each where two words were almost equally likely. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/sc117-engine-review.md">Results and limits</a> · <a href="models/sc117-iq3s-b70-research-draft-20261028.html">Model page</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/repro/sc117-iq3s-b70-research-draft-20261028/README.md">Recipe</a></li>
     <li><strong>UD-IQ3_XXS:</strong> only the first 128 tokens were checked, against a run with 16-bit internal state, so we can't say that the output is as good as full precision. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/gsq-rco-iq3s/candidate-appraisals/published-unsloth-recurrent-state.md">Why</a></li>
   </ul>
-  </details>
 
   <section id="old-engine-source">
     <h2>Source code</h2>
@@ -325,10 +324,13 @@
   <div class="related">
     <h2>Keep going</h2>
     <div class="related-grid">
+      <a href="learn/windows-quickstart-ui.html"><b>Windows 11 quick start &amp; /ui</b><span>Zero-Python portable bundles for B70 &amp; bmg_g21</span></a>
+      <a href="learn/windows-ajax-9b-odysseus.html"><b>Ajax-9B &amp; Odysseus on Win11</b><span>Auto-attach LoRA (<code>b70 run ajax-9b</code>) &amp; Docker setup</span></a>
+      <a href="learn/minicpm-o-55-omni.html"><b>MiniCPM-o 5.5 live omni</b><span>1080p vision, 24 kHz speech &amp; <code>/v1/realtime</code></span></a>
+      <a href="learn/hybrid-multi-gpu-p2p.html"><b>Hybrid GPU pooling &amp; P2P</b><span>Experimental B70 + AMD OpenCL &amp; encrypted bridge</span></a>
       <a href="ikc/"><b>IKC Blueprint</b><span>Vendor-neutral layouts, C99 headers &amp; ikc.pyz</span></a>
       <a href="minicpm-o.html"><b>MiniCPM-o 5.5</b><span>Chat, pictures, audio and speech on one card</span></a>
-      <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp2-b70.html"><b>Flash-Next on two cards</b><span>Our October engine</span></a>
-      <a href="models/qwen38-flash-next-iq3xxs-ownrt-tp1-b70.html"><b>Flash-Next on one card</b><span>Our October engine</span></a>
+      <a href="learn/intel-b580-b50-b60-testing.html"><b>Test B580 / Pro B50 / Pro B60</b><span>No-PII diagnostic kit for community receipts</span></a>
       <a href="learn/runtimes.html"><b>Runtime guide</b><span>Choosing Arcane, llama.cpp or vLLM</span></a>
       <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/archive/own-xpu-runtime-legacy/README.md"><b>Engine history</b><span>How the engine was built, on GitHub</span></a>
     </div>
@@ -339,7 +341,7 @@
 <footer><div class="wrap">
   <span>Independent community lab. Intel has no affiliation with this site.</span>
   <span><a href="learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
-  <span class="lab-stamp"><a href="index.html#lab-update">Arcane <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END --> test results</a> · <!-- ARCANE_LIVE_DATA:START date -->2026-12-31<!-- ARCANE_LIVE_DATA:END --></span>
+  <span class="lab-stamp">Versioned lab results · <a href="index.html#lab-update"><!-- ARCANE_LIVE_DATA:START -->Arcane v2.11 · Wave-8D · 2026-12-31 UTC<!-- ARCANE_LIVE_DATA:END --></a></span>
 </div></footer>
 </body>
 </html>

@@ -1,0 +1,85 @@
+{
+  "wave": "HP-8",
+  "timestamp": "2027-01-01T08:20:06.860641+00:00",
+  "engine_base_commit": "07c2f76d39",
+  "host": "AI-5090 (Windows 11, bare PATH, zero oneAPI in PATH)",
+  "gpu": "Intel Arc Pro B70 (BMG-G31, PCI 0000:04:00.0, 31.9 GiB VRAM, WHQL 32.0.101.9261)",
+  "model": "gemma-4-26B-A4B-it-UD-Q8_K_XL.gguf (26.3 GB, Q8_0 KV, P0-1 circular SWA ring ON, P0-2 WCB ON, VMM paged KV ON)",
+  "draft_model": "mtp-gemma-4-26B-A4B-it.gguf (461.8 MB, Gemma-4 assistant MTP k=4)",
+  "version_checks": {
+    "arcane_exe": {
+      "rc": 0,
+      "stdout": "Arcane v2.10-universal",
+      "stderr": ""
+    },
+    "b70_engine_exe": {
+      "rc": 0,
+      "stdout": "Arcane v2.10-universal",
+      "stderr": ""
+    }
+  },
+  "run_1x4K_mtp_on_swa_ring": {
+    "ready_s": 16.43,
+    "b70_vram_after_load_gib": 26.613,
+    "b70_vram_peak_gib": 26.702,
+    "median_1slot_mtp_tok_s": 102.15,
+    "decode_runs_tok_s": [
+      96.7,
+      102.15,
+      111.02
+    ],
+    "wrapped_swa_3k2_recall": {
+      "prompt_tokens": 3087,
+      "global_hit": true,
+      "local_hit": true,
+      "passed": true,
+      "ttft_s": 1.9333,
+      "total_s": 2.0325
+    }
+  },
+  "run_12x4K_single_card_with_draft": {
+    "ready_s": 15.86,
+    "b70_vram_after_load_gib": 28.012,
+    "b70_vram_peak_gib": 28.583,
+    "single_slot_wide_tok_s": 77.21,
+    "burst_ok_count": 12,
+    "burst_aggregate_tok_s": 293.32,
+    "burst_ttft_p50_s": 0.5264,
+    "burst_ttft_max_s": 0.528,
+    "burst_staircase_spread": 1.22,
+    "quality_passed": 52,
+    "quality_total": 52,
+    "dropin_endpoints": {
+      "slots_ok": true,
+      "tokenize_ok": true,
+      "apply_template_ok": true
+    },
+    "serial_slot0_mtp_on_12slot_server": {
+      "ok": true,
+      "tokens": 96,
+      "ttft_s": 0.1117,
+      "total_s": 0.9646,
+      "decode_tok_s": 112.56
+    },
+    "full_4k_stress": {
+      "prompt_tokens_total": 43958,
+      "ok_count": 12,
+      "both_recall_hits": 12,
+      "total_wall_s": 30.173,
+      "agg_prompt_tok_s": 1456.9,
+      "ttft_p50_s": 29.1887,
+      "ttft_max_s": 29.4457
+    },
+    "full_4k_parity_vs_hp7_wc_control": {
+      "exact_matches_vs_hp7_wc_control": 12,
+      "total": 12
+    }
+  },
+  "verification": {
+    "win11_portable_tests": "42/42 PASS",
+    "wsl_serve_planner_p03_regression": "584/584 PASS (14 skipped)",
+    "portable_zip_bmg_g31_bytes": 98911115,
+    "portable_zip_bmg_g31_sha256": "e24b878d1366576a5625b77a669826ee82b3aaa53ced212308fa0074e101c80e",
+    "orphan_processes": 0
+  }
+}

@@ -164,7 +164,8 @@ class AdmissionTests(unittest.TestCase):
                     health = json.loads(self.request("/health")[2])
                     self.assertTrue({"admission", "max_in_flight", "in_flight_admitted"}.isdisjoint(health))
                     self.assertEqual(self.request(CHAT, REQUESTS[CHAT])[0], 200)
-                    self.assertEqual(self.request("/v1/responses", {"input": "A"})[0], 404)
+                    self.assertEqual(self.request("/v1/responses", {"input": "A"})[0], 200)
+                    self.assertEqual(self.request("/missing", {"input": "A"})[0], 404)
                 finally:
                     resume.set()
                 self.assertEqual(first.result()[0], 200)
@@ -300,7 +301,8 @@ class AdmissionTests(unittest.TestCase):
 
     def test_validation_and_context_failures_release(self):
         self.start()
-        self.assertEqual(self.request("/v1/responses", {"input": "A"})[0], 404)
+        self.assertEqual(self.request("/missing", {"input": "A"})[0], 404)
+        self.assertEqual(self.request("/v1/responses", {})[0], 400)
         for body in (b"{", {"n": 2}, {"stop": [0]}, {"prompt": "x" * self.worker.ctx, "stream": True}):
             with self.subTest(body=str(body)[:30]):
                 status, headers, raw = self.request(TEXT, body)

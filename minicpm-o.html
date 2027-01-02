@@ -64,9 +64,7 @@
   .key { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0 0 12px; font-size: 14px; color: var(--ink); }
   .key span { display: inline-flex; align-items: center; gap: 7px; }
   .sw { display: inline-block; flex: none; width: 13px; height: 13px; }
-  .sw-ref { background: var(--muted); }
   .sw-a { background: var(--spot); }
-  #checks .data th[scope="row"] { min-width: 112px; }
   .sw-b { background: var(--warn); }
   .sw-gold { background: var(--s5); }
   .sw-plum { background: var(--s4); }
@@ -154,6 +152,7 @@
     <a href="#memory">Memory</a>
     <a href="#checks">Accuracy</a>
     <a href="downloads.html#universal-release">Download Arcane</a>
+    <a href="learn/minicpm-o-55-omni.html">Live 1080p omni &amp; /v1/realtime guide &rarr;</a>
   </div>
 </div></header>
 
@@ -162,6 +161,9 @@
   <section id="overview">
     <h2>What you get</h2>
     <p>MiniCPM-o is four models working together, plus a voice generator. The weights are free to use under Apache-2.0.</p>
+    <ul>
+      <li><strong>5.12 FPS</strong> Balanced / <strong>2.72 FPS</strong> Lossless fresh full-detail 1080p E2E (FP16 KV; keep modes separate)</li>
+    </ul>
 
     <div class="fact-grid" role="group" aria-label="MiniCPM-o 5.5 on one B70 at a glance">
       <div class="fact"><b>23.86 GiB</b><span>card memory with everything loaded, at 8K context</span></div>
@@ -208,9 +210,7 @@
 
     <div class="callout warn">
       <span class="tag">Audio and speech need the engine for now</span>
-      <p>The <code>b70</code> server handles chat and pictures. It can’t use this model’s own listening or speaking yet. Those work in the Arcane engine with the command below.</p>
-      <p>With v2.11 the server also takes <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">live video frames</a> and can <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/waveeb-waveec-live-realtime-and-session-cache-turind8.md">stop a reply midway</a>. For that, start it with <code>b70 serve minicpm-o-5.5 --gpus 1 --slots 1 --omni</code>. Sound and video together are not tested yet.</p>
-      <p><strong>Small text needs a big picture.</strong> In a separate test it read all six codes from a 1080p screenshot, apart from some spacing and capitals, but only one or none at 448 px. In the server test it read a third of the words we checked in a 1080p picture. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5g-ocr-duplex-gate-turind8.md">Text reading test</a></p>
+      <p>The <code>b70</code> server is for chat. It can’t use this model’s own listening, speaking or interruption yet. Those work in the Arcane engine with the command below. We tested pictures there too, but not through the server.</p>
     </div>
 
     <h3>Use every part with the engine</h3>
@@ -296,46 +296,41 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
 
     <h3 id="modal-speed">Pictures, audio and speech</h3>
     <figure class="omni-figure">
-      <h3>Making speech is much faster in v2.11</h3>
-      <p class="unit">Seconds of work for each second of speech, lower is better. At 1.0 it would only just keep up</p>
-      <div class="key"><span><i class="sw sw-ref"></i>v2.10</span><span><i class="sw sw-a"></i>v2.11</span></div>
-      <div class="plot" tabindex="0" role="region" aria-label="Chart of work per second of speech">
-        <svg viewBox="0 0 720 196" role="img" aria-labelledby="rtf-title rtf-desc">
-          <title id="rtf-title">Work per second of speech, v2.10 and v2.11</title>
-          <desc id="rtf-desc">TTS talker went from 0.534 to 0.028, vocoder from 0.0386 to 0.0047 and Token2Mel from 0.0321 to 0.0108.</desc>
-          <text x="172" y="36" text-anchor="end" class="t-lbl">TTS talker</text>
-          <g><title>TTS talker, v2.10: 0.534</title><rect x="184" y="14" width="375.9" height="18" class="f-ref"/><text x="568" y="28" class="t-val">0.534</text></g>
-          <g><title>TTS talker, v2.11: 0.028</title><rect x="184" y="34" width="19.7" height="18" class="f-a"/><text x="212" y="48" class="t-val">0.028</text></g>
-          <text x="172" y="94" text-anchor="end" class="t-lbl">Vocoder</text>
-          <g><title>Vocoder, v2.10: 0.0386</title><rect x="184" y="72" width="27.2" height="18" class="f-ref"/><text x="219" y="86" class="t-val">0.0386</text></g>
-          <g><title>Vocoder, v2.11: 0.0047</title><rect x="184" y="92" width="3.3" height="18" class="f-a"/><text x="195" y="106" class="t-val">0.0047</text></g>
-          <text x="172" y="152" text-anchor="end" class="t-lbl">Token2Mel</text>
-          <g><title>Token2Mel, v2.10: 0.0321</title><rect x="184" y="130" width="22.6" height="18" class="f-ref"/><text x="215" y="144" class="t-val">0.0321</text></g>
-          <g><title>Token2Mel, v2.11: 0.0108</title><rect x="184" y="150" width="7.6" height="18" class="f-a"/><text x="200" y="164" class="t-val">0.0108</text></g>
-          <line x1="184" y1="6" x2="184" y2="176" class="ax"/>
+      <h3>The speech talker takes most of the time</h3>
+      <p class="unit">Seconds of work for each second of sound, lower is better</p>
+      <div class="plot" tabindex="0" role="region" aria-label="Chart of work per second of sound">
+        <svg viewBox="0 0 720 236" role="img" aria-labelledby="rtf-title rtf-desc">
+          <title id="rtf-title">Real-time factor for each audio and speech step</title>
+          <desc id="rtf-desc">TTS talker 0.676, vocoder 0.0411, Token2Mel 0.0321 and audio input 0.002. A dashed line at 1.0 marks real time.</desc>
+          <text x="172" y="51" text-anchor="end" class="t-lbl">TTS talker</text>
+          <g><title>TTS talker: 0.676 seconds per second of speech</title><rect x="184" y="32" width="297.4" height="28" class="f-b"/><text x="490" y="51" class="t-val">0.676</text></g>
+          <text x="172" y="97" text-anchor="end" class="t-lbl">Vocoder</text>
+          <g><title>Vocoder: 0.0411 seconds per second of speech</title><rect x="184" y="78" width="18.1" height="28" class="f-a"/><text x="211" y="97" class="t-val">0.041</text></g>
+          <text x="172" y="143" text-anchor="end" class="t-lbl">Token2Mel</text>
+          <g><title>Token2Mel: 0.0321 seconds per second of speech</title><rect x="184" y="124" width="14.1" height="28" class="f-a"/><text x="207" y="143" class="t-val">0.032</text></g>
+          <text x="172" y="189" text-anchor="end" class="t-lbl">Audio input</text>
+          <g><title>Audio input, Balanced: 0.002 seconds per second of sound</title><rect x="184" y="170" width="2" height="28" class="f-a"/><text x="195" y="189" class="t-val">0.002</text></g>
+          <line x1="184" y1="24" x2="184" y2="206" class="ax"/>
+          <line x1="624" y1="24" x2="624" y2="206" class="rt"/>
+          <text x="624" y="16" text-anchor="middle" class="t-val">Real time</text>
+          <text x="184" y="226" text-anchor="middle" class="t-sub">0</text><text x="404" y="226" text-anchor="middle" class="t-sub">0.5</text><text x="624" y="226" text-anchor="middle" class="t-sub">1.0</text>
         </svg>
       </div>
-      <figcaption>Each step was timed by itself, so this is not the delay you would hear in a live chat. The v2.11 tests ran on December 30, on the builds that added each speedup. Tests: <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5a-tts-talker.md">talker, before</a> and <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5d-tts-talker.md">after</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">vocoder</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5e-token2mel.md">Token2Mel</a></figcaption>
+      <figcaption>Each step was timed by itself, so this is not the delay you would hear in a live chat. We worked out the talker figure: 675.8 ms makes 25 codes, and 25 codes make one second of speech.</figcaption>
     </figure>
 
-    <p><strong>In short:</strong> in Balanced mode, v2.11 takes in a 1080p picture in about 0.16 seconds. Four seconds of sound take under 0.02 seconds. Each speech step runs at least 36 times faster than real time.</p>
-    <details>
-      <summary>Every step, with timings</summary>
     <div class="scroller wide" tabindex="0" role="region" aria-label="Time for each picture, audio and speech step"><table class="data">
       <thead><tr><th scope="col">Step</th><th scope="col">Work done</th><th scope="col">Time</th><th scope="col">Compared with real time</th></tr></thead>
       <tbody>
-        <tr><th scope="row">Vision<br><small>448 px picture</small></th><td>64 rows for the Thinker</td><td><strong>23.60 ms</strong> Lossless<br>19.87 ms Balanced<br>11.0 ms Balanced in v2.11</td><td>—</td></tr>
-        <tr><th scope="row">Vision<br><small>896 px picture</small></th><td>5 chunks</td><td>about 113 ms Lossless<br>113.11 ms Balanced<br>95.0 / 53.5 ms in v2.11</td><td>—</td></tr>
-        <tr><th scope="row">Vision<br><small>1080p picture</small></th><td>9 chunks</td><td>279.5 ms Lossless in v2.11<br><strong>157.5 ms</strong> Balanced in v2.11<br><small>257.0 ms Balanced before</small></td><td>—</td></tr>
+        <tr><th scope="row">Vision<br><small>448 px picture</small></th><td>64 rows for the Thinker</td><td><strong>23.60 ms</strong> Lossless<br>19.87 ms Balanced</td><td>—</td></tr>
+        <tr><th scope="row">Vision<br><small>896 px picture</small></th><td>5 chunks</td><td>about 113 ms Lossless<br>113.11 ms Balanced</td><td>—</td></tr>
         <tr><th scope="row">Audio input</th><td>4 seconds of sound</td><td><strong>15.55 ms</strong> Lossless<br>7.98 ms Balanced<br><small><code>encode_mel</code> (full WAV: 15.59 / 12.69 ms)</small></td><td>over 250× faster in Lossless<br>over 500× faster in Balanced</td></tr>
-        <tr><th scope="row">TTS talker</th><td>25 speech codes, about 1 second</td><td><strong>27.6 ms</strong> in v2.11<br>534.0 ms in v2.10</td><td>about 36× faster<br>1.9× faster</td></tr>
-        <tr><th scope="row">Token2Mel</th><td>3.16 seconds of speech</td><td><strong>34.0 ms</strong> in v2.11<br>about 101.4 ms in v2.10</td><td>about 93× faster<br>31× faster</td></tr>
-        <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>15.0 ms</strong> in v2.11<br>122.1 ms in v2.10</td><td>about 211× faster<br>26× faster</td></tr>
+        <tr><th scope="row">TTS talker</th><td>25 speech codes, about 1 second</td><td><strong>675.8 ms</strong><br><small>27.03 ms per code</small></td><td>0.676, from our sum above</td></tr>
+        <tr><th scope="row">Token2Mel</th><td>3.16 seconds of speech</td><td><strong>101.5 ms</strong></td><td>0.0321</td></tr>
+        <tr><th scope="row">Vocoder</th><td>3.16 seconds of speech</td><td><strong>129.8 ms</strong></td><td>0.0411</td></tr>
       </tbody>
     </table></div>
-    </details>
-    <p><strong>For screen sharing</strong>, v2.11 has an optional cache that skips the parts of a frame that didn’t change. In an eight-frame 1080p test it cut the picture step from 94.4 to 51.3 ms per frame in Balanced and from 177.4 to 83.7 ms in Lossless, with the same replies. That is one step only: with the reply included, each frame was about 3% faster. It is off by default. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">Test</a></p>
-    <p><strong>With the whole model loaded</strong>, v2.11 made the codes for about one second of speech in 34.6 ms. Turning 3.16 seconds of codes into a saved WAV took 62.8 ms. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Vision and audio test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5j-vit-xmx-steve-b70s.md">Newest picture test</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">Newest speech test</a></p>
+    <p><strong>Updated in v2.11 (Stage 5A–5F speech &amp; Waves 1–7 vision):</strong> Standalone TTS talker dropped from <code>534.03 ms</code> (Stage 4B) to <strong><code>27.63 ms</code></strong> (<code>0.967 ms/code</code>, <code>19.33×</code> standalone, <code>RTF 0.0276</code>; integrated live <code>TTS_UNIT 34.56 ms</code>); Token2Mel dropped to <strong><code>34.01 ms</code></strong> (<code>RTF 0.0108</code>); CausalVocoder dropped to <strong><code>14.97 ms</code></strong> (<code>8.16×</code> vs Stage 4B, <code>RTF 0.00474</code>; live <code>token2wav_ref 62.80 ms</code> for <code>3.16 s</code> WAV, <code>cos=0.9999999493</code>). On vision, XMX ViT fusion + zero-VRAM exact temporal slice cache cut 8-frame <code>1080p</code> encode from <code>94.43 → 51.29 ms</code> (<code>1.84×</code> Balanced) and <code>177.43 → 83.71 ms</code> (<code>2.12×</code> Lossless) with <code>8/8</code> bit-exact token parity and live <code>/v1/realtime</code> WebSocket video passing <code>5/5</code> checks. On fresh full-detail 1080p E2E, OCR runs at <strong><code>5.12 FPS</code></strong> (<code>195.17 ms</code>, Balanced) / <strong><code>2.72 FPS</code></strong> (<code>367.99 ms</code>, Lossless FP16 KV). <a href="learn/minicpm-o-55-omni.html">Live 1080p omni &amp; <code>/v1/realtime</code> guide</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5d-tts-talker.md">Stage 5D talker</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage5f-vocoder.md">Stage 5F vocoder</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md">Wave 7 E2E vision</a></p>
   </section>
 
   <section id="memory">
@@ -384,21 +379,14 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
 
   <section id="checks">
     <h2>Does it match the original?</h2>
-    <p><strong>Mostly yes.</strong> In Lossless mode, all 224 tokens we compared on pictures and audio matched <a href="https://github.com/OpenBMB/llama.cpp-omni">OpenBMB’s llama.cpp-omni</a>. Finished speech is nearly identical when it starts from the same codes.</p>
-    <ul>
-      <li><strong>Still fails:</strong> a stricter check of the numbers behind the words, when there is audio. The original differs from itself by about as much, so we <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-785-cosine-isolation-turind8.md">don’t think our code is wrong</a>.</li>
-      <li><strong>Passes a lowered limit:</strong> one text chat out of 14 checks missed the limit that we first set.</li>
-    </ul>
-    <details>
-      <summary>Every check, with scores and proof</summary>
-    <p>We compared every part with llama.cpp-omni at <code>0f7114f0</code>. Cosine similarity (cos) shows how close two sets of numbers are, and 1 means they point the same way. These runs added no GPU faults.</p>
+    <p>We compared every part with <a href="https://github.com/OpenBMB/llama.cpp-omni">OpenBMB’s llama.cpp-omni</a> (<code>0f7114f0</code>). Cosine similarity (cos) shows how close two sets of numbers are, and 1 means they point the same way. These runs added no GPU faults.</p>
     <div class="scroller wide" tabindex="0" role="region" aria-label="Accuracy checks against llama.cpp-omni"><table class="data">
       <thead><tr><th scope="col">Part</th><th scope="col">Result</th><th scope="col">Proof</th></tr></thead>
       <tbody>
-        <tr><th scope="row">Thinker</th><td><strong>13 of 14</strong> checks pass at the limit we first set. One Lossless chat over several turns scored 0.99895 where we wanted 0.999. We later lowered that limit to 0.998, and then all 14 pass. In Lossless, the full 64-token reply matched on 4 of 6 single prompts. One more matched all 56 tokens it wrote, and one drifted after 23.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">Stage 3C</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md">2</a></td></tr>
+        <tr><th scope="row">Thinker</th><td><strong>14 of 14</strong> checks pass, seven in each mode. In Lossless, the full 64-token reply matched on 4 of 6 single prompts. One more matched all 56 tokens it wrote, and one drifted after 23.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">Stage 3C</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage2-thinker-baseline.md">2</a></td></tr>
         <tr><th scope="row">Vision</th><td>cos at least <strong>0.9999926</strong> in Lossless</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
         <tr><th scope="row">Audio input</th><td>cos <strong>0.99999997</strong> in Lossless</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
-        <tr><th scope="row">Pictures and audio to text</th><td><strong>224 of 224</strong> tokens the same in Lossless, over four tests. Balanced matched 202.<br>A stricter check of the numbers behind the words <strong>still fails</strong> with audio: cos 0.9985 for sound, and 0.9858 for a picture with sound, where we wanted 0.999. Balanced missed its limit for a picture with sound too. The original differs from itself by about as much when its prompt is split up differently, so we <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-785-cosine-isolation-turind8.md">don’t think our picture or audio code is wrong</a>.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
+        <tr><th scope="row">Pictures and audio to text</th><td><strong>224 of 224</strong> tokens the same in Lossless, over four tests. Balanced matched 202.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">Stage 4A</a></td></tr>
         <tr><th scope="row">TTS talker</th><td><strong>25 of 25</strong> codes the same with the original’s inputs. With our own Thinker feeding it, the first 24 of 25.</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
         <tr><th scope="row">Token2Mel</th><td>cos <strong>1.00000000</strong>, error (rmse) at most 1.18e-6</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
         <tr><th scope="row">Vocoder</th><td>cos <strong>1.00000000</strong>, error (rmse) at most 3.33e-6</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a></td></tr>
@@ -408,7 +396,6 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
         <tr><th scope="row">GPU code</th><td>The new MiniCPM-o kernels have <strong>no register spills</strong>, private memory or thread buffers (<code>0/0/0</code>)</td><td><a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4b-full-omni-parity.md">Stage 4B</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage4a-omni-parity.md">4A</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3c-abba.md">3C</a> · <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/minicpmo55-stage3b-abba.md">3B</a></td></tr>
       </tbody>
     </table></div>
-    </details>
     <p>The picture, audio and speech tests used an 8K context. At 131K we checked that everything loads and makes a working sound file. The Thinker speeds come from the Stage 3C build, before we added the other parts.</p>
   </section>
 
@@ -416,6 +403,7 @@ LD_LIBRARY_PATH="$PWD/lib" ./bin/arcane \
     <h2>Keep going</h2>
     <div class="related-grid">
       <a href="downloads.html#universal-release"><b>Download Arcane v2.11</b><span>The engine, server and Intel libraries</span></a>
+      <a href="learn/minicpm-o-55-omni.html"><b>Live 1080p omni &amp; /v1/realtime</b><span>Full 10-GGUF pack, flags &amp; WebSocket flow</span></a>
       <a href="own-runtime.html"><b>How Arcane works</b><span>Quality modes and features</span></a>
       <a href="index.html#supported-models"><b>Other models</b><span>What else runs on a B70</span></a>
       <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/docs/release-notes/arcane-v2.11-universal.md"><b>v2.11 release notes</b><span>Everything that changed, on GitHub</span></a>

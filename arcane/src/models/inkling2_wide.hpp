@@ -22,6 +22,59 @@
 // pageable memory (no USM host allocations, no mlock). A failed step drains the queue and leaves the graph unusable
 // until init().
 
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+// Pure loop-alias helpers: no SYCL dependency, shared with the GPU paths below and CPU-tested directly.
+namespace b70::ink_wide_loop_detail {
+
+inline bool is_loop_alias(const std::unordered_map<std::string, int64_t>& meta_i) noexcept {
+    return meta_i.contains("inkling2_loop.embedding_length");
+}
+
+inline constexpr const char* meta_prefix(bool loop_alias) noexcept {
+    return loop_alias ? "inkling2_loop." : "inkling2.";
+}
+
+inline constexpr int physical_of(int il) noexcept {
+    return il < 6 ? il : il < 42 ? 6 + (il - 6) % 12 : il - 24;
+}
+
+inline const char* controller_stem(bool per_block, int j) {
+    constexpr const char* legacy[] = {"loop_attn_", "loop_k_", "loop_v_", "loop_mlp_"};
+    constexpr const char* local[] = {"loop_q_ctrl_", "loop_k_ctrl_", "loop_v_ctrl_", "loop_ffn_ctrl_"};
+    return per_block ? local[j] : legacy[j];
+}
+
+inline int64_t attention_at(const std::unordered_map<std::string, std::vector<int64_t>>& meta_ia,
+                            const std::string& full_key, size_t index, size_t expected_size) {
+    const auto it = meta_ia.find(full_key);
+    if (it == meta_ia.end() || it->second.size() != expected_size || index >= it->second.size())
+        throw std::invalid_argument("Unsupported Inkling attention pattern: " + full_key);
+    return it->second[index];
+}
+
+// Concatenated blk.6..17 loop_msg_query rows ([Q,K,V,FFN] each) -> [Q,FFN] loop_query and [K,V] loop_kv_query,
+// 24 rows of `width` in each destination bank (identical row order and bits to Inkling2Graph).
+inline void repack_loop_queries(const float* msg, float* query, float* kv_query, size_t width) {
+    for (size_t k = 0; k < 12; ++k) {
+        const char* src = reinterpret_cast<const char*>(msg + k * 4 * width);
+        char* dst_q = reinterpret_cast<char*>(query + 2 * k * width);
+        char* dst_kv = reinterpret_cast<char*>(kv_query + 2 * k * width);
+        std::memcpy(dst_q, src, width * sizeof(float));
+        std::memcpy(dst_q + width * sizeof(float), src + 3 * width * sizeof(float), width * sizeof(float));
+        std::memcpy(dst_kv, src + width * sizeof(float), 2 * width * sizeof(float));
+    }
+}
+
+} // namespace b70::ink_wide_loop_detail
+
+#ifndef B70_INK_WIDE_LOOP_DETAIL_ONLY
 #ifdef B70_SHARED_HOST_ONLY
 #include "../../include/runtime/xe2_host_cache.hpp"
 #include "../../include/runtime/prefix_lcp_tracker.hpp"
@@ -454,18 +507,30 @@ private:
         if (ctx < 1 || chunk < 1) throw std::invalid_argument("Inkling2WideGraph: context and prompt chunk must be positive");
         return std::min({ctx, chunk, max_prompt_chunk});
     }
+    static int physical_of(int il) { return ink_wide_loop_detail::physical_of(il); }
+    static const char* controller_stem(bool per_block, int j) {
+        return ink_wide_loop_detail::controller_stem(per_block, j);
+    }
 
     // ---- model validation and upload (the one-card graph's layouts) ----------------------------------------------
     static std::vector<const TensorInfo*> validate_model(GGUFFile& gg) {
         std::vector<const TensorInfo*> model_weights;
         if (gg.cfg.arch != "inkling2" && gg.cfg.arch != "inkling2_loop")
             throw std::invalid_argument("Inkling2WideGraph requires an Inkling-2-Mini GGUF");
+        const bool loop_alias = ink_wide_loop_detail::is_loop_alias(gg.meta_i);
+        const std::string meta_prefix = ink_wide_loop_detail::meta_prefix(loop_alias);
         auto integer = [&](const char* key, int expected) {
-            if (gg.meta_i.at(std::string("inkling2.") + key) != expected)
-                throw std::invalid_argument(std::string("Unsupported Inkling geometry: ") + key);
+            const auto full = meta_prefix + key;
+            const auto it = gg.meta_i.find(full);
+            if (it == gg.meta_i.end() || it->second != expected)
+                throw std::invalid_argument(std::string("Unsupported Inkling geometry: ") + full);
         };
-        integer("embedding_length", width); integer("block_count", 48);
-        integer("loop.core_start", 6); integer("loop.core_end", 18); integer("num_loops", 3);
+        integer("embedding_length", width); integer("block_count", loop_alias ? 24 : 48);
+        if (loop_alias) {
+            integer("loop.varying", 0); integer("loop.start", 6); integer("loop.end", 18); integer("loop.count", 3);
+        } else {
+            integer("loop.core_start", 6); integer("loop.core_end", 18); integer("num_loops", 3);
+        }
         integer("loop.gate_rank", 64); integer("attn_res.block_size", 6);
         integer("shortconv.l_cache", 4); integer("expert_count", experts_per_layer);
         integer("expert_used_count", top_k); integer("expert_feed_forward_length", expert_width);
@@ -474,8 +539,10 @@ private:
         integer("attention.value_length", 128); integer("vocab_size", padded_vocab);
         integer("vocab_size_unpadded", vocab);
         auto param = [&](const char* key, float expected) {
-            if (float(gg.meta_f.at(std::string("inkling2.") + key)) != expected)
-                throw std::invalid_argument(std::string("Unsupported Inkling parameter: ") + key);
+            const auto full = meta_prefix + key;
+            const auto it = gg.meta_f.find(full);
+            if (it == gg.meta_f.end() || float(it->second) != expected)
+                throw std::invalid_argument(std::string("Unsupported Inkling parameter: ") + full);
         };
         param("attention.layer_norm_rms_epsilon", 1e-6f); param("attention.qk_clip", std::sqrt(512.f));
         param("attention.relative_clip", 8); integer("attention.log_scale_floor", 8192);
@@ -484,9 +551,10 @@ private:
         param("final_logit_softcapping", 30);
         for (int i = 0; i < 48; ++i) {
             auto check = [&](const char* key, int value) {
-                const auto& arr = gg.meta_ia.at(std::string("inkling2.attention.") + key);
-                if (arr.size() != 48 || arr[size_t(i)] != value)
-                    throw std::invalid_argument(std::string("Unsupported Inkling attention pattern: ") + key);
+                const auto full = meta_prefix + "attention." + key;
+                const size_t ai = size_t(loop_alias ? physical_of(i) : i);
+                if (ink_wide_loop_detail::attention_at(gg.meta_ia, full, ai, loop_alias ? 24u : 48u) != value)
+                    throw std::invalid_argument(std::string("Unsupported Inkling attention pattern: ") + full);
             };
             check("head_count", 24); check("head_count_kv", 8); check("sliding_window_pattern", i % 6 != 5);
         }
@@ -501,7 +569,8 @@ private:
         shape("output.weight", GGML_Q6_K, width, padded_vocab);
         for (auto key : {"token_embd_norm.weight", "output_norm.weight", "output_res_query.weight"})
             shape(key, GGML_F32, width);
-        for (auto key : {"loop_res_query.weight", "loop_kv_res_query.weight"}) shape(key, GGML_F32, width, 24);
+        if (!loop_alias)
+            for (auto key : {"loop_res_query.weight", "loop_kv_res_query.weight"}) shape(key, GGML_F32, width, 24);
         for (int p = 0; p < 24; ++p) {
             auto prefix = "blk." + std::to_string(p) + ".";
             auto f = [&](const std::string& name, int k, int n = 1) { shape(prefix + name, GGML_F32, k, n); };
@@ -535,12 +604,14 @@ private:
                   expert_width, width, 128);
             for (auto scale : {"ffn_gate_up_exps.scale", "ffn_down_exps.scale"})
                 if (gg.find(prefix + scale) || p < 20) f(scale, 128);
-            if (p >= 6 && p < 18)
-                for (auto mod : {"attn", "k", "v", "mlp"}) {
-                    const auto stem = std::string("loop_") + mod;
-                    f(stem + "_down.weight", width * 2, 64);
-                    f(stem + "_gain.weight", 64, width); f(stem + "_forget.weight", 64, width);
+            if (p >= 6 && p < 18) {
+                if (loop_alias) f("loop_msg_query.weight", width, 4);
+                for (int j = 0; j < 4; ++j) {
+                    const std::string stem = controller_stem(loop_alias, j);
+                    f(stem + "down.weight", width * 2, 64);
+                    f(stem + "gain.weight", 64, width); f(stem + "forget.weight", 64, width);
                 }
+            }
         }
         std::sort(model_weights.begin(), model_weights.end(), [](auto a, auto b) { return a->offset < b->offset; });
         return model_weights;
@@ -838,8 +909,25 @@ private:
             attn_workspace.scr = alloc<float>(attn_workspace.scr_floats);
         }
 
-        loop_query = weight_f32("loop_res_query.weight");
-        loop_kv_query = weight_f32("loop_kv_res_query.weight");
+        if (ink_wide_loop_detail::is_loop_alias(gg.meta_i)) {
+            // The local rows are Q,K,V,FFN. The graph consumes Q,FFN and K,V in two banks (owned by dc.allocs).
+            float* res = alloc<float>(24 * width);
+            float* kv = alloc<float>(24 * width);
+            std::vector<float> msg(size_t(12) * 4 * width), q(size_t(24) * width), kv_host(size_t(24) * width);
+            for (int p = 6; p < 18; ++p) {
+                download(msg.data() + size_t(p - 6) * 4 * width,
+                         weight_f32("blk." + std::to_string(p) + ".loop_msg_query.weight"),
+                         size_t(4) * width * sizeof(float));
+            }
+            ink_wide_loop_detail::repack_loop_queries(msg.data(), q.data(), kv_host.data(), size_t(width));
+            upload(reinterpret_cast<uint8_t*>(res), q.data(), q.size() * sizeof(float));
+            upload(reinterpret_cast<uint8_t*>(kv), kv_host.data(), kv_host.size() * sizeof(float));
+            loop_query = res;
+            loop_kv_query = kv;
+        } else {
+            loop_query = weight_f32("loop_res_query.weight");
+            loop_kv_query = weight_f32("loop_kv_res_query.weight");
+        }
         final_query = weight_f32("output_res_query.weight");
         final_norm = weight_f32("output_norm.weight");
         for (int p = 0; p < 24; ++p) {
@@ -870,10 +958,10 @@ private:
         std::vector<Packed> tensors;
         tensors.reserve(12);
         auto &w = visit_weights[size_t(p)];
-        constexpr const char *mods[] = {"attn", "k", "v", "mlp"};
+        const bool loop_alias = ink_wide_loop_detail::is_loop_alias(gg.meta_i);
         bool exact_all = true;
         for (int j = 0; j < 4; ++j) {
-            const std::string base = w.prefix + "loop_" + mods[j] + "_";
+            const std::string base = w.prefix + controller_stem(loop_alias, j);
             auto prepare = [&](const char *suffix, const void *&slot, bool down) {
                 const auto &ti = gg.require(base + suffix);
                 auto &target = tensors.emplace_back(Packed{ti, slot, {}});
@@ -1713,7 +1801,13 @@ public:
                       bool use_q8_kv = false)
         : gg(path), dc(device, 0, true), capacity(ctx), nslots(checked_slots(slots)),
           chunk(checked_chunk(ctx, prompt_chunk)), batch(std::max(chunk, nslots)), q8_kv(use_q8_kv) {
-        if (ctx > gg.meta_i.at("inkling2.context_length")) throw std::invalid_argument("Invalid Inkling context");
+        const bool loop_alias = ink_wide_loop_detail::is_loop_alias(gg.meta_i);
+        const std::string meta_prefix = ink_wide_loop_detail::meta_prefix(loop_alias);
+        const std::string alt_prefix = ink_wide_loop_detail::meta_prefix(!loop_alias);
+        auto ctx_it = gg.meta_i.find(meta_prefix + "context_length");
+        if (ctx_it == gg.meta_i.end() || ctx_it->second <= 0) ctx_it = gg.meta_i.find(alt_prefix + "context_length");
+        if (ctx_it == gg.meta_i.end() || ctx_it->second <= 0 || ctx > ctx_it->second)
+            throw std::invalid_argument("Invalid Inkling context");
         if (!dc.dev.has(sycl::aspect::ext_intel_free_memory))
             throw std::runtime_error("Free card memory unavailable (enable ZES_ENABLE_SYSMAN=1)");
         apply_vram_cap_from_env(dc, 0, 1);   // B70_VRAM_CAP_MIB. Nothing is allocated yet.
@@ -2026,3 +2120,4 @@ public:
 
 } // namespace b70
 #endif // B70_SHARED_HOST_ONLY
+#endif // B70_INK_WIDE_LOOP_DETAIL_ONLY

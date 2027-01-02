@@ -64,9 +64,14 @@ class DaemonAuthTests(unittest.TestCase):
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
             thread.start()
             try:
-                def request(method, path, auth=None):
+                def request(method, path, auth=None, content_type=None):
+                    headers = {}
+                    if auth:
+                        headers["Authorization"] = auth
+                    if content_type:
+                        headers["Content-Type"] = content_type
                     with contextlib.closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as conn:
-                        conn.request(method, path, headers={"Authorization": auth} if auth else {})
+                        conn.request(method, path, headers=headers)
                         resp = conn.getresponse()
                         return resp.status, resp.getheader("WWW-Authenticate"), json.loads(resp.read())
 
@@ -82,7 +87,10 @@ class DaemonAuthTests(unittest.TestCase):
                         self.assertEqual(body["error"]["type"], "authentication_error")
                 ctrl.unload_model.assert_not_called()
                 ctrl.openai_models_list.assert_not_called()
-                self.assertEqual(request("POST", "/admin/models/unload", "Bearer test-key")[0], 200)
+                self.assertEqual(
+                    request("POST", "/admin/models/unload", "Bearer test-key", "application/json")[0],
+                    200,
+                )
                 ctrl.unload_model.assert_called_once_with(slot=None, unload_all=False)
                 with mock.patch.dict(os.environ, {"B70_API_KEY": "test-key"}):
                     models = main._http_json(f"http://127.0.0.1:{server.server_port}/v1/models", timeout=3)

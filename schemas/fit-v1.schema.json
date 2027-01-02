@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/steveseguin/b70-optimization-lab/schemas/fit-v1.schema.json",
+  "title": "GET /v1/fit hardware fit report",
+  "description": "Structured output schema for cli/b70_cli/doctor.py evaluate_hardware_fit().",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "object",
+    "fit",
+    "gpu_vram_mb",
+    "required_vram_mb",
+    "vmm_reserved_va_mb",
+    "hpc_budget_mb",
+    "required_commit_mb",
+    "commit_limit_mb",
+    "commit_avail_mb",
+    "formula",
+    "slots",
+    "ctx",
+    "kv",
+    "mode",
+    "model",
+    "warnings",
+    "remediation"
+  ],
+  "properties": {
+    "object": {
+      "type": "string",
+      "const": "hardware_fit"
+    },
+    "fit": {
+      "type": "string",
+      "enum": ["ok", "warn", "no_fit"]
+    },
+    "gpu_vram_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "required_vram_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "vmm_reserved_va_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "hpc_budget_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "required_commit_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "commit_limit_mb": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "commit_avail_mb": {
+      "type": ["integer", "null"],
+      "minimum": 0
+    },
+    "pagefile_system_managed": {
+      "type": ["boolean", "null"]
+    },
+    "formula": {
+      "type": "string",
+      "minLength": 1
+    },
+    "slots": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "ctx": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "kv": {
+      "type": "string",
+      "enum": ["f16", "fp16", "bf16", "q8_0", "q8", "fp4", "q4_0", "q4"]
+    },
+    "mode": {
+      "type": ["string", "null"],
+      "enum": ["lossless", "balanced", "speed", null]
+    },
+    "ple_vram_mode": {
+      "type": "string",
+      "enum": ["host", "partial", "full"]
+    },
+    "host_mapped_ple_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "model": {
+      "type": ["string", "null"]
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "remediation": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  }
+}

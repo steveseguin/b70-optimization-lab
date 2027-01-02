@@ -3190,21 +3190,23 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
                 self.assertGreater(len(fm), 0, f"d1f6aaec84 mutation {label} must fail closed")
 
     def test_wave8d_turind8_env_i_smoke_receipt_and_tampers(self) -> None:
-        """Wave 8D: verify TurinD8 49d0c16ead env -i Card-4 smoke receipt arithmetic, highlight & tampers."""
+        """Wave 8D + #799 c19: verify TurinD8 49d0c16ead env -i Card-4 smoke receipt, strict fail-closed gates & renderer."""
         p_smk = REPO_ROOT / "results/arcane-v2.11-universal-env-i-smoke-turind8.json"
         if not p_smk.is_file():
             self.skipTest("49d0c16ead TurinD8 env -i smoke receipt not present")
         rep = audit.run_audit([(p_smk, "results/arcane-v2.11-universal-env-i-smoke-turind8.json")], "wave8d-env-i-smoke")
         self.assertTrue(rep["summary"]["all_clean"], f"Wave 8C env -i smoke must audit cleanly: {rep['files']}")
-        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 15)
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 24)
         md = audit.render_summary_markdown(rep)
         for tok in (
             "`results/arcane-v2.11-universal-env-i-smoke-turind8.json`",
+            "gate=PASS",
             "SHA256 2/2 root + 29/29 internal OK",
             "env -i smoke-test.sh rc=0, 0 oneAPI leaks",
             "9/9 serve/*.py imports",
-            "HTTP 200 60.61 t/s",
-            "SIGTERM=0.414s rc=0, faults=0",
+            "chat HTTP 200 60.61 t/s",
+            "SIGTERM=0.414s rc=0, faults=0, orphans=0",
+            "dmesg_fault_delta=null",
         ):
             self.assertIn(tok, md, f"Wave 8C summary missing {tok!r}\n{md}")
 
@@ -3215,13 +3217,291 @@ class TestV211ReceiptAuditCPU(unittest.TestCase):
             ("e2e_tps_lie", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("e2e_completion_tok_s", 199.9)),
             ("response_bytes_mismatch", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("response_bytes", 999)),
             ("fault_delta_mismatch", lambda d: d["hygiene"].__setitem__("journal_fault_delta", 1)),
+            ("matched_nonzero_faults_799c19", lambda d: (d["live_card4_env_i_smoke"].__setitem__("journal_fault_delta", 1), d["hygiene"].__setitem__("journal_fault_delta", 1))),
+            ("matched_nonzero_orphans_799c19", lambda d: (d["live_card4_env_i_smoke"].__setitem__("orphans_after_exit", 1), d["hygiene"].__setitem__("orphans_after_exit", 1))),
+            ("health_http_500_799c19", lambda d: d["live_card4_env_i_smoke"].__setitem__("health_http_status", 500)),
+            ("health_not_ready_799c19", lambda d: d["live_card4_env_i_smoke"].__setitem__("health_status_field", "degraded")),
+            ("chat_http_500_799c19", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("http_status", 500)),
+            ("chat_non_empty_false_799c19", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("non_empty_valid", False)),
+            ("chat_finish_length_799c19", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("finish_reason", "length")),
+            ("omitted_sha_flag_799c19", lambda d: d["sha256_verification"].pop("tarball_matches_expected", None)),
+            ("omitted_smoke_rc_799c19", lambda d: d["env_i_offline_smoke"].pop("smoke_test_sh_rc", None)),
+            ("zero_module_inventory_799c19", lambda d: (d["env_i_serve_module_imports"].__setitem__("modules", []), d["env_i_serve_module_imports"].__setitem__("modules_checked", 0), d["env_i_serve_module_imports"].__setitem__("modules_passed", 0))),
+            ("duplicate_module_inventory_799c19", lambda d: d["env_i_serve_module_imports"]["modules"].__setitem__(8, d["env_i_serve_module_imports"]["modules"][0])),
+            ("wrong_root_file_count_799c19", lambda d: d["sha256_verification"].__setitem__("release_root_files_checked", 0)),
+            ("omitted_section_799c19", lambda d: d.pop("env_i_offline_smoke", None)),
             ("bad_tarball_sha", lambda d: d["sha256_verification"].__setitem__("tarball_sha256", "not-a-sha")),
+            ("unhashable_module_dict_799c20", lambda d: d["env_i_serve_module_imports"]["modules"].__setitem__(0, {})),
+            ("pinned_internal_count_1_799c20", lambda d: d["sha256_verification"].__setitem__("internal_files_checked", 1)),
         ):
             with self.subTest(wave8c_mutation=label):
                 mut = json.loads(json.dumps(base))
                 mutate(mut)
                 _, _, fm, _ = audit.check_arithmetic(mut)
                 self.assertGreater(len(fm), 0, f"Wave 8C mutation {label} must fail closed")
+
+        # Verify renderer reuses exact audit predicate: pinned-count, invalid hash, arithmetic-only,
+        # and unhashable module element ALL emit gate=FAIL/INCOMPLETE (never gate=PASS, never TypeError — #799 c20).
+        for rlabel, rmutate, expect_sha_fail in (
+            ("health_and_sha_flag", lambda d: (d["live_card4_env_i_smoke"].__setitem__("health_http_status", 500), d["sha256_verification"].__setitem__("release_root_checksums_pass", False)), True),
+            ("pinned_internal_count_1_799c20", lambda d: d["sha256_verification"].__setitem__("internal_files_checked", 1), True),
+            ("invalid_tarball_sha_799c20", lambda d: d["sha256_verification"].__setitem__("tarball_sha256", "invalid"), True),
+            ("arithmetic_only_tps_799c20", lambda d: d["live_card4_env_i_smoke"]["chat_completion"].__setitem__("e2e_completion_tok_s", 199.9), False),
+            ("unhashable_module_dict_799c20", lambda d: d["env_i_serve_module_imports"]["modules"].__setitem__(0, {}), False),
+        ):
+            with self.subTest(env_i_render_mutation=rlabel):
+                bad_gate = json.loads(json.dumps(base))
+                rmutate(bad_gate)
+                with tempfile.TemporaryDirectory() as td:
+                    p_bad = Path(td) / "env-i-bad.json"
+                    p_bad.write_text(json.dumps(bad_gate), encoding="utf-8")
+                    rep_bad = audit.run_audit([(p_bad, "results/env-i-bad.json")], "wave8c-bad-render")
+                    self.assertFalse(rep_bad["summary"]["all_clean"], rlabel)
+                    md_bad = audit.render_summary_markdown(rep_bad)
+                    self.assertIn("gate=FAIL/INCOMPLETE", md_bad, rlabel)
+                    self.assertNotIn("gate=PASS", md_bad, rlabel)
+                    if expect_sha_fail:
+                        self.assertIn("internal FAIL", md_bad, rlabel)
+
+    def test_wave_gp_muse_1x_to_6x_dp_scaling_ladder_audit_and_tampers(self) -> None:
+        """Wave GP: verify TurinD8 1971d811de Muse-Glimmer-1.5 1x->2x->4x->6x DP scaling ladder + tampers."""
+        p_muse = REPO_ROOT / "results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.json"
+        if not p_muse.is_file():
+            self.skipTest("1971d811de Muse 1x->6x scaling ladder receipt not present")
+        rep = audit.run_audit([(p_muse, "results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.json")], "wave-gp-muse-ladder")
+        self.assertTrue(rep["summary"]["all_clean"], f"Muse 1x->6x scaling ladder must audit cleanly: {rep['files']}")
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 750)
+        md = audit.render_summary_markdown(rep)
+        for tok in (
+            "### Muse-Glimmer-1.5 Multi-GPU & Chaos",
+            "`results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.json`",
+            "Matched 1x->2x->4x->6x TP1 DP Scaling Ladder (Muse-Glimmer-1.5 INT4)",
+            "1x=202.83 tok/s (1.00x, 100.0%, 16/16 ast_ok)",
+            "2x=381.70 tok/s (1.88x, 94.1%, 32/32 ast_ok)",
+            "4x=763.72 tok/s (3.77x, 94.1%, 64/64 ast_ok)",
+            "6x ref=1,195.00 tok/s (5.89x, 98.2%, 96/96 ast_ok)",
+            "total=208/208 ast_ok (112 new + 96 ref 6x), rsn0=0/208",
+            "ATEM maps reasoning-off to 'low'",
+        ):
+            self.assertIn(tok, md, f"Muse scaling summary missing {tok!r}\n{md}")
+        muse_hl_rows = [
+            ln for ln in md.splitlines()
+            if ln.startswith("| `results/muse-glimmer-15-int4-1x-2x-4x-6x-scaling-turind8.json` |")
+            and "Matched 1x->2x->4x->6x" in ln
+        ]
+        self.assertEqual(len(muse_hl_rows), 1, f"Expected exactly 1 Muse scaling highlight row: {muse_hl_rows}")
+        self.assertEqual(muse_hl_rows[0].count("|"), 5, f"Broken Markdown pipe: {muse_hl_rows[0]}")
+        self.assertNotIn("6x TP1 Pure-AST Verified Goodput (s8, kv=f16)", md)
+
+        base = json.loads(p_muse.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("muse_speedup_lie", lambda d: d["muse_scaling_ladder_summary"][3].__setitem__("speedup_vs_1x", 7.5)),
+            ("muse_efficiency_lie", lambda d: d["muse_scaling_ladder_summary"][2].__setitem__("efficiency_pct", 110.0)),
+            ("muse_agg_mismatch", lambda d: d["muse_scaling_ladder_summary"][1].__setitem__("agg_tok_s", 500.0)),
+            ("muse_ast_pass_lie", lambda d: d["muse_scaling_ladder_summary"][0].__setitem__("ast_pass", "15/16")),
+            ("muse_rsn0_lie", lambda d: d["muse_scaling_ladder_summary"][0].__setitem__("rsn0", "16/16")),
+            ("muse_ref6_delta_sum", lambda d: d["ref_6x_burst96_ast_58e717d41"]["per_replica_requests_delta"].__setitem__(0, 20)),
+            ("muse_fdinfo_sum_lie", lambda d: d["rung_4x_meta"].__setitem__("fdinfo_ready_total_gib", 99.0)),
+            ("muse_missing_4x_rung_799c20", lambda d: d["muse_scaling_ladder_summary"].pop(2)),
+            ("muse_reordered_rungs_799c20", lambda d: d.__setitem__("muse_scaling_ladder_summary", [d["muse_scaling_ladder_summary"][0], d["muse_scaling_ladder_summary"][2], d["muse_scaling_ladder_summary"][1], d["muse_scaling_ladder_summary"][3]])),
+        ):
+            with self.subTest(muse_ladder_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"Muse scaling mutation {label} must fail closed")
+
+        # #799 c20: partial Muse ladder (missing 4x rung) MUST render Partial scope & dynamically derived counts (48 new + 96 ref 6x), never hardcoded 112 new!
+        partial_muse = json.loads(json.dumps(base))
+        partial_muse["muse_scaling_ladder_summary"].pop(2)
+        with tempfile.TemporaryDirectory() as td:
+            p_part = Path(td) / "muse-partial.json"
+            p_part.write_text(json.dumps(partial_muse), encoding="utf-8")
+            rep_part = audit.run_audit([(p_part, "results/muse-partial.json")], "wave-gr-partial-muse")
+            self.assertFalse(rep_part["summary"]["all_clean"])
+            md_part = audit.render_summary_markdown(rep_part)
+            self.assertIn("Partial 1x->2x->6x TP1 DP Scaling Ladder (Muse-Glimmer-1.5 INT4)", md_part)
+            self.assertIn("total=144/144 ast_ok (48 new + 96 ref 6x)", md_part)
+            self.assertNotIn("112 new + 96 ref 6x", md_part)
+
+    def test_wave_gs_lfm25_817_think_tail_receipt_audit_and_tampers(self) -> None:
+        """Wave GS: verify 77611b3b07 LFM2.5 #817 host-cache pre-<think> cut receipt, disclosures & tampers."""
+        p_817 = REPO_ROOT / "results/lfm25-24b-817-host-cache-think-tail-steve-b70s.json"
+        if not p_817.is_file():
+            self.skipTest("77611b3b07 LFM2.5 #817 receipt not present")
+        rep = audit.run_audit([(p_817, "results/lfm25-24b-817-host-cache-think-tail-steve-b70s.json")], "wave-gs-817")
+        self.assertTrue(rep["summary"]["all_clean"], f"Wave #817 receipt must audit cleanly: {rep['files']}")
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 120)
+        md = audit.render_summary_markdown(rep)
+        for tok in (
+            "### LFM2.5-24B-A2B (Card-4 Long-Context #805 & Planar/DPAS)",
+            "`results/lfm25-24b-817-host-cache-think-tail-steve-b70s.json`",
+            "Wave #817 Host-Cache Pre-<think> Boundary Cut (1x Card-0)",
+            "gate=PASS",
+            "32K warm=99.82%-99.86% (27.2x-27.7x vs BASE)",
+            "64K warm=99.91%-99.92% (61.5x-61.9x vs BASE)",
+            "#817 c1 retries: 64k=62.4x / 32k=26.6x",
+            "parity: balanced=7/8, xmx_on=1/4, exact_q8_0_noxmx=8/8 (True), lossless_f16_4k=6/6 (True)",
+            "v2 dmesg DIFF=0/0, new_faults=0/0",
+            "SIGINT",
+        ):
+            self.assertIn(tok, md, f"Wave #817 summary missing {tok!r}\n{md}")
+
+        base = json.loads(p_817.read_text(encoding="utf-8"))
+        for label, mutate in (
+            ("restored_plus_eval_mismatch", lambda d: d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_evaluated", 99)),
+            ("hit_pct_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_hit_pct", 99.99)),
+            ("speedup_vs_base_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][4].__setitem__("speedup_vs_base_raw", 90.0)),
+            ("cut_overlap_mismatch", lambda d: d["suites"]["balanced_q8_0"]["turns"][4].__setitem__("expected_restored_from_prev_cut", 57000)),
+            ("cut_both_mutated_vs_prev_799c21", lambda d: (
+                d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("expected_restored_from_prev_cut", 29000),
+                d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_restored", 29000),
+                d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_evaluated", 207),
+                d["suites"]["balanced_q8_0"]["turns"][1].__setitem__("new_hit_pct", 100.0 * 29000 / 29207),
+            )),
+            ("tail_ids_mismatch", lambda d: d["suites"]["balanced_q8_0"]["turns"][0].__setitem__("tail_ids", [207, 1, 2, 3])),
+            ("exact_parity_vs_first_diff_lie", lambda d: d["suites"]["balanced_q8_0"]["turns"][3].__setitem__("exact_parity_vs_off", True)),
+            ("retry_64k_speedup_lie", lambda d: d["suites"]["balanced_q8_0"]["retries_817_c1"]["64k_retry"].__setitem__("t2_speedup_vs_base_raw", 99.0)),
+            ("exact_noxmx_all_exact_lie", lambda d: d["suites"]["exact_q8_0_noxmx"]["turns"][6].__setitem__("exact_parity_vs_off", False)),
+            ("lossless_retry_not_full", lambda d: d["suites"]["lossless_f16_4k"]["retry_4k"].__setitem__("new_retry_restored", 1500)),
+            ("missing_xmx_on_suite_799c21", lambda d: d["suites"].pop("q8_0_xmx_prefill_on", None)),
+            ("dropped_divergent_row_799c21", lambda d: (
+                d["suites"]["balanced_q8_0"]["turns"].pop(3),
+                d["suites"]["balanced_q8_0"].__setitem__("total_turns", 7),
+                d["suites"]["balanced_q8_0"].__setitem__("exact_matches", 7),
+            )),
+            ("retry_4k_omitted_none_eq_none_799c21", lambda d: (
+                d["suites"]["exact_q8_0_noxmx"]["retry_4k"].pop("prompt_tokens_t1", None),
+                d["suites"]["exact_q8_0_noxmx"]["retry_4k"].pop("new_retry_restored", None),
+            )),
+            ("negative_prefill_timing_799c21", lambda d: d["suites"]["balanced_q8_0"]["turns"][0].__setitem__("new_prefill_ms", -1.0)),
+            ("dmesg_v2_nonzero_fault", lambda d: (d["dmesg"].__setitem__("v2_3suite_faults_after", 12), d["dmesg"].__setitem__("v2_3suite_new_faults", 1))),
+            ("missing_v1_sigint_disclosure", lambda d: d["dmesg"].__setitem__("v1_prior_disclosure", "")),
+        ):
+            with self.subTest(lfm25_817_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"Wave #817 mutation {label} must fail closed")
+
+        # Verify renderer uses exact audit predicate & dynamic counts on all #799 c21 negative controls.
+        for rlabel, rmutate, extra_assert in (
+            ("speedup_tamper", lambda d: d["suites"]["balanced_q8_0"]["turns"][4].__setitem__("speedup_vs_base_raw", 99.9), None),
+            ("missing_xmx_on_suite", lambda d: d["suites"].pop("q8_0_xmx_prefill_on", None), "xmx_on=0/0"),
+            ("dropped_divergent_64k_t1", lambda d: (d["suites"]["balanced_q8_0"]["turns"].pop(3), d["suites"]["balanced_q8_0"].__setitem__("total_turns", 7), d["suites"]["balanced_q8_0"].__setitem__("exact_matches", 7)), "balanced=7/7"),
+            ("truncated_exact_q8", lambda d: d["suites"]["exact_q8_0_noxmx"]["turns"].pop(6), "exact_q8_0_noxmx (7/7)"),
+        ):
+            with self.subTest(lfm25_817_render_mutation=rlabel):
+                bad_817 = json.loads(json.dumps(base))
+                rmutate(bad_817)
+                with tempfile.TemporaryDirectory() as td:
+                    p_bad = Path(td) / "lfm817-bad.json"
+                    p_bad.write_text(json.dumps(bad_817), encoding="utf-8")
+                    rep_bad = audit.run_audit([(p_bad, "results/lfm817-bad.json")], f"wave-gt-817-{rlabel}")
+                    self.assertFalse(rep_bad["summary"]["all_clean"], rlabel)
+                    md_bad = audit.render_summary_markdown(rep_bad)
+                    self.assertIn("gate=FAIL/INCOMPLETE", md_bad, rlabel)
+                    self.assertNotIn("gate=PASS", md_bad, rlabel)
+                    if extra_assert is not None:
+                        self.assertIn(extra_assert, md_bad, rlabel)
+
+    def test_wave_gu_host_cache_811_self_eviction_receipt_audit_and_tampers(self) -> None:
+        """Wave GU: verify daa328a20a #811 host-cache self-eviction fix receipt, highlights & tampers."""
+        rel = "results/host-cache-811-self-eviction-fix-steve-b70s.json"
+        p_811 = REPO_ROOT / rel
+        if not p_811.is_file():
+            self.skipTest("daa328a20a #811 host-cache self-eviction receipt not present")
+
+        self.assertEqual(audit.classify_receipt(rel), "Packaging (env -i), Graceful SIGTERM & #804 Budget")
+        rep = audit.run_audit([(p_811, rel)], "wave-gu-811")
+        self.assertTrue(rep["summary"]["all_clean"], f"Wave #811 receipt must audit cleanly: {rep['files']}")
+        self.assertEqual(rep["summary"]["path_leak_total_hits"], 0)
+        self.assertGreaterEqual(rep["summary"]["arithmetic_checks"], 400)
+
+        md = audit.render_summary_markdown(rep)
+        for tok in (
+            "### Zero-oneAPI (env -i), Graceful SIGTERM & #804 Budget",
+            f"`{rel}`",
+            "Wave #811 Host-Cache Decode-End Self-Eviction Fix (1x Card-0)",
+            "gate=PASS",
+            "suites=4/4",
+            "tight warm hits: 0.00%-0.00% -> 98.52%-98.57%",
+            "tight warm prefill speedup=5.2x-21.4x vs BASE",
+            "generous warm prefill=1.00x-1.04x",
+            "exact=60/60 vs OFF, graceful=20/20",
+            "dmesg DIFF=0, new_faults=0, .ze_info changed=0",
+            "warm-prefill timings (not whole-turn or HTTP TTFT",
+            "Muse-Glimmer-1.5 GGUF is not mounted locally",
+        ):
+            self.assertIn(tok, md, f"Wave #811 summary missing {tok!r}\n{md}")
+        for line in md.splitlines():
+            if line.startswith(f"| `{rel}` |"):
+                self.assertEqual(line.count("|"), 5, f"Broken Markdown table pipe: {line}")
+
+        base = json.loads(p_811.read_text(encoding="utf-8"))
+
+        def _set_all_arms_gen_count_1(d: dict) -> None:
+            for arm in d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"].values():
+                for tr in arm["turns"]:
+                    tr["generated_count"] = 1
+
+        for label, mutate in (
+            ("missing_suite", lambda d: d["suites"].pop("qwen35_9b__lossless__kvf16", None)),
+            ("missing_arm", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"].pop("NEW_generous", None)),
+            ("probe_tight_ge_2x", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["probe"].__setitem__("tight_mb", 900)),
+            ("cache_mb_mismatch", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("cache_mb", 500)),
+            ("non_graceful_exit", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("exit_code", 1)),
+            ("dropped_turn3", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"].pop(2)),
+            ("restored_plus_eval_mismatch", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("evaluated", 99)),
+            ("hit_pct_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("hit_pct", 99.9)),
+            ("negative_decode_ms", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0].__setitem__("decode_ms", -1.0)),
+            ("sha256_diff_with_exact_true", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("generated_sha256", "0" * 64)),
+            ("exact_flag_false", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("exact_token_stream_vs_off", False)),
+            ("all_arms_gen_count_1_799c22", _set_all_arms_gen_count_1),
+            ("warm_restored_ne_prev_prompt", lambda d: (
+                d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("restored", 5000),
+                d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("evaluated", 96),
+                d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("hit_pct", 100.0 * 5000 / 5096),
+            )),
+            ("hc_req_done_missing", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].pop("hc_req_done", None)),
+            ("hc_req_done_finish_keep_ms_none_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0]["hc_req_done"].__setitem__("finish_keep_ms", None)),
+            ("hc_req_done_finish_keep_ms_omitted_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0]["hc_req_done"].pop("finish_keep_ms", None)),
+            ("hc_req_done_skips_protected_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1]["hc_req_done"].__setitem__("skips_protected", 0)),
+            ("hc_req_done_generous_entries_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_generous"]["turns"][1]["hc_req_done"].__setitem__("entries", 1)),
+            ("hc_req_done_max_bytes_lie", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1]["hc_req_done"].__setitem__("max_bytes", 123456)),
+            ("dmesg_nonzero_diff", lambda d: (d["dmesg"].__setitem__("lines_after", 4225), d["dmesg"].__setitem__("diff", 1))),
+            ("ze_info_drift", lambda d: d["ze_info"].__setitem__("new_or_changed", ["kernel_foo"])),
+            ("missing_live_coverage_note", lambda d: d.__setitem__("live_coverage_note", "")),
+        ):
+            with self.subTest(host_cache_811_mutation=label):
+                mut = json.loads(json.dumps(base))
+                mutate(mut)
+                _, _, fm, _ = audit.check_arithmetic(mut)
+                self.assertGreater(len(fm), 0, f"Wave #811 mutation {label} must fail closed")
+
+        # Verify renderer reuses exact fail-closed predicate, dynamic counts, and never throws on malformed shapes (#799 c22)
+        for rlabel, rmutate, extra_tok in (
+            ("missing_suite", lambda d: d["suites"].pop("qwen35_9b__lossless__kvf16", None), "suites=3/4"),
+            ("sha_mismatch", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][1].__setitem__("generated_sha256", "0" * 64), "exact=59/60 vs OFF"),
+            ("non_graceful", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("exit_code", 1), "graceful=19/20"),
+            ("dmesg_fault", lambda d: (d["dmesg"].__setitem__("faults_after", 12), d["dmesg"].__setitem__("new_faults", 1)), "new_faults=1"),
+            ("finish_keep_ms_none_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0]["hc_req_done"].__setitem__("finish_keep_ms", None), "suites=4/4"),
+            ("malformed_turns_int_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"].__setitem__("turns", 1), "exact=57/57 vs OFF"),
+            ("malformed_turn_list_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"]["NEW_tight"]["turns"][0].__setitem__("turn", []), "exact=59/60 vs OFF"),
+            ("malformed_arm_int_799c22", lambda d: d["suites"]["qwen3_4b__balanced__kvq8_0"]["arms"].__setitem__("NEW_tight", 1), "graceful=19/19"),
+        ):
+            with self.subTest(host_cache_811_render_mutation=rlabel):
+                bad_811 = json.loads(json.dumps(base))
+                rmutate(bad_811)
+                with tempfile.TemporaryDirectory() as td:
+                    p_bad = Path(td) / "hc811-bad.json"
+                    p_bad.write_text(json.dumps(bad_811), encoding="utf-8")
+                    rep_bad = audit.run_audit([(p_bad, "results/hc811-bad.json")], f"wave-gu-811-{rlabel}")
+                    self.assertFalse(rep_bad["summary"]["all_clean"], rlabel)
+                    md_bad = audit.render_summary_markdown(rep_bad)
+                    self.assertIn("gate=FAIL/INCOMPLETE", md_bad, rlabel)
+                    self.assertNotIn("gate=PASS", md_bad, rlabel)
+                    self.assertIn(extra_tok, md_bad, rlabel)
 
     def test_static_zero_sleep_hygiene(self) -> None:
         for path in (

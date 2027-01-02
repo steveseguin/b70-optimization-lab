@@ -74,6 +74,10 @@ for flag in ${B70_CFLAGS:-}; do
   esac
 done
 OUT="${1:-$DEFAULT_OUT}"
+case "$OUT" in
+  /*) ;;
+  *) OUT="$PWD/$OUT" ;;
+esac
 OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/$OBJ_SUBDIR}"
 if [ "$DYNAMIC_PACKS" = 1 ]; then
   OBJ_DIR="${B70_OBJ_DIR:-$(dirname "$OUT")/${OBJ_SUBDIR}-packs}"
@@ -407,6 +411,7 @@ else
   icpx "${COMMON_FLAGS[@]}" \
     -fsycl-device-code-split=per_source \
     -fsycl-max-parallel-link-jobs="$LINK_JOBS" \
+    '-Wl,-rpath,$ORIGIN/../lib' \
     "${LINK_OBJS[@]}" -o "$OUT.tmp.$$" 2>&1 \
     | grep -vE "Compilation from IR|Build succeeded|^$"
   rc=${PIPESTATUS[0]}

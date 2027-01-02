@@ -5,7 +5,7 @@ from importlib import import_module, resources
 import json
 from pathlib import Path
 
-from . import layouts, timing
+from . import layouts, oracles, timing
 
 
 def profiles():
@@ -45,6 +45,7 @@ def build_parser(root=None):
             profile(name).register(sub, root or Path.cwd())
     timing.register(sub)
     layouts.register_check_layout(sub)
+    oracles.register_check_oracle(sub)
 
     def command(name, handler):
         p = sub.add_parser(name, help=handler.__doc__)
@@ -54,23 +55,45 @@ def build_parser(root=None):
                            help=", ".join(f"{k} ({v.get('description', k)})" for k, v in available.items()))
         return p
 
+    def add_reporting_args(p):
+        p.add_argument("--sarif", metavar="FILE_OR_DASH",
+                       help="Write SARIF 2.1.0 report to file or '-' for stdout")
+        p.add_argument("--badge", metavar="FILE_OR_DASH",
+                       help="Write status badge JSON or SVG to file or '-' for stdout")
+        p.add_argument("--badge-format", choices=("json", "svg"),
+                       help="Override badge format (default: svg for .svg, else json)")
+
     p = command("scan", scan)
-    p.add_argument("artifact", type=Path)
-    p.add_argument("--sarif", type=Path)
+    p.add_argument("artifact", nargs="?", type=Path,
+                   help="Compiled binary, metadata, or build log file to inspect")
+    p.add_argument("--log", dest="log_file", metavar="FILE_OR_DASH",
+                   help="Raw compiler build log file to inspect, or '-' to read from stdin")
     p.add_argument("--exit-code", type=int)
     p.add_argument("--json", action="store_true", help="Print full structured JSON report")
+    add_reporting_args(p)
     p = command("check", check)
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--demo", action="store_true")
     mode.add_argument("--static", type=Path, metavar="MANIFEST_OR_DIR")
     p.add_argument("--layouts", type=Path)
     p.add_argument("--oracles", type=Path)
-    for name, handler in (("verify", verify), ("report", report)):
-        p = command(name, handler)
-        p.add_argument("receipt", type=Path)
-        p.add_argument("--plan-sha256", help="Independently pinned digest of the preregistered plan")
-        if name == "report":
-            p.add_argument("--md", action="store_true")
+    add_reporting_args(p)
+    p = command("verify", verify)
+    p.add_argument("receipt", nargs="?", type=Path,
+                   help="Timing receipt JSON to recompute (omit when using --cmd)")
+    p.add_argument("--plan-sha256", help="Independently pinned digest of the preregistered plan")
+    p.add_argument("--cmd", dest="cmd_external", metavar="CMD",
+                   help="External runner to verify against all built-in layouts and numerical oracles")
+    p.add_argument("--timeout", type=int, default=60,
+                   help="Per-vector / per-case subprocess timeout in seconds (with --cmd)")
+    p.add_argument("--json", action="store_true",
+                   help="Print full structured JSON report (with --cmd)")
+    add_reporting_args(p)
+
+    p = command("report", report)
+    p.add_argument("receipt", type=Path)
+    p.add_argument("--plan-sha256", help="Independently pinned digest of the preregistered plan")
+    p.add_argument("--md", action="store_true")
 
     p = sub.add_parser("plan", help=cmd_plan.__doc__)
     p.set_defaults(func=cmd_plan)
@@ -95,19 +118,56 @@ def build_parser(root=None):
     p.add_argument("candidate", type=Path)
     p.add_argument("--json", action="store_true", help="Print full JSON comparison")
     p.add_argument("--md", action="store_true", help="Print Markdown comparison table")
+    add_reporting_args(p)
     return parser
 
 
 def emit_result(args, code, result):
+    if getattr(args, "sarif", None) is not None or getattr(args, "badge", None) is not None:
+        from . import reporting
+        sarif_target = getattr(args, "sarif", None)
+        badge_target = getattr(args, "badge", None)
+        badge_fmt = getattr(args, "badge_format", None)
+        if str(sarif_target) == "-" and str(badge_target) == "-":
+            raise ValueError("cannot write both --sarif and --badge to stdout ('-')")
+        cmd = getattr(args, "cmd", None)
+        uri = reporting.default_source_uri(args)
+        if sarif_target is not None and str(sarif_target) != "-":
+            reporting.write_sarif(sarif_target, cmd, code, result, source_uri=uri, args=args)
+        if badge_target is not None and str(badge_target) != "-":
+            reporting.write_badge(badge_target, cmd, code, result, badge_format=badge_fmt)
+        if str(sarif_target) == "-":
+            print(reporting.format_sarif(cmd, code, result, source_uri=uri, args=args), end="")
+            return
+        if str(badge_target) == "-":
+            fmt = reporting.resolve_badge_format(badge_target, badge_fmt)
+            print(reporting.format_badge(cmd, code, result, badge_format=fmt), end="")
+            return
     if getattr(args, "cmd", None) == "scan" and not getattr(args, "json", False):
         from .offline import format_scan
-        print(format_scan(code, result, args.artifact))
+        source_label = getattr(args, "artifact", None)
+        if source_label is None:
+            log_file = getattr(args, "log_file", None)
+            source_label = "stdin" if log_file == "-" else log_file
+        print(format_scan(code, result, source_label))
+    elif (getattr(args, "cmd", None) == "check-oracle"
+          and not getattr(args, "json", False)
+          and not getattr(args, "list", False)):
+        print(oracles.format_check_oracle(code, result))
+    elif (getattr(args, "cmd", None) == "verify"
+          and getattr(args, "cmd_external", None) is not None
+          and not getattr(args, "json", False)):
+        from .offline import format_verify_cmd
+        print(format_verify_cmd(code, result))
     else:
         print(result if isinstance(result, str) else json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 def main(argv=None, root=None):
-    args = build_parser(root).parse_args(argv)
+    parser = build_parser(root)
+    args = parser.parse_args(argv)
+    if str(getattr(args, "sarif", None)) == "-" and str(getattr(args, "badge", None)) == "-":
+        parser.error("cannot write both --sarif and --badge to stdout ('-')")
     code, result = args.func(args)
     emit_result(args, code, result)
     return code

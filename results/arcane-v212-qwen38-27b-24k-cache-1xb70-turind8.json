@@ -1,0 +1,574 @@
+{
+  "host": "steve-TURIND8-2L2T",
+  "release_commit": "d502c7272d6becd2882fe5ecfbc081457f0dcccb",
+  "tarball": "arcane-v2.12-universal-bmg_g31-ubuntu2404-x86_64.tar.gz",
+  "tarball_sha256": "9ae5d718db43b1794b8182b1e1537cabf2fc93870f3a6dfb84d8505cd9499795",
+  "bin_arcane_sha256": "2b5f617c154cc520025471d692ed1dbd584de324c8814cae9b8d2f770879f63b",
+  "clean_env_checks": {
+    "direct_env": "env -i",
+    "direct_ld_library_path": null,
+    "runpath": "[$ORIGIN/../lib]",
+    "version_command": "env -i bin/arcane --version",
+    "version": "Arcane v2.12-universal",
+    "ldd_command": "env -i ldd bin/arcane",
+    "libsycl_so_9": "bin/../lib/libsycl.so.9",
+    "not_found_count": 0,
+    "oneapi_count": 0,
+    "server_env": {
+      "PATH": "<PATH>",
+      "HOME": "<PATH>",
+      "ZE_AFFINITY_MASK": "0",
+      "B70_HOST_CACHE_MB": "4096",
+      "B70_HOST_CACHE_STATS": "1"
+    },
+    "server_env_has_ld_library_path": false,
+    "engine_child_note": "universal_server.py:13560 prepends <PKG>/lib to LD_LIBRARY_PATH when spawning the engine child. The Qwen capture confirms LD_LIBRARY_PATH=<PKG>/lib in that child."
+  },
+  "models": [
+    "Qwen3.8-27B-Q4_K_M.gguf"
+  ],
+  "playbook": "no-change(existing cache and memory diagnostics, no new optimization rule)",
+  "verdict": "Qwen reused 99.48% of T2 and 99.12% of T3. Both follow-ups had zero cached tokens in v2.11.",
+  "interpretation": [
+    "One slot, ctx=32768, HC=4096 MiB. The regenerated corpus was 65,403 characters. T1 had 18 more tokens than the baseline. The TTFT ratios compare each follow-up with T1 in its own run.",
+    "The v2.11 T2 AST check passed 24/24 vectors. T3 returned empty report_defect arguments and failed. v2.12 declared no tools and used a text follow-up for T3. Its content checks do not establish a tool fix or exact output parity.",
+    "The host cache log records 23,675 and 23,795 restored tokens, leaving 124 and 211 to evaluate. The prefix header was null. This warm-cache diagnostic uses compressed KV and cannot establish cold throughput."
+  ],
+  "raw_results_sha256": "b5892d06fae55a15bc861b90e53b2b8a8f8f8d06603869c49ba9da5f41f1f1bc",
+  "baseline_source": {
+    "receipt": "arcane-v211-desktop-presets-1xb70-turind8.json",
+    "receipt_commit": "61240e5b5c",
+    "section": "part1_qwen38_27b_hc4096",
+    "sha256": "9e57ad4f5724f5d88e1f4a0f328342f8bfa42d0d5a8f94df5bf7202a46662613",
+    "timestamp_utc": "2026-12-31T21:48:47.814500+00:00",
+    "server_commit": "7d5f6ff3b6093c654c8272c0f9e4b12f31e090ad",
+    "release_bundle_tested": "arcane-v2.11-universal (bin/arcane sha256=621bfc1ca1f6ef404676b62a46d1151b387aaa978dee45d96bb137106b31deba)",
+    "runtime_isolation": "env -i (PATH, HOME, LD_LIBRARY_PATH=<pkg>/lib, ZE_AFFINITY_MASK=0, B70_HOST_CACHE_STATS=1 + preset env) + python3 -I -B universal_server.py"
+  },
+  "before_vs_after": {
+    "columns": [
+      "Metric",
+      "Before (v2.11)",
+      "After (v2.12)"
+    ],
+    "rows": [
+      [
+        "Load (s)",
+        9.53,
+        10.29
+      ],
+      [
+        "Ready VRAM (GiB)",
+        19.153,
+        19.153
+      ],
+      [
+        "Ready RSS (MiB)",
+        215.3,
+        186.9
+      ],
+      [
+        "T1 prompt tokens",
+        23661,
+        23679
+      ],
+      [
+        "T1 cached tokens",
+        0,
+        0
+      ],
+      [
+        "T1 cached (%)",
+        0.0,
+        0.0
+      ],
+      [
+        "T1 completion tokens",
+        41,
+        41
+      ],
+      [
+        "T1 TTFT (s)",
+        76.91051,
+        77.7091
+      ],
+      [
+        "T1 wall (s)",
+        79.28305,
+        80.0302
+      ],
+      [
+        "T1 decode (tok/s)",
+        17.27,
+        17.67
+      ],
+      [
+        "T1 engine RSS (MiB)",
+        1514.9,
+        2405.5
+      ],
+      [
+        "T2 prompt tokens",
+        23812,
+        23799
+      ],
+      [
+        "T2 cached tokens",
+        0,
+        23675
+      ],
+      [
+        "T2 cached (%)",
+        0.0,
+        99.48
+      ],
+      [
+        "T2 completion tokens",
+        170,
+        164
+      ],
+      [
+        "T2 TTFT (s)",
+        77.88808,
+        1.3737
+      ],
+      [
+        "T2 wall (s)",
+        87.53076,
+        10.6789
+      ],
+      [
+        "T2 decode (tok/s)",
+        17.63,
+        17.62
+      ],
+      [
+        "T2 engine RSS (MiB)",
+        3391.2,
+        4158.0
+      ],
+      [
+        "T1 TTFT / T2 TTFT (×)",
+        0.99,
+        56.57
+      ],
+      [
+        "T3 prompt tokens",
+        24091,
+        24006
+      ],
+      [
+        "T3 cached tokens",
+        0,
+        23795
+      ],
+      [
+        "T3 cached (%)",
+        0.0,
+        99.12
+      ],
+      [
+        "T3 completion tokens",
+        21,
+        72
+      ],
+      [
+        "T3 TTFT (s)",
+        81.10738,
+        1.7967
+      ],
+      [
+        "T3 wall (s)",
+        81.1643,
+        5.8913
+      ],
+      [
+        "T3 decode (tok/s)",
+        null,
+        17.58
+      ],
+      [
+        "T3 engine RSS (MiB)",
+        4203.8,
+        4183.9
+      ],
+      [
+        "T1 TTFT / T3 TTFT (×)",
+        0.95,
+        43.25
+      ],
+      [
+        "SIGTERM to exit (s)",
+        0.464,
+        0.814
+      ]
+    ]
+  },
+  "baseline_turns": {
+    "total_requests": 3,
+    "total_prompt_tokens": 71564,
+    "total_completion_tokens": 232,
+    "passed_count": 2,
+    "http_200_count": 3,
+    "requests": [
+      {
+        "req_id": "oai_t1_cold",
+        "pt": 23661,
+        "ct": 41,
+        "cached_tokens": 0,
+        "cached_pct": 0.0,
+        "ttft_s": 76.91051,
+        "wall_s": 79.28305,
+        "decode_tps": 17.27,
+        "engine_vmrss_mib": 1514.9,
+        "http_status": 200,
+        "passed": true
+      },
+      {
+        "req_id": "oai_t2_warm_ast",
+        "pt": 23812,
+        "ct": 170,
+        "cached_tokens": 0,
+        "cached_pct": 0.0,
+        "ttft_s": 77.88808,
+        "wall_s": 87.53076,
+        "decode_tps": 17.63,
+        "engine_vmrss_mib": 3391.2,
+        "http_status": 200,
+        "passed": true
+      },
+      {
+        "req_id": "oai_t3_warm_tool",
+        "pt": 24091,
+        "ct": 21,
+        "cached_tokens": 0,
+        "cached_pct": 0.0,
+        "ttft_s": 81.10738,
+        "wall_s": 81.1643,
+        "decode_tps": null,
+        "engine_vmrss_mib": 4203.8,
+        "http_status": 200,
+        "passed": false
+      }
+    ]
+  },
+  "wave": "v212-qwen38-27b-24k-warm-cache",
+  "timestamp_utc": "2027-01-01T18:10:18.560368+00:00",
+  "release_bundle_tested": {
+    "name": "arcane-v2.12-universal-bmg_g31-ubuntu2404-x86_64",
+    "bin_arcane_sha256": "2b5f617c154cc520025471d692ed1dbd584de324c8814cae9b8d2f770879f63b"
+  },
+  "server_commit": "d502c7272d6becd2882fe5ecfbc081457f0dcccb",
+  "model": "qwen3.8-27b-q4_k_m",
+  "config": {
+    "ctx": 32768,
+    "kv": "q8_0",
+    "mode": "balanced",
+    "slots": 1
+  },
+  "gpu": {
+    "pdev": "0000:03:00.0",
+    "ze_affinity_mask": "0"
+  },
+  "runtime_isolation": {
+    "server_env": {
+      "PATH": "<PATH>",
+      "HOME": "<PATH>",
+      "ZE_AFFINITY_MASK": "0",
+      "B70_HOST_CACHE_MB": "4096",
+      "B70_HOST_CACHE_STATS": "1"
+    },
+    "server_env_has_ld_library_path": false,
+    "python_flags": [
+      "-I",
+      "-B"
+    ],
+    "engine_child_has_ld_library_path": true,
+    "engine_child_ld_library_path": "<PKG>/lib",
+    "engine_child_host_cache_env": {
+      "B70_HOST_CACHE_MB": "4096",
+      "B70_HOST_CACHE_STATS": "1"
+    }
+  },
+  "baseline_v211": {
+    "receipt": "arcane-v211-desktop-presets-1xb70-turind8.json :: part1_qwen38_27b_hc4096",
+    "load_s": 9.53,
+    "fdinfo_vram_gib": 19.153,
+    "prompt_tokens": [
+      23661,
+      23812,
+      24091
+    ],
+    "cached_tokens": [
+      0,
+      0,
+      0
+    ],
+    "ttft_s": [
+      76.911,
+      77.888,
+      81.107
+    ],
+    "decode_tps": [
+      17.27,
+      17.63,
+      null
+    ],
+    "t2_ttft_speedup_vs_t1": 0.99,
+    "t3_ttft_speedup_vs_t1": 0.95,
+    "engine_vmrss_mib_ready_t1_t2_t3": [
+      215.3,
+      1514.9,
+      3391.2,
+      4203.8
+    ]
+  },
+  "prompt_note": "Code dump regenerated and calibrated to the v2.11 T1 token count; no tools declared; T3 is a plain text follow-up.",
+  "load_s": 10.29,
+  "health": {
+    "status": "ready",
+    "model": "qwen3.8-27b-q4_k_m",
+    "version": "0.5.0-arcane",
+    "arch": "qwen35",
+    "mode": "balanced",
+    "kv": "q8_0",
+    "effective_kv": "q8_0",
+    "max_context": 32768,
+    "tool_dialect": "chatml_qwen",
+    "tokenizer": "native-cpu",
+    "host_cache_budget": null
+  },
+  "engine_vmrss_ready_mib": 186.9,
+  "fdinfo_ready_vram_gib": 19.153,
+  "openai_24k_3turn": {
+    "corpus_chars": 65403,
+    "corpus_sha256": "fd39ea5236adee2ec392065ba668b9d5c99181a70c01d88eba59f0a471661a8d",
+    "t1_prompt_tokens_delta_vs_v211": 18,
+    "t2_ttft_speedup_vs_t1": 56.57,
+    "t3_ttft_speedup_vs_t1": 43.25,
+    "oai_t1_cold": {
+      "req_id": "oai_t1_cold",
+      "http_status": 200,
+      "prompt_tokens": 23679,
+      "cached_tokens": 0,
+      "cached_pct": 0.0,
+      "completion_tokens": 41,
+      "ttft_s": 77.7091,
+      "decode_span_s": 2.2643,
+      "wall_s": 80.0302,
+      "decode_tps": 17.67,
+      "x_arcane_prefix_restored": null,
+      "timings": {
+        "cache_n": 0,
+        "prompt_n": 23679,
+        "prompt_ms": 77701.7812,
+        "prompt_per_token_ms": 3.2815,
+        "prompt_per_second": 304.742,
+        "predicted_n": 41,
+        "predicted_ms": 2321.4267,
+        "predicted_per_token_ms": 56.6202,
+        "predicted_per_second": 17.6616
+      },
+      "finish_reason": "stop",
+      "stream_done": true,
+      "reasoning_chars": 0,
+      "engine_vmrss_mib": 2405.5,
+      "fdinfo_vram_gib": 19.207,
+      "response_text": "DEFECT=ERR-32K-7419-ORBIT FILE=arcane/src/runtime/kv_ring_03.cpp SYMBOL=evict_oldest_slot_32k",
+      "error": null,
+      "http_ok": true,
+      "content_ok": true
+    },
+    "oai_t2_warm": {
+      "req_id": "oai_t2_warm",
+      "http_status": 200,
+      "prompt_tokens": 23799,
+      "cached_tokens": 23675,
+      "cached_pct": 99.48,
+      "completion_tokens": 164,
+      "ttft_s": 1.3737,
+      "decode_span_s": 9.2483,
+      "wall_s": 10.6789,
+      "decode_tps": 17.62,
+      "x_arcane_prefix_restored": null,
+      "timings": {
+        "cache_n": 23675,
+        "prompt_n": 124,
+        "prompt_ms": 1365.8918,
+        "prompt_per_token_ms": 11.0153,
+        "prompt_per_second": 90.7832,
+        "predicted_n": 164,
+        "predicted_ms": 9305.4729,
+        "predicted_per_token_ms": 56.7407,
+        "predicted_per_second": 17.624
+      },
+      "finish_reason": "stop",
+      "stream_done": true,
+      "reasoning_chars": 0,
+      "engine_vmrss_mib": 4158.0,
+      "fdinfo_vram_gib": 19.207,
+      "response_text": "```python\nclass ShardAllocator:\n    def __init__(self, num_shards, vram_gib_per_shard, reserve_gib, max_slots_per_shard):\n        self.num_shards = num_shards\n        self.vram_gib_per_shard = vram_gib_per_shard\n        self.reserve_gib = reserve_gib\n        self.max_slots_per_shard = max_slots_per_shard\n\n    def usable_per_shard_gib(self):\n        return self.vram_gib_per_shard - self.reserve_gib\n\n    def usable_gib(self):\n        return self.usable_per_shard_gib() * self.num_shards\n\n    def total_slots(self):\n        return self.max_slots_per_shard * self.num_shards\n```",
+      "error": null,
+      "http_ok": true,
+      "content_ok": true
+    },
+    "oai_t3_warm": {
+      "req_id": "oai_t3_warm",
+      "http_status": 200,
+      "prompt_tokens": 24006,
+      "cached_tokens": 23795,
+      "cached_pct": 99.12,
+      "completion_tokens": 72,
+      "ttft_s": 1.7967,
+      "decode_span_s": 4.0376,
+      "wall_s": 5.8913,
+      "decode_tps": 17.58,
+      "x_arcane_prefix_restored": null,
+      "timings": {
+        "cache_n": 23795,
+        "prompt_n": 211,
+        "prompt_ms": 1789.4335,
+        "prompt_per_token_ms": 8.4807,
+        "prompt_per_second": 117.9144,
+        "predicted_n": 72,
+        "predicted_ms": 4094.8525,
+        "predicted_per_token_ms": 56.873,
+        "predicted_per_second": 17.5831
+      },
+      "finish_reason": "stop",
+      "stream_done": true,
+      "reasoning_chars": 0,
+      "engine_vmrss_mib": 4183.9,
+      "fdinfo_vram_gib": 19.207,
+      "response_text": "In `arcane/src/runtime/kv_ring_03.cpp`, the function `evict_oldest_slot_32k` must verify that the ring is not empty (i.e., `head != tail`) before advancing the tail. Without this check, it will evict a live slot when the ring is empty, leading to data corruption.",
+      "error": null,
+      "http_ok": true,
+      "content_ok": true
+    },
+    "total_requests": 3,
+    "total_prompt_tokens": 71484,
+    "total_completion_tokens": 277,
+    "passed_count": 3,
+    "http_200_count": 3,
+    "requests": [
+      {
+        "req_id": "oai_t1_cold",
+        "pt": 23679,
+        "ct": 41,
+        "cached_tokens": 0,
+        "cached_pct": 0.0,
+        "ttft_s": 77.7091,
+        "wall_s": 80.0302,
+        "decode_tps": 17.67,
+        "engine_vmrss_mib": 2405.5,
+        "http_status": 200,
+        "passed": true
+      },
+      {
+        "req_id": "oai_t2_warm",
+        "pt": 23799,
+        "ct": 164,
+        "cached_tokens": 23675,
+        "cached_pct": 99.48,
+        "ttft_s": 1.3737,
+        "wall_s": 10.6789,
+        "decode_tps": 17.62,
+        "engine_vmrss_mib": 4158.0,
+        "http_status": 200,
+        "passed": true
+      },
+      {
+        "req_id": "oai_t3_warm",
+        "pt": 24006,
+        "ct": 72,
+        "cached_tokens": 23795,
+        "cached_pct": 99.12,
+        "ttft_s": 1.7967,
+        "wall_s": 5.8913,
+        "decode_tps": 17.58,
+        "engine_vmrss_mib": 4183.9,
+        "http_status": 200,
+        "passed": true
+      }
+    ]
+  },
+  "anthropic_v1_messages_smoke": {
+    "http_status": 200,
+    "wall_s": 1.918,
+    "stop_reason": "end_turn",
+    "block_types": [
+      "text"
+    ],
+    "usage": {
+      "input_tokens": 26,
+      "output_tokens": 37
+    },
+    "text_preview": "KV cache reuse is an optimization technique in LLM inference that stores and reuses the previously computed Key and Value tensors from earlier tokens to avoid redundant calculations during the generation of subsequent tokens.",
+    "error": null,
+    "pass": true
+  },
+  "openai_v1_responses_smoke": {
+    "http_status": 200,
+    "wall_s": 1.543,
+    "status": "completed",
+    "output_item_types": [
+      "message"
+    ],
+    "usage": {
+      "input_tokens": 26,
+      "input_tokens_details": {
+        "cached_tokens": 26
+      },
+      "output_tokens": 37,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 63
+    },
+    "text_preview": "KV cache reuse is an optimization technique in LLM inference that stores and reuses the previously computed Key and Value tensors from earlier tokens to avoid redundant calculations during the generation of subsequent tokens.",
+    "error": null,
+    "pass": true
+  },
+  "sigterm": {
+    "sigterm_to_exit_s": 0.814,
+    "returncode": 0,
+    "forced_sigkill": false,
+    "exited_before_sigterm": false
+  },
+  "server_log_cache_lines_total": 6,
+  "server_log_cache_lines_tail": [
+    "[Qwen35] Host prefix cache enabled (budget=4096 MiB, min_tokens=16, pageable)",
+    "[Qwen35-HC] req_done: pos=23720 restored=0 eval=23679 restore_ms=0.00 keep_ms=413.69 finish_keep_ms=193.10 entries=3 used_bytes=2945191936 max_bytes=4294967296 hits=0 misses=1 evictions=0 skips_oversize=0 skips_protected=0 prot_len=23675",
+    "[Qwen35-HC] req_done: pos=23963 restored=23675 eval=124 restore_ms=54.92 keep_ms=438.98 finish_keep_ms=222.78 entries=4 used_bytes=3943170048 max_bytes=4294967296 hits=1 misses=1 evictions=2 skips_oversize=0 skips_protected=0 prot_len=23795",
+    "[Qwen35-HC] req_done: pos=24078 restored=23795 eval=211 restore_ms=56.78 keep_ms=466.83 finish_keep_ms=211.69 entries=4 used_bytes=3965765632 max_bytes=4294967296 hits=2 misses=1 evictions=5 skips_oversize=0 skips_protected=0 prot_len=24002",
+    "[Qwen35-HC] req_done: pos=63 restored=0 eval=26 restore_ms=0.00 keep_ms=91.51 finish_keep_ms=55.76 entries=6 used_bytes=3454969856 max_bytes=4294967296 hits=2 misses=2 evictions=6 skips_oversize=0 skips_protected=0 prot_len=22",
+    "[Qwen35-HC] req_done: pos=63 restored=26 eval=0 restore_ms=10.77 keep_ms=0.00 finish_keep_ms=0.00 entries=6 used_bytes=3454969856 max_bytes=4294967296 hits=4 misses=2 evictions=6 skips_oversize=0 skips_protected=0 prot_len=22"
+  ],
+  "orphans_after_exit": 0,
+  "orphans_still_alive_after_cleanup": 0,
+  "mem_available_before_mib": 13010.5,
+  "mem_available_min_mib": 8576.2,
+  "mem_available_after_mib": 13117.2,
+  "swap_free_before_mib": 36863.6,
+  "swap_free_after_mib": 36863.6,
+  "journal_cursor_baseline": "s=635bc8d81d8445e49273859e3626197e;i=7c8ef2;b=c44ebb9bbd3d443f982d492398606a9f;m=c767c57ea;t=664060834cbac;x=39691afe4737e85",
+  "journal_fault_delta": 0,
+  "journal_fault_lines": [],
+  "dmesg_fault_delta": null,
+  "errors": [],
+  "checks": {
+    "all_turns_http_ok": true,
+    "all_turns_content_ok": true,
+    "prompt_size_within_1pct_of_v211": true,
+    "t1_is_cold": true,
+    "t2_t3_cached_ge_90pct": true,
+    "anthropic_smoke": true,
+    "responses_smoke": true,
+    "engine_rss_and_vram_recorded": true,
+    "clean_sigterm": true,
+    "zero_orphans": true,
+    "zero_journal_faults": true
+  },
+  "all_passed": true,
+  "total_process_elapsed_s": 113.38
+}

@@ -14,8 +14,10 @@
 //     TP > 1 lm_head (B70_QWEN35_LM_SHARD) with a lowest-global-id greedy merge / multi-rank Philox sampler
 //   - B70_QWEN35_GDN_FUSED (default 1): one GDN core launch for S=128 decode, short verify and replay;
 //     eligible raw Q8_0 alpha/beta projections share the forward launch.
-//   - B70_QWEN35_DENSE_DPAS (default 1): reversible in-place XMX layout for eligible raw
-//     Q4_K/Q5_K/Q6_K/IQ4_XS projections in balanced and speed modes.
+//   - B70_QWEN35_DENSE_DPAS (unset or auto / 0 / 1): reversible in-place XMX layout for eligible raw
+//     Q4_K/Q5_K/Q6_K/IQ4_XS projections in balanced and speed modes. Auto packs only projections whose prefill chunk
+//     takes the multi-panel launch (qwen35_dense_dpas::has_prefill_mt); the others keep the raw layout in every mode.
+//     0 packs none, 1 packs every eligible one.
 //   - B70_QWEN35_MOE_DPAS (default 1): reversible in-place K-quant and I-quant expert
 //     layouts in balanced and speed modes. Expert parallelism keeps the full FF width per rank.
 //   - Wave-75M3A, one card, each =0 (chunk: =256) restores the previous launches exactly:
@@ -31,6 +33,8 @@
 //   - Wave-75M5K, chunks of M >= 32 rows: raw Q4_K gate / up with Q4_K or Q6_K down experts run the expert-major teams of
 //     qwen35_dense_prefill_fast.hpp (moe_pf) in balanced and speed modes. Lossless, B70_MOE_XMX=0, B70_XMX_PREFILL=0 and a
 //     forced B70_MOE_MT keep launch_moe_ffn().
+//   - B70_PREFILL_WARMUP (default 1): one throwaway prefill chunk at the end of the load, then reset(), so that the first
+//     request does not pay for loading the device code (warmup_prefill_kernels).
 
 #include "model_sampling.hpp"
 #include "device.hpp"
@@ -46,6 +50,7 @@
 #include "ptq10_ops.hpp"
 #include "xe2_ptq1.hpp"   // Wave-16M: register-tiled PTQ1_0 projection (B70_PTQ1_FAST, default on)
 #include "hc_glue.hpp"
+#include "qwen35_host_cache_policy.hpp"
 #include "qwen35_kv_growth.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
@@ -59,6 +64,7 @@
 #include "minicpmo_token2mel.hpp" // Wave-75M4B: speech codes -> mel (--token2wav <directory>)
 #include "minicpmo_vocoder.hpp"   // Wave-75M4B: mel -> 24 kHz PCM (--token2wav <directory>)
 #include "minicpmo_canvas.hpp"    // Wave-75M4B: Canvas M-RoPE positions of a picture group (serve `CANVAS 1`)
+#include "lora.hpp"          // --lora <adapter.gguf>[:scale]: LoRA deltas on the trunk projections (one card)
 #include "qwen35_tap.hpp"    // host-only interfaces: hidden state and logits read-out, audio, speech, duplex
 
 #include <algorithm>
@@ -82,6 +88,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace b70 {
@@ -218,6 +225,239 @@ inline bool ptq1_pair_fits(size_t ng, size_t nu, size_t rem) {
     return ng > 0 && nu > 0 && ng <= rem && nu <= rem - ng;
 }
 
+// Which dense projections may take the in-place XMX layout (B70_QWEN35_DENSE_DPAS). Host only.
+// launch_dense_dpas_m8() covers 32 rows per weight pass only for the {2, x, 4} splits of select_cfg(). Every other split,
+// e.g. {1, 8, 2} and {1, 1, 16} at K <= 4096, falls back to one launch per 8 rows: 32 launches for a 256-row chunk.
+namespace qwen35_dense_dpas {
+
+enum class Mode { Off, Auto, Force };
+
+inline Mode parse_mode(const char* v) noexcept {
+    if (!v || !*v || std::strcmp(v, "auto") == 0) return Mode::Auto;
+    return std::atoi(v) != 0 ? Mode::Force : Mode::Off;
+}
+
+// Launches launch_dense_dpas_m8() submits for M rows of one [N, K] projection. Mirrors its row loop.
+inline int proj_launches_per_chunk(uint32_t wtype, int K, int N, int M, const DenseDpasPlan& plan = {}) {
+    if (M <= 0) return 0;
+    const auto cfg = dense_kquant_iq4xs_dpas::select_cfg(wtype, N, K, M, plan.verify);
+    int launches = 0, row = 0;
+    if (M >= 16 && !plan.verify && cfg.n_tiles == 2 && cfg.wg_k == 4 && plan.prefill_mt) {
+        if (M >= 32) {
+            row = M / 32 * 32;
+            ++launches;
+        }
+        const int rem = M - row;
+        if (rem >= 16) {
+            row += rem >= 24 ? 24 : rem >= 17 && plan.bounded_tail ? rem : 16;
+            ++launches;
+        }
+    }
+    return launches + (M - row + 7) / 8;
+}
+
+// False, so the projection stays raw, for anything the DPAS reader cannot take or would split into 8-row launches.
+inline bool has_prefill_mt(uint32_t wtype, int K, int N, const DenseDpasPlan& plan = {}) {
+    if (dense_kquant_iq4xs_dpas::block_bytes(wtype) == 0 || N <= 0 || N % 16 != 0 || K < 256 || K % 256 != 0) return false;
+    return proj_launches_per_chunk(wtype, K, N, 256, plan) <= 2 && proj_launches_per_chunk(wtype, K, N, 512, plan) <= 2;
+}
+
+} // namespace qwen35_dense_dpas
+
+// Load-time shape checks of the trunk. The kernels take their sizes from the config and never look at the tensor's own shape.
+namespace qwen35_load {
+
+inline std::string dims_text(const TensorInfo& t) {
+    return "n_dims=" + std::to_string(t.n_dims) + " ne=[" + std::to_string(t.ne[0]) + ", " + std::to_string(t.ne[1]) + ", " +
+           std::to_string(t.ne[2]) + ", " + std::to_string(t.ne[3]) + "]";
+}
+
+// rows == 0: a vector of `width` elements. Trailing singleton dimensions are fine.
+inline void require_dims(const TensorInfo& t, int64_t width, int64_t rows = 0) {
+    if (width > 0 && rows >= 0 && q35_match_dims(t, rows ? 2u : 1u) && t.ne[0] == static_cast<uint64_t>(width) &&
+        (!rows || t.ne[1] == static_cast<uint64_t>(rows))) return;
+    throw std::runtime_error("Qwen35: " + t.name + " has " + dims_text(t) + ", expected [" + std::to_string(width) +
+                             (rows ? ", " + std::to_string(rows) : std::string()) + "]");
+}
+
+// First rows of rank r's beta and alpha slices in a fused ssm_beta_alpha.weight [n_embd, 2 * H_v]: beta is [0, H_v), alpha
+// is [H_v, 2 * H_v).
+struct BetaAlphaRows {
+    int beta, alpha;
+};
+inline BetaAlphaRows beta_alpha_rows(const TensorInfo& t, int n_embd, int H_v, int tp, int r) {
+    if (H_v <= 0 || tp <= 0 || H_v % tp != 0 || r < 0 || r >= tp)
+        throw std::runtime_error("Qwen35: " + t.name + " cannot be split across TP=" + std::to_string(tp));
+    require_dims(t, n_embd, 2 * int64_t(H_v));
+    if (t.type != GGML_F32)
+        throw std::runtime_error("Qwen35: " + t.name + " must be F32, got " + ggml_type_name(t.type));
+    const int first = r * (H_v / tp);
+    return {first, H_v + first};
+}
+
+// Limits of the shared attention / GDN / FFN kernels, for every architecture: per-lane arrays of 32 values at SIMD16
+// (MAX_HD_PER_LANE in xe2_ops.hpp) and int launch dimensions of max_rows rows. Every product is formed in int64_t, so the
+// int products of the loader are safe after this check.
+template <class Config>
+inline void require_launch_dims(const Config& cfg, int max_ctx, int max_rows) {
+    const auto fail = [](const char* what) { throw std::runtime_error(std::string("invalid Qwen35 ") + what + " dimensions"); };
+    const int64_t max_width = (std::numeric_limits<int>::max() - 256) / std::max(1, max_rows);
+    const auto fits = [max_width](int64_t v) { return v > 0 && v <= max_width; };
+    if (!fits(cfg.n_embd) || cfg.vocab_size <= 0 || max_ctx <= 0) fail("model");
+    if (cfg.head_dim <= 0 || cfg.head_dim > 512 || cfg.head_dim % 16 != 0 || cfg.n_heads <= 0 || cfg.n_kv_heads <= 0 ||
+        cfg.n_kv_heads > cfg.n_heads || cfg.rope_dim <= 0 || cfg.rope_dim % 2 != 0 || cfg.rope_dim > cfg.head_dim ||
+        !fits(2 * int64_t(cfg.n_heads) * cfg.head_dim))
+        fail("attention");
+    const int64_t H_k = cfg.ssm_group_count, H_v = cfg.ssm_time_step_rank, S = cfg.ssm_state_size;
+    if (H_k <= 0 || H_v <= 0 || S <= 0 || S > 256 || S % 16 != 0 || 2 * H_k + H_v > max_width / S) fail("GDN");
+    if (cfg.expert_count > 0) {
+        if (!fits(2 * int64_t(cfg.expert_ff_len)) || cfg.expert_used_count <= 0 || cfg.expert_used_count > cfg.expert_count ||
+            !fits(int64_t(cfg.expert_used_count) * cfg.expert_ff_len))
+            fail("expert FFN");
+    } else if (!fits(2 * int64_t(cfg.n_ff))) {
+        fail("FFN");
+    }
+}
+
+} // namespace qwen35_load
+
+// The per-rank scratch of the load-time planar repack. The destructor also frees it when a later tensor check throws. Make
+// it after the devices, so that they outlive it. A buffer whose queue cannot be drained is leaked: a copy may still use it.
+template <class Devices>
+struct Qwen35RepackScratch {
+    Devices& devs;
+    std::vector<uint8_t*> tmp;
+    std::vector<size_t> cap;
+
+    Qwen35RepackScratch(Devices& d, size_t n) : devs(d), tmp(n, nullptr), cap(n, 0) {}
+    Qwen35RepackScratch(const Qwen35RepackScratch&) = delete;
+    Qwen35RepackScratch& operator=(const Qwen35RepackScratch&) = delete;
+    ~Qwen35RepackScratch() { release(); }
+    void release() noexcept {
+        for (size_t r = 0; r < tmp.size(); ++r) {
+            if (!tmp[r]) continue;
+            try {
+                devs[r].q.wait();
+                sycl::free(tmp[r], devs[r].ctx);
+            } catch (...) {
+                std::fprintf(stderr, "[Qwen35] WARN: repack scratch of rank %zu not freed: its queue failed\n", r);
+            }
+            tmp[r] = nullptr;
+            cap[r] = 0;
+        }
+    }
+};
+
+// Split MoE gate/up experts stored in two types (e.g. Q4_K gate with Q5_K up), as in qwen4_graph.hpp's qwen4_mixed_gu.
+namespace qwen35_mixed_gu {
+
+// A subset of the types dot_row_sg<T> decodes: each one costs two device kernels.
+constexpr bool is_supported_type(uint32_t t) noexcept {
+    return t == GGML_Q2_K || t == GGML_Q3_K || t == GGML_Q4_K || t == GGML_Q5_K || t == GGML_Q6_K || t == GGML_Q8_0 ||
+           t == GGML_IQ4_XS;
+}
+
+// Fused banks leave the up weight unset, and its type means nothing.
+constexpr bool is_mixed(bool fused, uint32_t gate_type, uint32_t up_type) noexcept { return !fused && gate_type != up_type; }
+
+// An expert bank of [k, n] matrices.
+inline void require_bank(const TensorInfo& t, int64_t k, int64_t n, int64_t experts) {
+    if (k <= 0 || n <= 0 || experts <= 0 || !q35_match_dims(t, 3) || t.ne[0] != uint64_t(k) || t.ne[1] != uint64_t(n) ||
+        t.ne[2] != uint64_t(experts) || t.ne[3] != 1)
+        throw std::runtime_error("Invalid Qwen35 expert bank dimensions: " + t.name + " " + qwen35_load::dims_text(t));
+}
+
+inline void require_gate_up_pair(const TensorInfo& gate, const TensorInfo& up, int n_embd, int ff, int experts, int layer) {
+    require_bank(gate, n_embd, ff, experts);
+    require_bank(up, n_embd, ff, experts);
+    if (is_mixed(false, gate.type, up.type) && !(is_supported_type(gate.type) && is_supported_type(up.type)))
+        throw std::runtime_error(std::string("Unsupported mixed Qwen35 expert gate / up types ") + ggml_type_name(gate.type) +
+                                 " / " + ggml_type_name(up.type) + " on layer " + std::to_string(layer));
+}
+
+// Stage 1 (UP_SILU = false) leaves the raw gate values in act_out, stage 2 replaces each with silu(gate) * up.
+template <uint32_t WType, bool UP_SILU>
+struct StageKernel {
+    static constexpr int WG_SG = 8;
+    const uint8_t* W;          // [n_local_exp, FF, K]
+    const float* X;            // [M, K]
+    const int32_t* exp_ids;    // [M, top_k]
+    float* act_out;            // [M, top_k, FF]
+    size_t rb, eb, total_rows;
+    int top_k, FF, K, exp_lo, exp_hi;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<B70_SG>};
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t out = it.get_group(0) * WG_SG + sg.get_group_linear_id();
+        if (out >= total_rows) return;
+        const size_t mk = out / static_cast<size_t>(FF);
+        const size_t row = out % static_cast<size_t>(FF);
+        const int eid = exp_ids[mk];
+        if (eid < exp_lo || eid >= exp_hi) {   // another rank's expert, or a negative id
+            if constexpr (!UP_SILU) {
+                if (lane == 0) act_out[out] = 0.0f;
+            }
+            return;
+        }
+        const uint8_t* wrow = W + static_cast<size_t>(eid - exp_lo) * eb + row * rb;
+        const float v = dot_row_sg<WType>(sg, lane, wrow, X + (mk / static_cast<size_t>(top_k)) * static_cast<size_t>(K), K);
+        if (lane != 0) return;
+        if constexpr (UP_SILU) {
+            const float gv = act_out[out];
+            act_out[out] = (gv / (1.0f + sycl::exp(-gv))) * v;
+        } else {
+            act_out[out] = v;
+        }
+    }
+};
+
+template <bool UP_SILU>
+inline void launch_stage(sycl::queue& q, const DevWeight& w, const float* X, const int32_t* exp_ids, float* act_out,
+                         int M, int top_k, int ff, int K, int exp_lo, int exp_hi) {
+    auto run = [&](auto tag) {
+        using Kernel = StageKernel<decltype(tag)::value, UP_SILU>;
+        const size_t rows = static_cast<size_t>(M) * static_cast<size_t>(top_k) * static_cast<size_t>(ff);
+        constexpr size_t wg = static_cast<size_t>(Kernel::WG_SG) * B70_SG;
+        const size_t groups = (rows + Kernel::WG_SG - 1) / Kernel::WG_SG;
+        ::b70::prof_emit(q.parallel_for(sycl::nd_range<1>(groups * wg, wg),
+                                        Kernel{w.ptr, X, exp_ids, act_out, w.row_bytes, w.expert_bytes, rows,
+                                               top_k, ff, K, exp_lo, exp_hi}));
+    };
+    switch (w.type) {
+        case GGML_Q2_K:   run(std::integral_constant<uint32_t, GGML_Q2_K>{});   break;
+        case GGML_Q3_K:   run(std::integral_constant<uint32_t, GGML_Q3_K>{});   break;
+        case GGML_Q4_K:   run(std::integral_constant<uint32_t, GGML_Q4_K>{});   break;
+        case GGML_Q5_K:   run(std::integral_constant<uint32_t, GGML_Q5_K>{});   break;
+        case GGML_Q6_K:   run(std::integral_constant<uint32_t, GGML_Q6_K>{});   break;
+        case GGML_Q8_0:   run(std::integral_constant<uint32_t, GGML_Q8_0>{});   break;
+        case GGML_IQ4_XS: run(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
+        default: throw std::logic_error(std::string("Unsupported mixed Qwen35 gate/up type ") + ggml_type_name(w.type));
+    }
+}
+
+// Writes FP32 [M, top_k, ff] to act_out, as launch_moe_gate_up_act() does for a single type.
+inline void launch_gate_up(sycl::queue& q, const DevWeight& gate, const DevWeight& up, const float* X, const int32_t* exp_ids,
+                           float* act_out, int M, int top_k, int ff, int K, int exp_lo, int exp_hi) {
+    if (!q.is_in_order()) throw std::logic_error("Qwen35 mixed MoE gate/up needs an in-order queue");
+    for (const DevWeight* w : {&gate, &up}) {
+        const size_t rb = ggml_row_bytes(w->type, static_cast<uint64_t>(K));
+        if (!w->ptr || !is_supported_type(w->type) || w->K != K || w->N != ff || w->n_experts != exp_hi - exp_lo ||
+            w->row_bytes != rb || w->expert_bytes != rb * static_cast<size_t>(ff))
+            throw std::logic_error("Qwen35 mixed MoE gate/up weight does not match its layout");
+    }
+    launch_stage<false>(q, gate, X, exp_ids, act_out, M, top_k, ff, K, exp_lo, exp_hi);
+    launch_stage<true>(q, up, X, exp_ids, act_out, M, top_k, ff, K, exp_lo, exp_hi);
+}
+
+} // namespace qwen35_mixed_gu
+
 // Wave-75M4B2: Canvas M-RoPE positions of a MiniCPM-o prompt, one forward chunk at a time (plain host code, no SYCL).
 // A prompt holds a picture as ordinary marker tokens around the registered rows:
 //   <image> [overview rows] </image>  then per slice  <slice> [slice rows] </slice>, and "\n" between two slice rows.
@@ -330,6 +570,15 @@ class Qwen35Graph final : public ModelGraph, public Qwen35TapInterface, public Q
 public:
     bool supports_sampling() const override { return true; }   // Wave-10B: single-sequence logits path
     bool supports_json_schema() const override { return true; }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t rank = 0) const override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (!paged_kv()) return 0;
+        return kv_growth_.min_uncommitted_bytes(static_cast<int>(rank), 256);
+#else
+        (void)rank;
+        return 0;
+#endif
+    }
     static constexpr int MAX_WIDE_BATCH = 64;
     static constexpr int MAX_PREFILL_CHUNK = 256;         // default chunk; scratch never holds fewer rows
     static constexpr int PREFILL_CHUNK_LIMIT = 768;       // largest B70_QWEN35_PREFILL_CHUNK
@@ -363,6 +612,13 @@ public:
     struct LayerShard {
         bool is_recurrent = true;
         bool is_moe = false;
+        // LoraRuntime slots of the projections. -1: no adapter, or scale 0 only, so nothing differs from the base model.
+        struct LoraSlots {
+            int q = -1, k = -1, v = -1;                       // full attention
+            int qkv = -1, z = -1, alpha = -1, beta = -1;      // Gated DeltaNet
+            int out = -1;                                     // attn_output / ssm_out
+            int gate = -1, up = -1, down = -1;                // dense FFN
+        } lora_ids;
         float* attn_norm = nullptr;
         float* ffn_norm = nullptr; // GGUF tensor: post_attention_norm.weight
 
@@ -519,9 +775,14 @@ public:
     bool lm_shard = false;    // Wave-13B B70_QWEN35_LM_SHARD (default 1, TP > 1 with an untied output.weight)
     int v_local = 0;          // lm_head rows per rank (vocab_size unless lm_shard)
 
-    const bool dense_dpas_enabled = env_flag("B70_QWEN35_DENSE_DPAS", true);
+    const qwen35_dense_dpas::Mode dense_dpas_mode = qwen35_dense_dpas::parse_mode(std::getenv("B70_QWEN35_DENSE_DPAS"));
+    const bool dense_dpas_enabled = dense_dpas_mode != qwen35_dense_dpas::Mode::Off;
     const bool trunk_dense_dpas_enabled = dense_dpas_enabled &&
         (!has_moe || cfg.n_embd > 2048 || env_flag("B70_QWEN35_MOE_DENSE_DPAS", false));
+    // Every eligible trunk projection takes the XMX layout. B70_QWEN35_MOE_DENSE_DPAS=1 on a small MoE asks for that too.
+    const bool dense_dpas_forced = dense_dpas_mode == qwen35_dense_dpas::Mode::Force || (has_moe && cfg.n_embd <= 2048);
+    const DenseDpasPlan dense_dpas_prefill_plan = kernel_plan::dense_dpas_plan(MAX_PREFILL_CHUNK);
+    bool lm_head_dense_dpas = true;   // auto: raw as soon as one trunk projection stays raw (choose_dense_dpas_head)
     const bool kquant_moe_dpas_enabled =
         !has_moe || cfg.n_embd > 2048 || env_flag("B70_QWEN35_MOE_KQUANT_DPAS", false);
     const bool moe_dpas_enabled = env_flag("B70_QWEN35_MOE_DPAS", true);
@@ -663,6 +924,12 @@ public:
         model_weights_digest_ready_ = true;
     }
 
+    // ssm_beta_alpha.weight (bartowski MiniCPM-o 5.5), used only when a layer lacks the separate tensors.
+    static const TensorInfo* fused_beta_alpha(const GGUFFile& gguf, const std::string& pre) {
+        if (gguf.find(pre + "ssm_alpha.weight") && gguf.find(pre + "ssm_beta.weight")) return nullptr;
+        return gguf.find(pre + "ssm_beta_alpha.weight");
+    }
+
     void load_prism_metadata(const GGUFFile& gguf) {
         const auto version = gguf.meta_i.find("prism.hadamard.version");
         if (version == gguf.meta_i.end()) return;
@@ -729,7 +996,7 @@ public:
         auto unmatched = prism_weight_names;
         auto check = [&](const std::string& name, int width, int rows, bool foldable = false) {
             const auto& t = gguf.require(name);
-            if (t.n_dims != (rows ? 2u : 1u) || t.ne[0] != static_cast<uint64_t>(width) ||
+            if (!q35_match_dims(t, rows ? 2u : 1u) || t.ne[0] != static_cast<uint64_t>(width) ||
                 (rows && t.ne[1] != static_cast<uint64_t>(rows)))
                 throw std::runtime_error("unexpected Prism tensor dimensions: " + name);
             const bool rotated = (foldable && unmatched.erase(name)) ||
@@ -750,6 +1017,8 @@ public:
             check(pre + "ffn_up.weight", cfg.n_embd, cfg.n_ff, true);
             check(pre + "ffn_down.weight", cfg.n_ff, cfg.n_embd, true);
             if (cfg.layer_is_recurrent.at(l)) {
+                if (fused_beta_alpha(gguf, pre))
+                    throw std::runtime_error("prism.hadamard does not support the fused " + pre + "ssm_beta_alpha.weight");
                 check(pre + "attn_qkv.weight", cfg.n_embd, conv_dim_loc, true);
                 check(pre + "attn_gate.weight", cfg.n_embd, v_dim_loc, true);
                 check(pre + "ssm_out.weight", v_dim_loc, cfg.n_embd, true);
@@ -1129,6 +1398,7 @@ public:
     }
 
     std::vector<DeviceContext> devs;
+    ::b70::lora::LoraRuntime lora_;   // on devs[0]; destroyed before it
 #if defined(B70_HAS_L0_BCS_INTEROP)
     q35_kv::Growth<VmmKvPool> kv_growth_; // destroyed before devs
 #endif
@@ -1254,8 +1524,8 @@ public:
             throw std::invalid_argument("Qwen35: expected F32/F16/BF16 for " + ti.name);
         const size_t channels = 2u * size_t(qk_dim) + size_t(tp) * v_dim_loc;
         const size_t elem_bytes = ti.type == GGML_F32 ? sizeof(float) : sizeof(uint16_t);
-        if (!((ti.n_dims == 2 && ti.ne[0] == 4 && ti.ne[1] == channels) ||
-              (ti.n_dims == 1 && ti.ne[0] == 4 * channels)) ||
+        if (!((q35_match_dims(ti, 2) && ti.ne[0] == 4 && ti.ne[1] == channels) ||
+              (q35_match_dims(ti, 1) && ti.ne[0] == 4 * channels)) ||
             ti.nbytes != 4 * channels * elem_bytes || !ti.host_ptr)
             throw std::invalid_argument("Qwen35: invalid conv1d shape or size for " + ti.name);
         auto& dev = devs[r];
@@ -1270,6 +1540,97 @@ public:
         dev.q.memcpy(dst, buf.data(), buf.size() * sizeof(float));
         dev.q.wait_and_throw();
         return dst;
+    }
+
+    // ---- LoRA adapters (--lora, lora.hpp). A bad file or an adapter that does not fit the model is std::invalid_argument,
+    // thrown before the trunk weights load.
+    static ::b70::lora::LoraAdapterSet requested_lora(const std::string& arch) {
+        std::vector<::b70::lora::LoraSpec> specs;
+        ::b70::lora::LoraAdapterSet set;
+        std::string err = ::b70::lora::specs_from_env(specs);
+        if (err.empty()) err = set.load(specs, arch);
+        if (!err.empty()) throw std::invalid_argument(err);
+        return set;
+    }
+
+    // Gives each layer the slots of its projections and uploads the adapters. Needs the sized layers, not their weights.
+    // Every adapter tensor has to find its projection: one that does not is an error, never skipped. All of that, and the
+    // VRAM limit, is checked against the plan, so a bad adapter never reaches device memory.
+    void set_lora(const ::b70::lora::LoraAdapterSet& set, const GGUFFile& gguf) {
+        if (set.tensors.empty()) return;
+        if (tp != 1) throw std::invalid_argument("Qwen35: --lora needs one card (got TP=" + std::to_string(tp) + ")");
+        if (lora_.active() || cur_pos != 0) throw std::logic_error("Qwen35: LoRA adapters are set once, on a fresh graph");
+        constexpr int max_m = 512;
+        const ::b70::lora::LoraPlan plan = ::b70::lora::plan_adapters(set, max_m);
+        std::vector<LayerShard::LoraSlots> ids(static_cast<size_t>(n_trunk));
+        std::vector<char> claimed(plan.slots.size(), 0);
+
+        const int E = cfg.n_embd, q_dim = h_local * cfg.head_dim, kv_dim = kv_local * cfg.head_dim;
+        for (int l = 0; l < n_trunk; ++l) {
+            const std::string pre = "blk." + std::to_string(l) + ".";
+            auto claim = [&](const char* name, int in, int out, int& id) {
+                const std::string full = pre + name;
+                const int slot = plan.find(full);
+                if (slot < 0) return;
+                const auto& s = plan.slots[static_cast<size_t>(slot)];
+                const TensorInfo* base = gguf.find(full);
+                if (!base) throw std::invalid_argument("LoRA tensor " + full + " has no base tensor in the model");
+                const auto fits = [&](uint64_t k, uint64_t n) { return uint64_t(s.in_dim) == k && uint64_t(s.out_dim) == n; };
+                if (!q35_match_dims(*base, 2) || !fits(base->ne[0], base->ne[1]) || !fits(uint64_t(in), uint64_t(out)))
+                    throw std::invalid_argument("LoRA tensor " + full + " is " + std::to_string(s.in_dim) + " -> " +
+                                                std::to_string(s.out_dim) + ", the model's is " +
+                                                std::to_string(base->ne[0]) + " -> " + std::to_string(base->ne[1]));
+                claimed[static_cast<size_t>(slot)] = 1;
+                id = s.entries > 0 ? slot : -1;
+            };
+            LayerShard::LoraSlots& at = ids[static_cast<size_t>(l)];
+            if (recurrent_layer(l)) {
+                if (fused_beta_alpha(gguf, pre))
+                    for (const char* name : {"ssm_alpha.weight", "ssm_beta.weight", "ssm_beta_alpha.weight"})
+                        if (plan.find(pre + name) >= 0)
+                            throw std::invalid_argument("LoRA tensor " + pre + name + " is not supported: the model stores " +
+                                                        pre + "ssm_beta_alpha.weight fused");
+                claim("attn_qkv.weight", E, conv_dim_loc, at.qkv);
+                claim("attn_gate.weight", E, v_dim_loc, at.z);
+                claim("ssm_alpha.weight", E, hv_local, at.alpha);
+                claim("ssm_beta.weight", E, hv_local, at.beta);
+                claim("ssm_out.weight", v_dim_loc, E, at.out);
+            } else {
+                claim("attn_q.weight", E, 2 * q_dim, at.q);
+                claim("attn_k.weight", E, kv_dim, at.k);
+                claim("attn_v.weight", E, kv_dim, at.v);
+                claim("attn_output.weight", q_dim, E, at.out);
+            }
+            if (!(has_moe && gguf.find(pre + "ffn_gate_inp.weight"))) {   // routed and shared experts take no adapter
+                claim("ffn_gate.weight", E, ff_local, at.gate);
+                claim("ffn_up.weight", E, ff_local, at.up);
+                claim("ffn_down.weight", ff_local, E, at.down);
+            }
+        }
+        std::string left;
+        size_t n_left = 0;
+        for (size_t i = 0; i < claimed.size(); ++i)
+            if (!claimed[i] && ++n_left <= 4) left += (n_left > 1 ? ", " : "") + plan.slots[i].name;
+        if (n_left > 0)
+            throw std::invalid_argument("LoRA: " + std::to_string(n_left) + " adapter tensor(s) have no supported " +
+                                        cfg.arch + " projection: " + left + (n_left > 4 ? ", ..." : ""));
+
+        auto& dev = devs[0];
+        if (!vram_alloc_fits(dev.vram_limit(), dev.total_vram_bytes, plan.device_bytes))
+            throw std::runtime_error("Qwen35: the LoRA adapters (" + std::to_string(plan.device_bytes >> 20) +
+                                     " MiB) exceed the VRAM limit of card " + std::to_string(dev.card_idx));
+        if (std::string err = lora_.init(dev.q, set, max_m); !err.empty()) throw std::runtime_error("Qwen35: " + err);
+        lora_.set_prof_hook(::b70::prof_emit);
+        dev.total_vram_bytes += lora_.device_bytes();
+        for (size_t i = 0; i < claimed.size(); ++i) lora_.mark_claimed(static_cast<int>(i));
+        for (size_t l = 0; l < ids.size(); ++l) ranks[0].layers[l].lora_ids = ids[l];
+        std::fprintf(stderr, "[Qwen35] LoRA: %zu adapter(s), %zu projections, %.1f MiB on card %d\n", set.archs.size(),
+                     lora_.slot_count(), static_cast<double>(lora_.device_bytes()) / (1024.0 * 1024.0), dev.card_idx);
+    }
+
+    // Adds a projection's LoRA delta behind its base launch. x is the unrotated, unmodified input of that projection.
+    void add_lora(sycl::queue& q, int id, const float* x, float* y, int M, int y_stride = 0, int y_col = 0) const {
+        if (id >= 0) lora_.apply(q, id, x, y, M, 0, y_stride, y_col);
     }
 
     static int shared_expert_ways(int tp, int sff_full, int down_block, bool shard_shexp_on) {
@@ -1292,6 +1653,7 @@ public:
         : cfg(gguf.cfg), q8_kv(use_q8_kv), has_moe(cfg.expert_count > 0), tp(static_cast<int>(cards.size())) {
         const bool has_prism = gguf.meta_i.count("prism.hadamard.version") != 0;
         if (has_prism && tp != 1) throw std::runtime_error("prism.hadamard is only supported with TP=1");
+        ::b70::lora::LoraAdapterSet lora_set = requested_lora(cfg.arch);
         n_trunk = cfg.n_trunk_layers();
         if (n_trunk <= 0 || n_trunk > cfg.n_layers) throw std::runtime_error("invalid Qwen35 trunk layer count");
         if (cfg.ssm_conv_kernel != 4) {
@@ -1300,6 +1662,8 @@ public:
         if (tp != 1 && tp != 2 && tp != 4) {
             throw std::runtime_error("Qwen35Graph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
+        if (ctx_limit > cfg.max_ctx_train)
+            std::fprintf(stderr, "[Qwen35] WARN: --ctx %d clamped to model context_length=%d\n", ctx_limit, cfg.max_ctx_train);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         if (q8_kv && (cfg.head_dim % 32 != 0)) {
             throw std::runtime_error("Q8 KV cache requires head_dim divisible by 32");
@@ -1310,18 +1674,9 @@ public:
         S   = cfg.ssm_state_size;
         if (H_k <= 0 || H_v <= 0 || S <= 0 || 2 * int64_t(H_k) + H_v > std::numeric_limits<int>::max() / 4 / S)
             throw std::runtime_error("Qwen35: invalid GDN conv1d dimensions");
-        if (has_prism) {
-            // Shared attention/GDN kernels use int launch dimensions and fixed per-lane arrays.
-            constexpr int64_t max_width = (std::numeric_limits<int>::max() - 256) / MAX_PREFILL_CHUNK;
-            if (cfg.n_heads <= 0 || cfg.n_kv_heads <= 0 || cfg.n_heads % cfg.n_kv_heads ||
-                cfg.n_embd <= 0 || cfg.n_ff <= 0 || cfg.vocab_size <= 0 || max_ctx <= 0 ||
-                cfg.head_dim <= 0 || cfg.head_dim > 512 || cfg.head_dim % 16 ||
-                cfg.rope_dim <= 0 || cfg.rope_dim % 2 || cfg.rope_dim > cfg.head_dim ||
-                H_k <= 0 || H_v <= 0 || H_v % H_k || S <= 0 || S > 256 || S % 16 ||
-                cfg.n_embd > max_width || cfg.n_ff > max_width || int64_t(cfg.n_heads) * cfg.head_dim > max_width / 2 ||
-                (2 * int64_t(H_k) + H_v) * S > max_width)
-                throw std::runtime_error("invalid Prism attention/GDN dimensions");
-        }
+        qwen35_load::require_launch_dims(cfg, max_ctx, std::max(MAX_PREFILL_CHUNK, PREFILL_CHUNK_LIMIT));
+        if (has_prism && (cfg.n_ff <= 0 || H_v % H_k))
+            throw std::runtime_error("invalid Prism attention/GDN dimensions");
         if (cfg.n_kv_heads <= 0 || cfg.n_heads <= 0 || cfg.n_heads % cfg.n_kv_heads != 0 ||
             cfg.n_heads % tp != 0 || (cfg.n_kv_heads % tp != 0 && tp % cfg.n_kv_heads != 0) || H_v % tp != 0) {
             throw std::runtime_error("Qwen35 attention/GDN dimensions incompatible with TP=" + std::to_string(tp));
@@ -1343,6 +1698,7 @@ public:
         conv_dim_loc = 2 * qk_dim + v_dim_loc;
         load_prism_metadata(gguf);
         record_model_weights(gguf);
+        think_tail_tokens_ = qwen35_hc::scan_gguf_think_tail_tokens(gguf.file.data, gguf.file.size, cfg.vocab_size);
         planar_on  = !has_prism && env_flag("B70_QWEN35_PLANAR", true);
         fuse_gu_on = !has_prism && env_flag("B70_QWEN35_FUSE_GU", true);
         const bool shard_shexp_on = env_flag("B70_QWEN35_SHEXP_SHARD", true);
@@ -1367,8 +1723,7 @@ public:
         // MTP verify read the same repacked weight, so VerifyScope keeps plain == MTP. N <= 512 shapes stay raw
         // for the small-N K-parallel GEMV. Load tok_embd and lm_head row-major. A later mode switch can
         // pack an untied head, but must preserve the loader's planar choices for lossless.
-        std::vector<uint8_t*> rp_tmp(static_cast<size_t>(tp), nullptr);
-        std::vector<size_t> rp_cap(static_cast<size_t>(tp), 0);
+        Qwen35RepackScratch<std::vector<DeviceContext>> rp(devs, static_cast<size_t>(tp));
         size_t n_planar = 0, n_planar_raw = 0;
         size_t ptq_packed = 0, ptq_skipped = 0, ptq_bytes = 0;
         size_t ptq_pair_skipped = 0, ptq_split_gu = 0;
@@ -1400,9 +1755,9 @@ public:
             if (!planar_on || !w.ptr || w.n_experts != 1 || w.N <= 512) return;
             const uint32_t t0 = w.type;
             const size_t ur = static_cast<size_t>(r);
-            if (t0 == GGML_Q8_0) repack_q8_0_dev_weight(devs[r], w, rp_tmp[ur], rp_cap[ur]);
+            if (t0 == GGML_Q8_0) repack_q8_0_dev_weight(devs[r], w, rp.tmp[ur], rp.cap[ur]);
             else if (t0 == GGML_Q6_K || (t0 == GGML_Q4_K && planar_q4k) || (t0 == GGML_Q5_K && planar_q5k))
-                repack_kquant_dev_weight(devs[r], w, rp_tmp[ur], rp_cap[ur], true, planar_q5k, planar_q4k);
+                repack_kquant_dev_weight(devs[r], w, rp.tmp[ur], rp.cap[ur], true, planar_q5k, planar_q4k);
             else return;
             ++(w.type != t0 ? n_planar : n_planar_raw);
         };
@@ -1410,11 +1765,13 @@ public:
         // Quality is chosen after load. Defer a planar Q6_K projection only if
         // the old loader already had room for it and the idle FFN buffers can
         // reproduce its exact lossless layout at the first mode selection.
+        // One that no mode packs goes straight to its lossless layout.
         auto prepare_planar_down = [&](int r, DenseWeight& w, bool allow_dpas) {
             const size_t scratch = 2u * size_t(MAX_PREFILL_CHUNK) * std::max(ff_local, shexp_ff_loc_max) * sizeof(float);
-            if (allow_dpas && trunk_dense_dpas_enabled && planar_on && devs[r].q.is_in_order() &&
+            if (allow_dpas && trunk_dense_dpas_enabled && dense_dpas_shape_ok(w.type, w.N, w.K) &&
+                planar_on && devs[r].q.is_in_order() &&
                 w.type == GGML_Q6_K && w.N > 512 && is_dense_dpas_eligible(w) &&
-                w.nbytes <= rp_cap[r] && w.nbytes <= scratch) {
+                w.nbytes <= rp.cap[r] && w.nbytes <= scratch) {
                 wo_layout_pending = true;
                 ++n_planar_raw;
                 return true;
@@ -1471,9 +1828,10 @@ public:
             return all;
         };
         // Views need 16-byte aligned row starts; a trunk weight that may be repacked in place must not be a view.
-        const bool gdn_stack_on = tp == 1 && !has_prism && !trunk_dense_dpas_enabled && !planar_q4k && stack_gdn_proj_enabled;
+        const bool gdn_stack_on = tp == 1 && !has_prism && !planar_q4k && stack_gdn_proj_enabled;
         auto stackable = [&](const TensorInfo& ti, int rows) {
-            return gdn_stack_on && ti.type == GGML_Q4_K && ti.n_dims == 2 && cfg.n_embd % 256 == 0 &&
+            const bool repacked = trunk_dense_dpas_enabled && rows > 128 && dense_dpas_shape_ok(ti.type, rows, cfg.n_embd);
+            return gdn_stack_on && !repacked && ti.type == GGML_Q4_K && q35_match_dims(ti, 2) && cfg.n_embd % 256 == 0 &&
                    ti.ne[0] == static_cast<uint64_t>(cfg.n_embd) && ti.ne[1] == static_cast<uint64_t>(rows) &&
                    (ggml_row_bytes(ti.type, cfg.n_embd) * static_cast<size_t>(rows)) % 16 == 0;
         };
@@ -1481,10 +1839,13 @@ public:
         const TensorInfo& emb_ti = gguf.require("token_embd.weight");
         if (!ptq10::is_prism_quant(emb_ti.type)) require_embed_lookup_supported(emb_ti.name, emb_ti.type);
         const TensorInfo& out_norm_ti = gguf.require("output_norm.weight");
+        using qwen35_load::require_dims;
+        require_dims(emb_ti, cfg.n_embd, cfg.vocab_size);
+        require_dims(out_norm_ti, cfg.n_embd);
         const TensorInfo* out_w_ti = gguf.find("output.weight");
         // The head kernels read vocab_size rows of n_embd columns and never look at the tensor's own shape.
         if (out_w_ti != nullptr &&
-            !(out_w_ti->n_dims == 2 && cfg.n_embd > 0 && cfg.vocab_size > 0 &&
+            !(q35_match_dims(*out_w_ti, 2) && cfg.n_embd > 0 && cfg.vocab_size > 0 &&
               out_w_ti->ne[0] == static_cast<uint64_t>(cfg.n_embd) &&
               out_w_ti->ne[1] == static_cast<uint64_t>(cfg.vocab_size)))
             throw std::runtime_error("Qwen35: output.weight has n_dims=" + std::to_string(out_w_ti->n_dims) + " ne=[" +
@@ -1505,6 +1866,9 @@ public:
                 }
             }
         }
+        set_lora(lora_set, gguf);
+        lora_set = {};   // the host copy
+        ::b70::lora::clear_specs_env();   // tells b70_engine that this pack took --lora
         ranks[0].output_norm = devs[0].upload_f32(out_norm_ti);
         // Wave-13B: TP > 1 shards output.weight rows evenly (rank r: rows [r * v_local, (r + 1) * v_local)), halving
         // rank 0's lm_head VRAM and the lm_head / verify GEMV time. Rows are computed by the same GEMV as the whole
@@ -1527,6 +1891,7 @@ public:
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
         const int kv_blks_loc = kv_dim_loc / 32;
+        const int q_dim_full = cfg.n_heads * cfg.head_dim, kv_dim_full = cfg.n_kv_heads * cfg.head_dim, v_dim_full = H_v * S;
         init_kv_growth();
 #if defined(B70_HAS_L0_BCS_INTEROP)
         int kv_slot = 0;
@@ -1538,6 +1903,8 @@ public:
 
             const TensorInfo& an_ti = gguf.require(pre + "attn_norm.weight");
             const TensorInfo& fn_ti = gguf.require(pre + "post_attention_norm.weight");
+            require_dims(an_ti, cfg.n_embd);
+            require_dims(fn_ti, cfg.n_embd);
 
             if (!is_rec) {
                 const TensorInfo& wq_ti = gguf.require(pre + "attn_q.weight");
@@ -1546,6 +1913,12 @@ public:
                 const TensorInfo& wo_ti = gguf.require(pre + "attn_output.weight");
                 const TensorInfo* qn_ti = gguf.find(pre + "attn_q_norm.weight");
                 const TensorInfo* kn_ti = gguf.find(pre + "attn_k_norm.weight");
+                require_dims(wq_ti, cfg.n_embd, 2 * int64_t(q_dim_full));
+                require_dims(wk_ti, cfg.n_embd, kv_dim_full);
+                require_dims(wv_ti, cfg.n_embd, kv_dim_full);
+                require_dims(wo_ti, q_dim_full, cfg.n_embd);
+                if (qn_ti) require_dims(*qn_ti, cfg.head_dim);
+                if (kn_ti) require_dims(*kn_ti, cfg.head_dim);
 
                 for (int r = 0; r < tp; ++r) {
                     auto& lw = ranks[r].layers[l];
@@ -1600,13 +1973,24 @@ public:
             } else {
                 const TensorInfo& wqkv_ti  = gguf.require(pre + "attn_qkv.weight");
                 const TensorInfo& wga_ti   = gguf.require(pre + "attn_gate.weight");
-                const TensorInfo& wa_ti    = gguf.require(pre + "ssm_alpha.weight");
-                const TensorInfo& wb_ti    = gguf.require(pre + "ssm_beta.weight");
+                const TensorInfo* wba_ti   = fused_beta_alpha(gguf, pre);
+                const TensorInfo* wa_ti    = wba_ti ? nullptr : &gguf.require(pre + "ssm_alpha.weight");
+                const TensorInfo* wb_ti    = wba_ti ? nullptr : &gguf.require(pre + "ssm_beta.weight");
                 const TensorInfo& wout_ti  = gguf.require(pre + "ssm_out.weight");
                 const TensorInfo& conv_ti  = gguf.require(pre + "ssm_conv1d.weight");
                 const TensorInfo& sa_ti    = gguf.require(pre + "ssm_a");
                 const TensorInfo& dt_ti    = gguf.require(pre + "ssm_dt.bias");
                 const TensorInfo& sn_ti    = gguf.require(pre + "ssm_norm.weight");
+                require_dims(wqkv_ti, cfg.n_embd, 2 * int64_t(qk_dim) + v_dim_full);
+                require_dims(wga_ti, cfg.n_embd, v_dim_full);
+                if (!wba_ti) {
+                    require_dims(*wa_ti, cfg.n_embd, H_v);
+                    require_dims(*wb_ti, cfg.n_embd, H_v);
+                }
+                require_dims(wout_ti, v_dim_full, cfg.n_embd);
+                require_dims(sa_ti, H_v);
+                require_dims(dt_ti, H_v);
+                require_dims(sn_ti, S);
 
                 size_t qkv_rb = ggml_row_bytes(wqkv_ti.type, wqkv_ti.ne[0]);
                 for (int r = 0; r < tp; ++r) {
@@ -1616,23 +2000,33 @@ public:
                     lw.attn_norm = devs[r].upload_f32(an_ti);
                     lw.ffn_norm  = devs[r].upload_f32(fn_ti);
                     lw.ssm_conv1d = upload_conv1d(conv_ti, r);
+                    if (wba_ti) {
+                        const auto rows = qwen35_load::beta_alpha_rows(*wba_ti, cfg.n_embd, H_v, tp, r);
+                        const MappedFile* wba_mf_r = (r == tp - 1) ? (wba_ti->file_ptr ? wba_ti->file_ptr : mf_r) : nullptr;
+                        // The last slice alone may release the mapped pages of wba_ti's own shard.
+                        lw.w_ssm_beta  = devs[r].upload_weight_row_slice(*wba_ti, rows.beta,  hv_local, stage, nullptr);
+                        lw.w_ssm_alpha = devs[r].upload_weight_row_slice(*wba_ti, rows.alpha, hv_local, stage, wba_mf_r);
+                    }
 
                     if (tp == 1) {
-                        const bool tail = stackable(wga_ti, v_dim_loc) && stackable(wa_ti, hv_local) && stackable(wb_ti, hv_local);
+                        const bool tail = !wba_ti && stackable(wga_ti, v_dim_loc) && stackable(*wa_ti, hv_local) &&
+                                          stackable(*wb_ti, hv_local);
                         if (tail && stackable(wqkv_ti, conv_dim_loc)) {
                             lw.w_gdn_stacked = upload_gdn_stack(r, {{&wqkv_ti, &lw.wqkv}, {&wga_ti, &lw.wgate_attn},
-                                                                    {&wa_ti, &lw.w_ssm_alpha}, {&wb_ti, &lw.w_ssm_beta}});
+                                                                    {wa_ti, &lw.w_ssm_alpha}, {wb_ti, &lw.w_ssm_beta}});
                             lw.gdn_stack_mode = GdnStackMode::QkvZAlphaBeta;
                         } else if (tail) {
                             lw.wqkv = upload_projection(r, wqkv_ti, mf_r);
-                            lw.w_gdn_stacked = upload_gdn_stack(r, {{&wga_ti, &lw.wgate_attn}, {&wa_ti, &lw.w_ssm_alpha},
-                                                                    {&wb_ti, &lw.w_ssm_beta}});
+                            lw.w_gdn_stacked = upload_gdn_stack(r, {{&wga_ti, &lw.wgate_attn}, {wa_ti, &lw.w_ssm_alpha},
+                                                                    {wb_ti, &lw.w_ssm_beta}});
                             lw.gdn_stack_mode = GdnStackMode::ZAlphaBeta;
                         } else {
                             lw.wqkv        = upload_projection(r, wqkv_ti, mf_r);
                             lw.wgate_attn  = upload_projection(r, wga_ti, mf_r);
-                            lw.w_ssm_alpha = devs[r].upload_weight(wa_ti, stage, mf_r);
-                            lw.w_ssm_beta  = devs[r].upload_weight(wb_ti, stage, mf_r);
+                            if (!wba_ti) {
+                                lw.w_ssm_alpha = devs[r].upload_weight(*wa_ti, stage, mf_r);
+                                lw.w_ssm_beta  = devs[r].upload_weight(*wb_ti, stage, mf_r);
+                            }
                         }
                         lw.ssm_out     = upload_projection(r, wout_ti, mf_r);
                         lw.ssm_a       = devs[r].upload_f32(sa_ti);
@@ -1654,8 +2048,10 @@ public:
                         lw.wqkv = w;
 
                         lw.wgate_attn  = devs[r].upload_weight_row_slice(wga_ti, r * v_dim_loc, v_dim_loc, stage, mf_r);
-                        lw.w_ssm_alpha = devs[r].upload_weight_row_slice(wa_ti,  r * hv_local,  hv_local,  stage, mf_r);
-                        lw.w_ssm_beta  = devs[r].upload_weight_row_slice(wb_ti,  r * hv_local,  hv_local,  stage, mf_r);
+                        if (!wba_ti) {
+                            lw.w_ssm_alpha = devs[r].upload_weight_row_slice(*wa_ti, r * hv_local, hv_local, stage, mf_r);
+                            lw.w_ssm_beta  = devs[r].upload_weight_row_slice(*wb_ti, r * hv_local, hv_local, stage, mf_r);
+                        }
                         lw.ssm_out     = devs[r].upload_weight_col_slice(wout_ti, r * v_dim_loc, v_dim_loc, stage, mf_r);
 
                         lw.ssm_a       = devs[r].upload_f32(sa_ti, r * hv_local, hv_local);
@@ -1680,31 +2076,22 @@ public:
                 const TensorInfo& de_ti  = gguf.require(pre + "ffn_down_exps.weight");
                 // Both the raw and DPAS readers take split pointers directly.
                 // A null up pointer selects [expert][gate; up] in a fused bank.
-                auto check_bank = [&](const TensorInfo& t, int k, int n) {
-                    if (t.n_dims != 3 || t.ne[0] != uint64_t(k) || t.ne[1] != uint64_t(n) ||
-                        t.ne[2] != uint64_t(cfg.expert_count))
-                        throw std::runtime_error("Invalid Qwen35 expert bank dimensions: " + t.name);
-                };
-                if (gu_ti) {
-                    check_bank(*gu_ti, cfg.n_embd, 2 * cfg.expert_ff_len);
-                } else {
-                    check_bank(*ge_ti, cfg.n_embd, cfg.expert_ff_len);
-                    check_bank(*ue_ti, cfg.n_embd, cfg.expert_ff_len);
-                    if (ge_ti->type != ue_ti->type)
-                        throw std::runtime_error("Qwen35 split expert gate and up require the same GGML type");
-                }
-                check_bank(de_ti, cfg.expert_ff_len, cfg.n_embd);
+                if (gu_ti) qwen35_mixed_gu::require_bank(*gu_ti, cfg.n_embd, int64_t(2) * cfg.expert_ff_len, cfg.expert_count);
+                else qwen35_mixed_gu::require_gate_up_pair(*ge_ti, *ue_ti, cfg.n_embd, cfg.expert_ff_len, cfg.expert_count, l);
+                qwen35_mixed_gu::require_bank(de_ti, cfg.expert_ff_len, cfg.n_embd, cfg.expert_count);
+                require_dims(*router_ti, cfg.n_embd, cfg.expert_count);
                 const TensorInfo* gs_ti  = gguf.find(pre + "ffn_gate_shexp.weight");
                 const TensorInfo* us_ti  = gguf.find(pre + "ffn_up_shexp.weight");
                 const TensorInfo* ds_ti  = gguf.find(pre + "ffn_down_shexp.weight");
                 const TensorInfo* gis_ti = gguf.find(pre + "ffn_gate_inp_shexp.weight");
+                if (gis_ti) require_dims(*gis_ti, cfg.n_embd);
                 if ((gs_ti || us_ti || ds_ti) && !(gs_ti && us_ti && ds_ti))
                     throw std::runtime_error("Incomplete Qwen35 shared expert on layer " + std::to_string(l));
                 int shexp_ways = 1, sff_loc = 0;
                 if (gs_ti) {
                     const uint64_t width = gs_ti->ne[1];
                     if (width == 0 || width > std::numeric_limits<int>::max() / 2 ||
-                        gs_ti->n_dims != 2 || us_ti->n_dims != 2 || ds_ti->n_dims != 2 ||
+                        !q35_match_dims(*gs_ti, 2) || !q35_match_dims(*us_ti, 2) || !q35_match_dims(*ds_ti, 2) ||
                         gs_ti->ne[0] != uint64_t(cfg.n_embd) || us_ti->ne[0] != gs_ti->ne[0] ||
                         us_ti->ne[1] != width || ds_ti->ne[0] != width || ds_ti->ne[1] != gs_ti->ne[0] ||
                         gs_ti->ne[0] % ggml_block_elems(gs_ti->type) || us_ti->ne[0] % ggml_block_elems(us_ti->type))
@@ -1768,6 +2155,9 @@ public:
                 const TensorInfo& wg_ti = gguf.require(pre + "ffn_gate.weight");
                 const TensorInfo& wu_ti = gguf.require(pre + "ffn_up.weight");
                 const TensorInfo& wd_ti = gguf.require(pre + "ffn_down.weight");
+                require_dims(wg_ti, cfg.n_embd, int64_t(tp) * ff_local);
+                require_dims(wu_ti, cfg.n_embd, int64_t(tp) * ff_local);
+                require_dims(wd_ti, int64_t(tp) * ff_local, cfg.n_embd);
                 // Wave-13B: [gate; up] stacked into one [2 * ff_local, n_embd] weight -> one GEMV + fused SwiGLU.
                 const bool fuse = fuse_gu_on && wg_ti.type == wu_ti.type && wg_ti.ne[0] == wu_ti.ne[0] &&
                                   wg_ti.ne[1] == wu_ti.ne[1] && wg_ti.ne[1] == static_cast<uint64_t>(cfg.n_ff) &&
@@ -1806,11 +2196,9 @@ public:
             to_planar(0, ranks[0].lm_head);
 
         for (int r = 0; r < tp; ++r) {
-            if (!rp_tmp[static_cast<size_t>(r)]) continue;
-            devs[r].q.wait();
-            sycl::free(rp_tmp[static_cast<size_t>(r)], devs[r].ctx);
-            rp_tmp[static_cast<size_t>(r)] = nullptr;
+            if (rp.tmp[static_cast<size_t>(r)]) devs[r].q.wait();   // a failed queue ends the load
         }
+        rp.release();
         // Rank 0 owns a shard of every shared expert. Fusion is chosen per layer.
         bool any_fused_gu = false, any_fused_shexp_gu = false;
         for (const auto& lw : ranks[0].layers) {
@@ -1820,6 +2208,8 @@ public:
         std::fprintf(stderr, "[Qwen35] Wave-13B trunk: planar=%s (%zu repacked, %zu kept raw) fuse_gu=%s lm_head=%s\n",
                      planar_on ? "on" : "off", n_planar, n_planar_raw, any_fused_gu ? "on" : "off",
                      lm_shard ? "vocab-sharded" : ranks[0].lm_head.type == GGML_Q6_K_P ? "rank 0 planar" : "rank 0");
+
+        choose_dense_dpas_head();
 
         // A drafter attaches after this constructor and lowers the chunk again (attach_mtp_source).
         if (has_moe && tp == 1 && !has_prism && !mtp_)
@@ -1975,6 +2365,7 @@ public:
         allreduce.release_p2p();   // every queue is drained: no reduce still reads a peer mapping
         release_speech();
         if (prof_on_) {
+            prof_prefill_first_.report(stderr);
             prof_prefill_.report(stderr);
             prof_decode_.report(stderr);
         }
@@ -2019,6 +2410,7 @@ public:
             devs[r].q.wait_and_throw();
         }
         hc.on_reset();
+        last_cut_len_ = 0;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         if (paged_kv()) kv_growth_.reset(); // all queues drained above, stable VA survives
 #endif
@@ -2041,6 +2433,55 @@ public:
         return w.N > 128 && dense_kquant_iq4xs_dpas::is_dense_dpas_eligible(w.type, w.ptr, w.N, w.K) &&
                w.n_experts == 1 && w.row_bytes == ggml_row_bytes(w.type, w.K) &&
                w.nbytes == static_cast<size_t>(w.N) * w.row_bytes;
+    }
+
+    bool dense_dpas_shape_ok(uint32_t type, int N, int K) const {
+        return dense_dpas_forced || qwen35_dense_dpas::has_prefill_mt(type, K, N, dense_dpas_prefill_plan);
+    }
+
+    // A projection whose lossless layout is the planar Q6_K_P and whose quality layout is the packed Q6_K.
+    bool switches_planar(const LayerShard& lw, const DenseWeight& w) const {
+        return (&w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar) ||
+               (&w == &lw.w_down_shexp && lw.shexp_down_lossless_planar);
+    }
+
+    // May a quality mode pack this trunk projection? Constant after load, so that packing and unpacking stay symmetric.
+    bool packs_dense_dpas(const LayerShard& lw, const DenseWeight& w) const {
+        auto ok = [&](const DenseWeight& p) {
+            return dense_dpas_shape_ok(p.type == GGML_Q6_K_P ? uint32_t(GGML_Q6_K) : p.type, p.N, p.K);
+        };
+        // launch_dense_pf_team() projects q and k of one type together, and only if both are raw.
+        if ((&w == &lw.wq || &w == &lw.wk) && lw.wq.type == lw.wk.type) return ok(lw.wq) && ok(lw.wk);
+        return ok(w);
+    }
+
+    static std::array<DenseWeight*, 17> trunk_projections(LayerShard& lw) {
+        return {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.wqkv, &lw.wgate_attn,
+                &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgu,
+                &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
+                &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp};
+    }
+
+    // The raw trunk was measured with a raw head (B70_QWEN35_DENSE_DPAS=0), the packed trunk with a packed one. Auto keeps
+    // to those pairs: one raw projection makes the head raw.
+    void choose_dense_dpas_head() {
+        if (!trunk_dense_dpas_enabled) return;
+        size_t kept = 0, skipped = 0;
+        for (auto& rk : ranks) {
+            for (auto& lw : rk.layers) {
+                for (const auto* w : trunk_projections(lw)) {
+                    DevWeight raw = *w;
+                    if (switches_planar(lw, *w)) raw.type = GGML_Q6_K;
+                    if (!is_dense_dpas_eligible(raw)) continue;
+                    ++(!lw.in_gdn_stack(w) && packs_dense_dpas(lw, *w) ? kept : skipped);
+                }
+            }
+        }
+        lm_head_dense_dpas = dense_dpas_forced || skipped == 0;
+        if (kept + skipped)
+            std::fprintf(stderr, "[Qwen35] dense DPAS (%s): %zu trunk projections kept, %zu skipped (raw: no multi-panel "
+                                 "prefill), lm_head %s\n",
+                         dense_dpas_forced ? "forced" : "auto", kept, skipped, lm_head_dense_dpas ? "kept" : "raw");
     }
 
     static void set_dense_layout(sycl::queue& q, DenseWeight& w, bool pack) {
@@ -2107,6 +2548,10 @@ public:
         else if (!dense_dpas_valid) throw std::runtime_error("Interrupted weight conversion; reload Qwen35");
     }
 
+    static bool mixed_gate_up(const LayerShard& lw) noexcept {
+        return lw.is_moe && qwen35_mixed_gu::is_mixed(lw.fused_moe_gu, lw.w_gate_exps.type, lw.w_up_exps.type);
+    }
+
     MoeLayout eligible_moe_layout(int r, const LayerShard& lw) const {
         using Storage = kquant_moe_dpas::KquantMoeStorage;
         const int ff = cfg.expert_ff_len, e = cfg.n_embd, top = cfg.expert_used_count;
@@ -2119,6 +2564,7 @@ public:
         const auto& gate = lw.w_gate_exps;
         const auto& down = lw.w_down_exps;
         const float* dst = tp == 1 ? rk.d_x : rk.d_partial;
+        if (mixed_gate_up(lw)) return {};   // every packed reader takes one gate/up type
         if (!lw.fused_moe_gu && !iq3_moe_dpas::aligned16(lw.w_up_exps.ptr)) return {};
         if (kquant_moe_dpas_enabled && kquant_moe_dpas::can_launch_kquant_moe_dpas_m8(
                 q, gate.type, down.type, 1, top, e, ff, e, lo, hi, gate.ptr, down.ptr, rk.d_norm, dst))
@@ -2216,7 +2662,7 @@ public:
                 };
                 // A tied output head aliases the raw embedding lookup table. A planar one has no XMX form: it stays as loaded.
                 static_assert(dense_kquant_iq4xs_dpas::block_bytes(GGML_Q6_K_P) == 0, "is_dense_dpas_eligible skips Q6_K_P");
-                if (dense_dpas_enabled && rk.lm_head.ptr != rk.tok_embd.ptr) set_dense_layout(q, rk.lm_head, pack);
+                if (dense_dpas_enabled && rk.lm_head.ptr != rk.tok_embd.ptr) set_dense_layout(q, rk.lm_head, pack && lm_head_dense_dpas);
                 rk.uses_quality_dpas = uses_dpas(rk.lm_head);
                 for (auto& lw : rk.layers) {
                     if (use_moe) {
@@ -2229,19 +2675,16 @@ public:
                             rk.uses_quality_dpas |= lw.moe_layout.down != MoeReader::Raw;
                         }
                     }
+                    // Mixed gate/up experts: Lossless sums down in FP32 (launch_routed_ffn), and hc_key() has to know.
+                    rk.uses_quality_dpas |= pack && mixed_gate_up(lw);
                     // Routed expert banks are indexed by the MoE kernel. Only
                     // the router and the shared expert use dense GEMM.
-                    for (auto* w : {&lw.wq, &lw.wk, &lw.wv, &lw.wo, &lw.wqkv, &lw.wgate_attn,
-                                    &lw.w_ssm_alpha, &lw.w_ssm_beta, &lw.ssm_out, &lw.wgu,
-                                    &lw.wgate, &lw.wup, &lw.wdown, &lw.w_router,
-                                    &lw.w_gate_shexp, &lw.w_up_shexp, &lw.w_down_shexp}) {
+                    for (auto* w : trunk_projections(lw)) {
                         if (!w->ptr) continue;
                         if (trunk_dense_dpas_enabled && !lw.in_gdn_stack(w)) {
-                            if ((w == &lw.wo && q8p_dpas_enabled && lw.wo_lossless_planar) ||
-                                (w == &lw.w_down_shexp && lw.shexp_down_lossless_planar))
-                                staged |= set_planar_wo_layout(q, rk, *w, pack);
-                            else
-                                set_dense_layout(q, *w, pack);
+                            const bool dpas = pack && packs_dense_dpas(lw, *w);
+                            if (switches_planar(lw, *w)) staged |= set_planar_wo_layout(q, rk, *w, dpas);
+                            else set_dense_layout(q, *w, dpas);
                         }
                         rk.uses_quality_dpas |= uses_dpas(*w);
                     }
@@ -2264,6 +2707,8 @@ public:
         if (cur_pos != 0 || mode < 0 || mode > 2 || (q8_kv && mode == int(QualityMode::Lossless))) return false;
         set_weight_quality_layout(static_cast<QualityMode>(mode));
         quality_mode = static_cast<QualityMode>(mode);
+        hc.last_prompt_snapshot_len = 0;
+        last_cut_len_ = 0;
         return true;
     }
 
@@ -2273,7 +2718,15 @@ public:
     // GDN layer's conv1d window (conv_dim_loc x 3) and SSM state matrix (hv_local x S x S). GDN state is only
     // valid at exactly pos, which the shared full-prefix match guarantees.
     hc_glue::GraphHostCache hc;
-    void set_serve_mode(bool serve) override { hc.serve_mode = serve; hc.init("Qwen35", 1); }
+    // Snapshot before the think tail of the generation prompt (qwen35_host_cache_policy.hpp).
+    qwen35_hc::ThinkTailTokens think_tail_tokens_{};
+    size_t last_cut_len_ = 0;   // the cut of the current request, protected from its own later saves; 0: none
+    void set_serve_mode(bool serve) override {
+        warmup_prefill_kernels();   // the engine's last call of a load: attachments and the --mode weight layout are final
+        hc.serve_mode = serve;
+        hc.init("Qwen35", 1);
+        last_cut_len_ = 0;
+    }
     bool supports_host_prefill() const override {
         return hc.active(1) || vision_ || minicpmo_vision_ || minicpmo_audio_;
     }
@@ -2286,6 +2739,7 @@ public:
         last_hidden_valid_ = last_logits_valid_ = false;   // a full host-cache hit evaluates no row
         require_valid_weight_layout();
         set_last_prefill_cancelled(false);
+        last_cut_len_ = 0;
         if (!tokens || n == 0) { hc.last = {}; return -1; }
         if (n > static_cast<size_t>(max_ctx - cur_pos))
             throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
@@ -2308,9 +2762,10 @@ public:
         const int chunk_cap = max_prefill_chunk();
         // Host-cache prefixes hold K/V of 1D positions only: Canvas M-RoPE neither restores nor saves one.
         // With a Talker loaded, restored rows would carry no hidden states either.
-        if (!has_picture && !canvas_mrope_on_ && !tts_) return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_cap);
+        if (!has_picture && !canvas_mrope_on_ && !tts_) return qwen35_prefill(tokens, n, max_chunk, chunk_cap);
 
         hc.invalidate();
+        last_cut_len_ = 0;
         const size_t chunk_size = std::clamp(max_chunk, 1, chunk_cap);
         int32_t next_tok = -1;
         size_t off = 0;
@@ -2329,7 +2784,13 @@ public:
     }
     void finish_request() override {
         // With a Talker the serve loop never restores a prefix (its rows would have no hidden states): save none either.
-        if (!last_prefill_had_picture_ && !canvas_mrope_on_ && !tts_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (!last_prefill_had_picture_ && !canvas_mrope_on_ && !tts_ && hc.active(1)) {
+            const size_t prot = last_cut_len_ ? last_cut_len_ : hc.last_prompt_snapshot_len;
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (hc_glue::save_snapshot(*this, /*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(cur_pos, finish_keep_ms, prot);
+        }
         if (spec_stats_ && mtp_ && mtp_req_steps_ > 0) {
             std::fprintf(stderr, "[Qwen35 MTP] request: steps=%lld drafted=%lld accepted=%lld (%.2f%%) tok/step=%.3f\n",
                          mtp_req_steps_, mtp_req_drafted_, mtp_req_accepted_,
@@ -2590,6 +3051,22 @@ public:
         const auto layout = lw.moe_layout;
         ProfAccum* const prof = leaf_prof(r);
         ProfLeaves leaf{q, prof, {}};
+        if (mixed_gate_up(lw)) {
+            if (layout.gu != MoeReader::Raw || layout.down != MoeReader::Raw)
+                throw std::logic_error("Qwen35 mixed MoE gate/up cannot use a packed reader");
+            // The stagewise tail of launch_moe_ffn(), with FP32 down sums where the arithmetic must not change with M.
+            GemvPlan plan = kernel_plan::gemv_runtime_plan();
+            // launch_moe_down_reduce() tries the Q5_K / Q6_K ESIMD kernel for M <= 8 before it looks at exact_fp32, and that
+            // kernel sums in another order.
+            if (quality_mode == QualityMode::Lossless) plan.gguf_fast_esimd = false;
+            const bool exact_fp32 = quality_mode == QualityMode::Lossless || plan.verify || dn.type == GGML_IQ1_S;
+            leaf.next("moe_gu");
+            qwen35_mixed_gu::launch_gate_up(q, gu, lw.w_up_exps, rk.d_norm, rk.d_exp_ids, rk.d_moe_act, M, top, ff, e, lo, hi);
+            leaf.next("moe_down");
+            launch_moe_down_reduce(q, dn.type, dn.ptr, rk.d_moe_act, rk.d_exp_ids, rk.d_exp_wts, dst,
+                                   M, top, e, ff, residual, lo, hi, !exact_fp32, plan, exact_fp32);
+            return;
+        }
         if (layout.down == MoeReader::Raw) {
             leaf.next("moe_gu_down");   // one launcher without events, and some formats run one fused kernel
             if (launch_moe_expert_major(q, rk, lw, dst, M, lo, hi, residual)) return;
@@ -2732,6 +3209,7 @@ public:
             for (const auto& span : spans) require_row_mode(span.key, span.is_audio);
             if (canvas_mrope_on_) {
                 hc.invalidate();
+                last_cut_len_ = 0;
                 canvas_commit.next = canvas_planner_;
                 size_t next_span = 0;
                 auto row_at = [&](int m) -> MiniCpmOCanvasRows::Row {
@@ -2776,6 +3254,7 @@ public:
                 if (!spans.empty()) {
                     last_prefill_had_picture_ = true;
                     hc.invalidate();
+                    last_cut_len_ = 0;
                     for (int r = 0; r < tp; ++r) write_registered_picture_rows(r, spans);
                 }
                 if (rope3d) {
@@ -2810,11 +3289,14 @@ public:
             invalidate_rotation(rk);
             if (!norm_ready) launch_rmsnorm(q, rk.d_x, lw.attn_norm, rk.d_norm, M, cfg.n_embd, cfg.rms_eps);
 
+            const auto& ad = lw.lora_ids;
             if (!lw.is_recurrent) {
-                if (!launch_ptq1_attention_336(q, rk, lw, M, nullptr)) {
+                // The grouped PTQ1 launch writes the split q and its gate: an adapter on attn_q needs the row before the split.
+                if (ad.q >= 0 || !launch_ptq1_attention_336(q, rk, lw, M, nullptr)) {
                     const bool qk_team = launch_dense_pf_team(q, split, {{lw.wq, rk.d_qfull, 2 * q_dim_loc}, {lw.wk, rk.d_k, kv_dim_loc}},
                                                               rk.d_norm, cfg.n_embd, M, false, /*need_sx=*/true);
                     if (!qk_team) launch_prism_gemm(q, rk, lw.wq, rk.d_norm, rk.d_qfull, 2 * q_dim_loc, cfg.n_embd, M);
+                    add_lora(q, ad.q, rk.d_norm, rk.d_qfull, M);
                     launch_split_q_gate(q, rk.d_qfull, rk.d_q, rk.d_qgate, M, h_local, cfg.head_dim);
                     if (!qk_team) {
                         launch_prism_gemm(q, rk, lw.wk, rk.d_norm, rk.d_k, kv_dim_loc, cfg.n_embd, M, nullptr, false, false,
@@ -2827,6 +3309,8 @@ public:
                                           !qk_team && can_reuse_xmx_split(lw.wk, kv_dim_loc, lw.wv, kv_dim_loc, cfg.n_embd, M));
                     split.clear();
                 }
+                add_lora(q, ad.k, rk.d_norm, rk.d_k, M);
+                add_lora(q, ad.v, rk.d_norm, rk.d_v, M);
 
                 if (lw.q_norm) launch_head_rmsnorm(q, rk.d_q, lw.q_norm, M, h_local,  cfg.head_dim, cfg.rms_eps);
                 if (lw.k_norm) launch_head_rmsnorm(q, rk.d_k, lw.k_norm, M, kv_local, cfg.head_dim, cfg.rms_eps);
@@ -2862,6 +3346,7 @@ public:
                 if (launch_dense_pf_team(q, split, {{lw.wo, rk.d_x, cfg.n_embd}}, rk.d_attn, q_dim_loc, M, /*add_to_y=*/true)) {}
                 else if (tp == 1) launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_x,       cfg.n_embd, q_dim_loc, M, nullptr, true);
                 else              launch_prism_gemm(q, rk, lw.wo, rk.d_attn, rk.d_partial, cfg.n_embd, q_dim_loc, M, nullptr, false);
+                add_lora(q, ad.out, rk.d_attn, rk.d_x, M);   // behind base + residual: d_attn is still the input
             } else {
                 float* qkv_rows  = dc_gdn ? lw.rp_qkv  : rk.d_qkv;
                 float* z_rows = rk.d_z;
@@ -2897,6 +3382,18 @@ public:
                     launch_prism_gemm(q, rk, lw.wgate_attn,  rk.d_norm, rk.d_z,         v_dim_loc,    cfg.n_embd, M, nullptr, false, false,
                                       can_reuse_xmx_split(lw.wqkv, conv_dim_loc, lw.wgate_attn, v_dim_loc, cfg.n_embd, M));
                 }
+                // Before conv1d and the gated norm. A stacked row is [qkv;] z; alpha; beta with N floats per row. Without a
+                // stack or a team, run_gdn() projects alpha and beta and adds their deltas.
+                const int row_n = stacked ? lw.w_gdn_stacked.N : 0;
+                add_lora(q, ad.qkv, rk.d_norm, qkv_rows, M, lw.gdn_stack_mode == GdnStackMode::QkvZAlphaBeta ? row_n : 0);
+                add_lora(q, ad.z, rk.d_norm, z_rows, M, row_n);
+                if (stacked) {
+                    add_lora(q, ad.alpha, rk.d_norm, z_rows, M, row_n, v_dim_loc);
+                    add_lora(q, ad.beta, rk.d_norm, z_rows, M, row_n, v_dim_loc + hv_local);
+                } else if (team) {
+                    add_lora(q, ad.alpha, rk.d_norm, rk.d_alpha_raw, M);
+                    add_lora(q, ad.beta, rk.d_norm, rk.d_beta_raw, M);
+                }
                 leaf.end();
                 if (stacked) run_gdn(r, lw, qkv_rows, M, GdnPass::Forward, true, z_rows, z_rows + v_dim_loc,
                                      z_rows + v_dim_loc + hv_local);
@@ -2906,6 +3403,7 @@ public:
                 if (launch_dense_pf_team(q, split, {{lw.ssm_out, rk.d_x, cfg.n_embd}}, rk.d_gdn_norm, v_dim_loc, M, /*add_to_y=*/true)) {}
                 else if (tp == 1) launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_x,       cfg.n_embd, v_dim_loc, M, nullptr, true, true);
                 else              launch_prism_gemm(q, rk, lw.ssm_out, rk.d_gdn_norm, rk.d_partial, cfg.n_embd, v_dim_loc, M, nullptr, false, true);
+                add_lora(q, ad.out, rk.d_gdn_norm, rk.d_x, M);
             }
         };
 
@@ -2958,18 +3456,25 @@ public:
                 }
             } else if (lw.fused_gu) {
                 launch_dense_gemm(q, lw.wgu, rk.d_norm, rk.d_gate, 2 * ff_local, cfg.n_embd, M);
+                // One weight, but SwiGLU is its own launch: the deltas go into the two halves of the [gate; up] rows.
+                add_lora(q, lw.lora_ids.gate, rk.d_norm, rk.d_gate, M, 2 * ff_local);
+                add_lora(q, lw.lora_ids.up, rk.d_norm, rk.d_gate, M, 2 * ff_local, ff_local);
                 launch_swiglu(q, rk.d_gate, nullptr, rk.d_act, M, ff_local, /*fused_gate_up=*/true);
                 if (tp == 1) launch_dense_gemm(q, lw.wdown, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
                 else         launch_dense_gemm(q, lw.wdown, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             } else {
-                if (!launch_ptq1_gate_up_swiglu(q, rk, lw, M)) {
+                // The PTQ1 pair applies SwiGLU inside its kernel: an adapter on either projection needs the separate launches.
+                if (lw.lora_ids.gate >= 0 || lw.lora_ids.up >= 0 || !launch_ptq1_gate_up_swiglu(q, rk, lw, M)) {
                     launch_prism_gemm(q, rk, lw.wgate, rk.d_norm, rk.d_gate, ff_local, cfg.n_embd, M);
                     launch_prism_gemm(q, rk, lw.wup,   rk.d_norm, rk.d_up,   ff_local, cfg.n_embd, M);
+                    add_lora(q, lw.lora_ids.gate, rk.d_norm, rk.d_gate, M);
+                    add_lora(q, lw.lora_ids.up, rk.d_norm, rk.d_up, M);
                     launch_swiglu(q, rk.d_gate, rk.d_up, rk.d_act, M, ff_local, false);
                 }
                 if (tp == 1) launch_prism_gemm(q, rk, lw.wdown, rk.d_act, rk.d_x,       cfg.n_embd, ff_local, M, nullptr, true);
                 else         launch_prism_gemm(q, rk, lw.wdown, rk.d_act, rk.d_partial, cfg.n_embd, ff_local, M, nullptr, false);
             }
+            if (!lw.is_moe) add_lora(q, lw.lora_ids.down, rk.d_act, rk.d_x, M);
         };
 
         // Rank r's side of one TP collective: d_x += sum over ranks of d_partial, every element summed in the same
@@ -3117,7 +3622,7 @@ public:
             }
         } else if (has_moe) {
             const auto& gate = src.require(pre + "ffn_gate.weight");
-            if (gate.n_dims != 2 || !gate.ne[1] || gate.ne[1] > std::numeric_limits<int>::max() / 2)
+            if (!q35_match_dims(gate, 2) || !gate.ne[1] || gate.ne[1] > std::numeric_limits<int>::max() / 2)
                 throw std::invalid_argument("Qwen35 MTP: invalid dense nextn gate shape");
             ti.n_ff = static_cast<int>(gate.ne[1]);
         }
@@ -3915,6 +4420,7 @@ public:
             throw std::logic_error("Qwen35: recurrent snapshot size changed");
         last_hidden_valid_ = last_logits_valid_ = mtp_h_valid_ = false;
         hc.invalidate();   // its token history no longer matches the sequence
+        last_cut_len_ = 0;
         auto& rk = ranks[0];
         if (snapshot.d_state) {
             copy_recurrent_state_dev(snapshot.d_state, /*to_device=*/true, /*zero_qk_arrive=*/true);
@@ -3964,16 +4470,138 @@ public:
             canvas_planner_.reset(cur_pos);
         }
         hc.invalidate();   // rows of both position schemes must never share one cached prefix
+        last_cut_len_ = 0;
         canvas_mrope_on_ = enable;
     }
     bool canvas_mrope_enabled() const override { return canvas_mrope_on_; }
     int canvas_stream_pos() const override { return canvas_mrope_on_ ? canvas_planner_.stream_pos() : cur_pos; }
 
 private:
+    // hc_glue::prefill plus one snapshot at the cut before the think tail, which the next turn's prompt still contains.
+    // Only for prefill_tokens(), which has already checked the prompt and cleared the per-request state.
+    int32_t qwen35_prefill(const int32_t* tokens, size_t n, int max_chunk, int chunk_cap) {
+        last_cut_len_ = 0;
+        const int cur = current_pos();
+        const size_t prev_prompt_len = (cur == 0) ? 0 : hc.last_prompt_snapshot_len;
+        // Clears both lengths on a cancel or an exception, so finish_request() never protects a stale cut or prompt.
+        struct CutGuard {
+            size_t& cut;
+            size_t& prompt;
+            size_t prompt_len = 0;
+            bool commit = false;
+            ~CutGuard() {
+                if (!commit) cut = 0;
+                prompt = commit ? prompt_len : 0;
+            }
+        } cut_guard{last_cut_len_, hc.last_prompt_snapshot_len};
+        const int eff_chunk = std::max(1, std::min(max_chunk, chunk_cap));
+        // Note: splitting at derived_cut changes final-chunk M on cold prefill in Lossless mode (same chunk-geometry
+        // trade-off as warm restores and Wave #817 lfm3_graph.hpp). Under pure-FP32 (M-dependent accelerators off),
+        // split vs unsplit is bit-exact; live Lossless f16 4K verified exact token parity across 4/4 turns.
+        const size_t derived_cut =
+            (hc.active(1) && cur == 0)
+                ? qwen35_hc::derive_think_cut(tokens, n, think_tail_tokens_, hc.cache.min_tokens()) : 0;
+        size_t restored = 0;
+        int32_t next_tok = -1;
+        // A cached greedy next_tok cannot stand in for a sampled or constrained pick: recompute the last row.
+        const bool sampling = sampling_active() || json_active();
+        const size_t lookup_n = sampling ? n - 1 : n;
+        if (hc.active(1) && cur == 0 && lookup_n > 0) {
+            if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(hc_key(), tokens, lookup_n, /*touch=*/true,
+                                                                         /*allow_exact_without_next=*/sampling)) {
+                const double t0 = now_s();
+                try {
+                    hc_glue::restore_snapshot(*this, *hit);
+                } catch (...) {
+                    try { reset(); } catch (...) {}
+                    throw;
+                }
+                hc.last.restore_ms = (now_s() - t0) * 1e3;
+                restored = hit->tokens.size();
+                if (restored == n) {
+                    if (cancel_requested()) {
+                        set_last_prefill_cancelled(true);
+                        hc.last.restored = restored;
+                        hc.last.evaluated = 0;
+                        return -1;
+                    }
+                    next_tok = hit->next_tok;
+                }
+            }
+        }
+        // Protect the cut only while its entry is still saved: an evicted one falls back to last_prompt_snapshot_len.
+        if (derived_cut > 0) {
+            if (restored == derived_cut) {
+                last_cut_len_ = derived_cut;
+            } else if (restored > derived_cut) {
+                const HostCacheEntry* cut_hit = hc.cache.find_longest_prefix(
+                    hc_key(), tokens, derived_cut, /*touch=*/true, /*allow_exact_without_next=*/true);
+                if (cut_hit && cut_hit->tokens.size() == derived_cut) last_cut_len_ = derived_cut;
+            }
+        }
+        cut_guard.prompt_len = (cur == 0) ? restored : prev_prompt_len;
+        if (restored < n) {
+            struct FutureGuard {
+                Qwen35Graph& g;
+                ~FutureGuard() { g.set_prefill_future_tokens(0); }
+            } guard{*this};
+            const size_t cut = (derived_cut > restored) ? derived_cut : 0;   // 0 too when restored from the cut itself
+            size_t off = restored;
+            bool cancelled = false;
+            while (off < n && !(cancelled = cancel_requested())) {
+                const size_t step = qwen35_hc::next_prefill_chunk_len(off, n, static_cast<size_t>(eff_chunk), cut);
+                const bool is_last = (off + step == n);
+                const size_t rem = n - (off + step);
+                set_prefill_future_tokens(rem > static_cast<size_t>(std::numeric_limits<int>::max())
+                                              ? std::numeric_limits<int>::max() : static_cast<int>(rem));
+                next_tok = forward_chunk(tokens + off, static_cast<int>(step), is_last);
+                off += step;
+                if (cut > 0 && off == cut && hc.active(1) && !cancel_requested() &&
+                    static_cast<size_t>(current_pos()) == cut) {
+                    const double t0 = now_s();
+                    bool cut_already = false;
+                    const bool cut_saved =
+                        hc_glue::save_snapshot(*this, /*next_tok=*/-1, /*protected_prefix_len=*/0, &cut_already);
+                    if (cut_saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                    if (cut_saved || cut_already) {
+                        last_cut_len_ = derived_cut;
+                        cut_guard.prompt_len = derived_cut;
+                    }
+                }
+            }
+            if (cancelled || cancel_requested()) {   // the second poll: an X during the last chunk
+                // Rows [0, current_pos()) stay live on the device. No snapshot: its D2H copy would delay the reply.
+                set_last_prefill_cancelled(true);
+                hc.last.restored = restored;
+                hc.last.evaluated = off - restored;
+                return -1;
+            }
+            // A sampled or constrained pick is never stored (next_tok = -1), as in hc_glue::prefill.
+            if (hc.active(1) && static_cast<size_t>(current_pos()) == static_cast<size_t>(cur) + n) {
+                const double t0 = now_s();
+                bool already_present = false;
+                const bool saved =
+                    hc_glue::save_snapshot(*this, sampling ? -1 : next_tok, last_cut_len_, &already_present);
+                if (saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                if (saved || already_present) cut_guard.prompt_len = static_cast<size_t>(current_pos());
+            }
+        }
+        if (cancel_requested()) {
+            set_last_prefill_cancelled(true);
+            hc.last.restored = restored;
+            hc.last.evaluated = n - restored;
+            return -1;
+        }
+        hc.last.restored = restored;
+        hc.last.evaluated = n - restored;
+        cut_guard.commit = true;
+        return next_tok;
+    }
+
     void require_speech_target(const char* flag) const {
-        if (tp != 1 || mtp_ || (cfg.arch != "qwen35" && cfg.arch != "qwen35moe"))
+        if (tp != 1 || mtp_ || !is_qwen35_family_arch(cfg.arch))
             throw std::invalid_argument(std::string("Qwen35Graph: ") + flag +
-                                        " needs a qwen35 / qwen35moe model on one card without a drafter");
+                                        " needs a qwen35 / qwen35moe family model on one card without a drafter");
         if (!devs[0].q.is_in_order())
             throw std::invalid_argument(std::string("Qwen35Graph: ") + flag + " requires an in-order queue");
     }
@@ -4677,7 +5305,10 @@ private:
     // (fused kernel, or conv1d + L2 norm + gdn_step), gdn_norm (unfused), gdn_out. Together: the former gdn_step row.
     // MoE FFN halves: moe_router (input norm + router), moe_route, moe_gu + moe_down (packed banks) or moe_gu_down (raw
     // banks), moe_shexp_gu, moe_shexp_down, moe_shexp_gate. Together: the former ffn row of these layers.
+    // The first M > 1 forward after the load has its own bucket: whatever is still cold stays out of the averages.
     const bool prof_on_ = b70_prof_enabled();
+    ProfAccum prof_prefill_first_{"qwen35_prefill_first", prof_on_};
+    bool prof_prefill_first_done_ = false;   // set once such a step was collected; one that threw does not count
     ProfAccum prof_prefill_{"qwen35_prefill", prof_on_};
     ProfAccum prof_decode_{"qwen35_decode", prof_on_};
     ProfAccum* active_prof_ = nullptr;   // set for one forward / MTP step; run_trunk and the MTP calls read it
@@ -4689,7 +5320,8 @@ private:
         int uncaught = 0;
         ProfStep(Qwen35Graph* gg, ProfAccum& a, int toks) : g(gg), tokens(toks) {
             if (!a.on || gg->active_prof_) return;   // a nested forward (MTP fallback) joins the outer step
-            acc = &a;
+            if (gg->prefill_warmup_active_) return;  // the load-time warmup is in no bucket
+            acc = &a == &gg->prof_prefill_ && !gg->prof_prefill_first_done_ ? &gg->prof_prefill_first_ : &a;
             gg->active_prof_ = acc;
             uncaught = std::uncaught_exceptions();
             t0 = std::chrono::steady_clock::now();
@@ -4705,6 +5337,7 @@ private:
                 for (auto& d : g->devs) d.q.wait();
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 acc->collect(ms, tokens);
+                if (acc == &g->prof_prefill_first_) g->prof_prefill_first_done_ = true;
             } catch (...) {
                 acc->pending.clear();
             }
@@ -4724,6 +5357,53 @@ private:
     };
     // ProfAccum is single-threaded: only rank 0's worker records.
     ProfAccum* leaf_prof(int r) const noexcept { return r == 0 ? active_prof_ : nullptr; }
+
+    // ---- Load-time prefill warmup (B70_PREFILL_WARMUP, default on).
+    // The Level Zero runtime loads the device code when a kernel is launched for the first time, whatever its row count,
+    // and the launchers choose their kernels by row count. So the rows only have to select the kernels of a long prompt.
+    // The last row thresholds on this graph's paths:
+    //   M > 32   launch_gemm leaves the SIMT and K-split wide-batch kernels (B70_SIMD_WIDE_MAX) for the prefill XMX ones
+    //   M >= 32  GDN XMX, GqaFlashAttn256, the dense prefill teams, the expert-major MoE
+    //   M >= 64  raw IQ XMX GEMMs;  M > 64  grouped small-M MoE with an exact FP32 (IQ1_S) bank
+    //   M >= 128 MoeRoute256EsimdKernel, the router of a 256-expert model
+    // Not covered: GdnXmxChunkPrepGrouped2Kernel (M >= 384), which has the kernel properties of the ordinary chunk prep
+    // that runs here, and the growth of the scratch pools to a larger chunk.
+    static constexpr int PREFILL_WARMUP_ROWS = 128;
+    bool prefill_warmup_done_ = false, prefill_warmup_active_ = false;
+
+    // Not in the constructor: the drafter and the encoders attach after it, and it always leaves the Lossless layout.
+    void warmup_prefill_kernels() {
+        if (std::exchange(prefill_warmup_done_, true) || !b70::env_flag("B70_PREFILL_WARMUP", true)) return;
+        const int rows = std::min({PREFILL_WARMUP_ROWS, max_ctx, max_prefill_chunk()});
+        // Only on a fresh graph: reset() below must not end a sequence, and no sampler or tap may see these rows.
+        if (rows < 2 || cur_pos != 0 || hidden_sink_ || logits_selection_active()) return;
+        // Fail loudly on a broken layout or pre-existing async load error instead of catching it as a warmup warning.
+        require_valid_weight_layout();
+        for (auto& d : devs) d.q.wait_and_throw();
+        const int32_t id = cfg.bos_id >= 0 && cfg.bos_id < cfg.vocab_size ? cfg.bos_id : 0;
+        const std::vector<int32_t> tokens(static_cast<size_t>(rows), id);
+        const double t0 = now_s();
+        bool ok = false;
+        prefill_warmup_active_ = true;
+        try {
+            (void)forward_chunk(tokens.data(), rows, true);
+            for (auto& d : devs) d.q.wait_and_throw();
+            ok = true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[Qwen35] WARN: prefill warmup failed (%s); the first prompt will be slower\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[Qwen35] WARN: prefill warmup failed; the first prompt will be slower\n");
+        }
+        prefill_warmup_active_ = false;
+        if (!ok)   // drain every card and take its late errors here, so that reset() sees only its own
+            for (auto& d : devs) { try { d.q.wait_and_throw(); } catch (...) {} }
+        // Position 0, zero GDN state, P2P phase 0, no mapped VMM pages, fresh drafter and host cache history; it waits for
+        // every queue. Outside the try: if it throws, the state is unknown and the load has to fail.
+        reset();
+        if (ok)
+            std::fprintf(stderr, "[Qwen35] prefill warmup: %d rows, %.1f ms (B70_PREFILL_WARMUP=0 disables)\n", rows,
+                         (now_s() - t0) * 1e3);
+    }
 
     enum class GdnPass { Forward, Verify, Replay };
 
@@ -4751,7 +5431,9 @@ private:
         const float* z_in     = alpha_beta_ready ? z_ptr     : rk.d_z;
         const float* alpha_in = alpha_beta_ready ? alpha_ptr : rk.d_alpha_raw;
         const float* beta_in  = alpha_beta_ready ? beta_ptr  : rk.d_beta_raw;
-        const bool project = fused && !replay && !alpha_beta_ready && !prism_active &&
+        // An adapter on alpha or beta needs their rows in memory, so the fused kernel must not project them itself.
+        const bool lora_ab = lw.lora_ids.alpha >= 0 || lw.lora_ids.beta >= 0;
+        const bool project = fused && !replay && !alpha_beta_ready && !prism_active && !lora_ab &&
             !lw.w_ssm_alpha.dense_dpas_repacked && !lw.w_ssm_beta.dense_dpas_repacked &&
             qwen35_gdn::can_project(lw.w_ssm_alpha.type, lw.w_ssm_beta.type, hv_local, cfg.n_embd);
         float* g_rows    = pass == GdnPass::Forward ? rk.d_g    : lw.rp_g;
@@ -4762,6 +5444,8 @@ private:
             if (!alpha_beta_ready) {
                 launch_prism_gemm(q, rk, lw.w_ssm_alpha, rk.d_norm, rk.d_alpha_raw, hv_local, cfg.n_embd, M);
                 launch_prism_gemm(q, rk, lw.w_ssm_beta, rk.d_norm, rk.d_beta_raw, hv_local, cfg.n_embd, M);
+                add_lora(q, lw.lora_ids.alpha, rk.d_norm, rk.d_alpha_raw, M);
+                add_lora(q, lw.lora_ids.beta, rk.d_norm, rk.d_beta_raw, M);
             }
             if (!fused)
                 launch_gdn_beta_g(q, alpha_in, beta_in, lw.ssm_dt_bias, lw.ssm_a, beta_rows, g_rows, M, hv_local);

@@ -83,8 +83,8 @@ jobs:
           python3 -B -m unittest -v arcane/serve/test_realtime_native_omni_without_voice_server.py
           python3 -B -m unittest -v arcane/serve/test_host_cache_ram_budget_804_cpu.py
           python3 -B -m unittest -v arcane/serve/test_inkling_tool_call_replay_816_cpu.py
-      - name: Test DeepSeek-V4.1 radix prefix cache v2.12 and LFM3 host-cache think-tail (#817) CPU oracles
-        timeout-minutes: 2
+      - name: Test DeepSeek-V4.1 radix prefix cache v2.12, LFM3 think-tail (#817), host-cache protection (#811) and Inkling same-slot (#819) CPU oracles
+        timeout-minutes: 3
         run: |
           g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_dsv41_radix_prefix_cache_v212_cpu.cpp -o /tmp/test_dsv41_radix_v212
           /tmp/test_dsv41_radix_v212
@@ -92,6 +92,30 @@ jobs:
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -I arcane/include arcane/tests/test_lfm3_host_cache_think_tail_oracle_cpu.cpp -o /tmp/test_lfm3_hc_817
           /tmp/test_lfm3_hc_817
           rm -f /tmp/test_lfm3_hc_817
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I arcane/include arcane/tests/test_lfm3_host_cache_think_tail_cpu.cpp -o /tmp/test_lfm3_hc_817_full
+          /tmp/test_lfm3_hc_817_full
+          rm -f /tmp/test_lfm3_hc_817_full
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -I arcane/include arcane/tests/test_lfm3_host_cache_think_tail_cpu.cpp -o /tmp/test_lfm3_hc_817_asan
+          /tmp/test_lfm3_hc_817_asan
+          rm -f /tmp/test_lfm3_hc_817_asan
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -I arcane/include/runtime arcane/tests/test_host_cache_self_eviction_cpu.cpp -o /tmp/test_hc_811_oracle
+          /tmp/test_hc_811_oracle
+          rm -f /tmp/test_hc_811_oracle
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -I arcane/include/runtime arcane/tests/test_host_cache_self_eviction_cpu.cpp -o /tmp/test_hc_811_oracle_asan
+          /tmp/test_hc_811_oracle_asan
+          rm -f /tmp/test_hc_811_oracle_asan
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror -pthread -I arcane/include/runtime arcane/tests/test_issue811_host_cache_protection_cpu.cpp -o /tmp/test_hc_811_full
+          /tmp/test_hc_811_full
+          rm -f /tmp/test_hc_811_full
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -pthread -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all -I arcane/include/runtime arcane/tests/test_issue811_host_cache_protection_cpu.cpp -o /tmp/test_hc_811_asan
+          /tmp/test_hc_811_asan
+          rm -f /tmp/test_hc_811_asan
+          g++ -std=c++20 -O2 -Wall -Wextra -Werror arcane/tests/test_inkling2_same_slot_prefix_reuse_819_cpu.cpp -o /tmp/test_ink_819
+          /tmp/test_ink_819
+          rm -f /tmp/test_ink_819
+          g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -no-pie -fsanitize=address,undefined -fno-sanitize-recover=all arcane/tests/test_inkling2_same_slot_prefix_reuse_819_cpu.cpp -o /tmp/test_ink_819_asan
+          /tmp/test_ink_819_asan
+          rm -f /tmp/test_ink_819_asan
       - name: Test DeepSeek 1214 standalone Engram CLI planning and download on CPU
         working-directory: cli
         timeout-minutes: 2
@@ -1652,6 +1676,7 @@ jobs:
             arcane/tests/test_muse_dpas_hd128_580_cpu.cpp -o "$RUNNER_TEMP/test_muse_dpas_hd128_580_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_muse_dpas_hd128_580_cpu"
           g++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -DB70_SHARED_HOST_ONLY=1 -Iarcane/include/loaders -Iarcane/include/runtime \
             arcane/tests/test_lfm_xmx_lossless_794_cpu.cpp -o "$RUNNER_TEMP/test_lfm_xmx_lossless_794_cpu"
           ASAN_OPTIONS=detect_leaks=0 "$RUNNER_TEMP/test_lfm_xmx_lossless_794_cpu"
           python3 -B -m unittest -v arcane/tests/test_realtime_playout_cutoff_784.py

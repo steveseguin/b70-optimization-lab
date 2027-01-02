@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -159,6 +160,15 @@ private:
         masks.insert(masks.end(), mask.begin(), mask.end());
         valid.push_back(reachable);
     }
+};
+
+// One item of ModelGraphBase::prefill_slots_batch(): count contiguous prompt tokens of one wide slot, from position pos0 on.
+struct SlotPrefillItem {
+    int slot = -1;
+    int pos0 = 0;
+    const int32_t* tokens = nullptr;   // not owned
+    int count = 0;
+    bool compute_logits = false;
 };
 
 class ModelGraphBase {
@@ -379,6 +389,20 @@ public:
     ) {
         throw std::runtime_error("Wide-batch MTP not implemented for this graph");
     }
+    // #242 P0-2, serve `WCB`: the prompt chunks of several distinct slots in one wide pass. out_next[i] is the next token of
+    // item i, -1 without compute_logits. New virtuals go below this line, so the earlier vtable entries keep their places.
+    virtual bool supports_prefill_slots_batch() const noexcept { return false; }
+    virtual void prefill_slots_batch(const SlotPrefillItem* /*items*/, int /*n_items*/, int32_t* /*out_next*/) {
+        throw std::runtime_error("multi-slot prefill batch unsupported");
+    }
+    // Host prefix cache capability of the loaded graph: -1 = unknown (caller uses its existing fallback),
+    // 0 = inactive, 1 = active. New virtuals stay at the end of the public section so earlier vtable
+    // entries keep their positions (ABI safety for dynamic packs).
+    virtual int supports_host_cache() const { return -1; }
+    // Minimum uncommitted physical KV bytes per rank still needed for 256 tokens after construction.
+    // 0 = eager/static KV already committed; SIZE_MAX = unknown (caller uses fallback estimate).
+    // Appended after supports_host_cache() to keep earlier vtable entries at fixed offsets.
+    virtual size_t min_uncommitted_kv_bytes_per_rank(size_t /*rank*/ = 0) const { return std::numeric_limits<size_t>::max(); }
 
 protected:
     sampler::SamplingParams sampling_{};

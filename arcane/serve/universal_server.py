@@ -28,6 +28,7 @@ import math
 import http.client
 import io
 import ipaddress
+import itertools
 import json
 import json.encoder
 import mmap
@@ -66,6 +67,14 @@ _FORCE_NON_SELECT_PIPES = False
 _SHUTDOWN_SIGNALS = (signal.SIGTERM, signal.SIGINT) + ((signal.SIGBREAK,) if os.name == "nt" else ())
 
 
+def _ensure_serve_dir_on_sys_path() -> None:
+    """Ensure universal_server.py's directory is importable even under `python3 -I` isolated mode."""
+    if not __package__:
+        serve_dir = str(Path(__file__).resolve().parent)
+        if serve_dir not in sys.path:
+            sys.path.insert(0, serve_dir)
+
+
 def _residency() -> Any:
     """Studio, pairing-token and private-network support, imported on first use.
 
@@ -74,6 +83,7 @@ def _residency() -> Any:
     if __package__:
         from . import residency
     else:
+        _ensure_serve_dir_on_sys_path()
         import residency
     return residency
 
@@ -83,6 +93,7 @@ def _voice_bridge() -> tuple[Any, Any]:
     if __package__:
         from . import realtime_bridge, ws_stdlib
     else:
+        _ensure_serve_dir_on_sys_path()
         import realtime_bridge
         import ws_stdlib
     return ws_stdlib, realtime_bridge
@@ -94,6 +105,7 @@ def _vision_shm_ring_module() -> Any | None:
         if __package__:
             from . import vision_shm_ring
         else:
+            _ensure_serve_dir_on_sys_path()
             import vision_shm_ring
         return vision_shm_ring
     except ImportError:
@@ -106,6 +118,7 @@ def _omni_vision_policy_module() -> Any | None:
         if __package__:
             from . import omni_vision_policy
         else:
+            _ensure_serve_dir_on_sys_path()
             import omni_vision_policy
         return omni_vision_policy
     except ImportError:
@@ -174,7 +187,7 @@ def detect_tool_dialect(template: str, arch: str = "") -> str:
         return "lfm3"
     if "[TOOL_CALLS]" in template or _DEEPSEEK_FRAME[0] in template:
         return "mistral_deepseek"
-    if "<|tool_call>" in template or "<|call>" in template:
+    if "<|tool_call|>" in template or "<|tool_call>" in template or "<|call>" in template:
         return "gemma4"
     if "<tool_call>" in template or ("<|im_start|>" in template and re.search(r"\btools\b", template)):
         return "chatml_qwen"
@@ -495,12 +508,19 @@ _QWEN_CHATML_MACROS = r"""{%- macro render_content(content) -%}
 BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (issue #327 fallback; the model shipped none). -#}
 """ + _QWEN_CHATML_MACROS + r"""{%- set enable_thinking = enable_thinking | default(none) -%}
 {%- set reasoning_effort = reasoning_effort | default(none) -%}
+{%- set preserve_thinking = preserve_thinking | default(true) -%}
 {%- if enable_thinking is none -%}
     {%- set effort = reasoning_effort if reasoning_effort is not none else 'off' -%}
 {%- elif enable_thinking -%}
     {%- set effort = reasoning_effort if reasoning_effort not in (none, 'off') else 'high' -%}
 {%- else -%}
     {%- set effort = 'off' -%}
+{%- endif -%}
+{%- set ns = namespace(last_user=-1) -%}
+{%- if not preserve_thinking -%}
+    {%- for message in messages -%}
+        {%- if message.get('role') == 'user' -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+    {%- endfor -%}
 {%- endif -%}
 {{- '<|im_start|>system\nReasoning effort is set to ' ~ effort ~ '.' -}}
 {%- if tools -%}{{- '\n\n' ~ render_tools(tools) -}}{%- endif -%}
@@ -510,7 +530,11 @@ BUILTIN_QWEN4_CHAT_TEMPLATE = r"""{#- Arcane built-in Qwen4 ChatML template (iss
     {%- if role in ('system', 'user') -%}
         {{- '<|im_start|>' ~ role ~ '\n' ~ render_content(message.get('content')) ~ '<|im_end|>\n' -}}
     {%- elif role == 'assistant' -%}
-        {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {%- if not preserve_thinking and loop.index0 < ns.last_user -%}
+            {%- set reasoning = '' -%}
+        {%- else -%}
+            {%- set reasoning = message.get('reasoning_content') or message.get('reasoning') or '' -%}
+        {%- endif -%}
         {{- '<|im_start|>assistant\n<think>' ~ (reasoning | trim) ~ '</think>' ~ (render_content(message.get('content')) | trim) -}}
         {%- if message.get('tool_calls') -%}{{- render_tool_calls(message['tool_calls']) -}}{%- endif -%}
         {{- '<|im_end|>\n' -}}
@@ -587,6 +611,21 @@ def _reject_json_constant(name: str) -> Any:
     raise ValueError("non-finite JSON constant " + name)
 
 
+def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict:
+    """object_pairs_hook: reject repeated keys and lone surrogates, which a plain dict would overwrite unseen."""
+    result = {}
+    for key, value in pairs:
+        (key + value if isinstance(value, str) else key).encode("utf-8", "strict")
+        if key in result:
+            raise ValueError("duplicate JSON key " + repr(key))
+        result[key] = value
+    return result
+
+
+def _strict_json(text: str) -> Any:
+    return json.loads(text, parse_constant=_reject_json_constant, object_pairs_hook=_reject_dup_keys)
+
+
 def _schema_is_string(schema: Any, depth: int = 0) -> bool:
     """True when a JSON schema admits a string: "type" "string" (alone or in a list), or an
     anyOf/oneOf/allOf branch that does (e.g. a nullable string). Such a value stays literal text."""
@@ -642,6 +681,15 @@ def _xml_function_call(body: str, pos: int = 0, schemas: dict | None = None,
     if not head:
         raise ValueError("invalid function tag")
     name, pos = head[1], head.end()
+    # Some checkpoints (e.g. MiniCPM-o 5.5) occasionally stutter the identical
+    # opening <function=NAME> header immediately before the first parameter.
+    while True:
+        next_pos = _skip_space(body, pos)
+        dup = _XML_FUNCTION.match(body, next_pos)
+        if dup and dup[1] == name:
+            pos = dup.end()
+            continue
+        break
     params = (schemas or {}).get(name) or {}
     args: dict[str, Any] = {}
     json_args = False
@@ -1053,9 +1101,17 @@ def _lfm_function_calls(body: str) -> list:
     return calls
 
 
+_MISTRAL_ARGS = "[ARGS]"
+# mistral_common v15 call head: [TOOL_CALLS]<name>[ARGS]{...}. Older templates write [TOOL_CALLS][{...}].
+_MISTRAL_V15_HEAD = re.compile(r"([\w.-]{1,256})\[ARGS\]")
+
+
 def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
-                        closed: bool = True) -> list[dict]:
-    """Decode one complete native payload; reject the whole block if any call is invalid."""
+                        closed: bool = True, *, allow_mistral_v15: bool = False) -> list[dict]:
+    """Decode one complete native payload; reject the whole block if any call is invalid.
+
+    allow_mistral_v15 admits a <name>[ARGS]{...} body, which is a call only after [TOOL_CALLS].
+    """
     raw, body = body, body.strip()
     if dialect == "chatml_qwen":
         # Unstripped: _chatml_calls skips the whitespace between items itself, and the
@@ -1074,17 +1130,23 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
             part, found, tail = body[len(begin):].partition(end)
             if not body.startswith(begin) or not found:
                 raise ValueError("incomplete DeepSeek tool group")
-            functions.extend(_tool_call_functions(dialect, part))
+            functions.extend(_tool_call_functions(dialect, part, allow_mistral_v15=False))
             body = tail.strip()
         return functions
+    elif dialect == "mistral_deepseek" and allow_mistral_v15 and (head := _MISTRAL_V15_HEAD.match(body)):
+        # One <name>[ARGS]{...}; _strict_json rejects anything after the object.
+        args = _strict_json(body[head.end():])
+        if not isinstance(args, dict):
+            raise ValueError("Mistral tool arguments must be a JSON object")
+        payload = {"name": head[1], "arguments": args}
     elif dialect == "mistral_deepseek" and "<｜tool▁sep｜>" in body:
         match = re.fullmatch(r"function<｜tool▁sep｜>([\w.-]+)\s*```json\s*(.*?)\s*```", body, re.S)
         if not match:
             raise ValueError("invalid DeepSeek function call")
-        payload = {"name": match[1], "arguments": json.loads(match[2])}
+        payload = {"name": match[1], "arguments": _strict_json(match[2])}
     else:
         try:
-            payload = json.loads(body)
+            payload = _strict_json(body)
         except ValueError:
             if dialect != "lfm3":
                 raise
@@ -1119,11 +1181,15 @@ def _tool_call_functions(dialect: str, body: str, schemas: dict | None = None,
             else:
                 args = {}
         if isinstance(args, str):
-            args = json.loads(args)
+            args = _strict_json(args)
         if not isinstance(args, dict):
             raise ValueError("tool arguments must be an object")
-        result.append({"name": fn["name"], "arguments": json.dumps(args, ensure_ascii=False,
-                                                                   separators=(",", ":"), allow_nan=False)})
+        canonical = json.dumps(args, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        try:
+            (fn["name"] + canonical).encode("utf-8", "strict")
+        except UnicodeEncodeError as exc:  # an escaped lone surrogate has no UTF-8 form to send to the client
+            raise ValueError("tool arguments contain invalid Unicode surrogate") from exc
+        result.append({"name": fn["name"], "arguments": canonical})
     if not result:
         raise ValueError("empty tool call list")
     return result
@@ -1136,7 +1202,7 @@ _BARE_NAME_LIMIT = 256
 # What may follow a bare <function=name> head (after whitespace) for it to be a call.
 _BARE_ARGS_STARTS = ("<parameter=", "</function>", "{")
 _BARE_ARGS_SPACE_LIMIT = 4096
-_MD_SPECIAL = re.compile(r"[`~\n]")
+_MD_SPECIAL = re.compile(r"[`~\\\n]")
 _PARAMETER_BOUNDARIES = ("</parameter>", "</function>", "<tool_call>", "<function=")
 _PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_BOUNDARIES)))
 
@@ -1144,13 +1210,16 @@ _PARAMETER_BOUNDARY = re.compile("|".join(map(re.escape, _PARAMETER_BOUNDARIES))
 class MarkdownCodeTracker:
     """Incremental Markdown code-context tracker over emitted prose: O(1) state, O(n) total work.
 
-    Fenced blocks: a line that starts (after optional spaces/tabs) with a run of three or more
-    backticks or tildes opens one; a line holding a run of the same character at least as long,
-    and nothing else, closes it. Backticks inside a backtick fence's info string mean the line was
-    an inline span after all. Inline code spans: a backtick run of length n opens one and the next
-    run of exactly n closes it. A blank line or a fence line ends an open inline span (a paragraph
-    or block break, as in CommonMark). An unmatched span counts as code: a bare call is never
-    recognized inside ambiguous markup. Runs split across chunks are carried over.
+    Fenced blocks: a line that starts (after optional spaces/tabs, > blockquote markers and list-item
+    markers) with a run of three or more backticks or tildes opens one; a line holding a run of the
+    same character at least as long, indented less than four columns inside the container, and nothing
+    else, closes it, as does a line that leaves its blockquote or list item.
+    Backticks inside a backtick fence's info string mean the line was an inline span after all.
+    Inline code spans: a backtick run of length n opens one and the next run of exactly n closes it.
+    A blank line or a fence line ends an open inline span (a paragraph or block break, as in
+    CommonMark). Outside code a backslash escapes the next character. An unmatched span counts as
+    code: a bare call is never recognized inside ambiguous markup. Runs split across chunks are
+    carried over.
     """
 
     def __init__(self) -> None:
@@ -1162,12 +1231,27 @@ class MarkdownCodeTracker:
         self.fence_line = False  # still on the opening line (info string) of the open fence
         self.closing = False     # a closing run was seen at line start; the fence closes at end of line
         self.span = 0            # backtick length of the open inline span; 0 = none
+        self.quotes = 0          # blockquote markers (>) that start this line
+        self.fence_quotes = 0    # the same for the opening line of the open fence
+        self.col = 0             # column reached in this line's leading markers and whitespace
+        self.base = 0            # column where the content of the innermost blockquote starts
+        self.quote_gap = False   # just after a >, whose one following space belongs to the marker
+        self.mark = 0            # list marker being read: digits so far, -1 = complete; 0 = none
+        self.item = 0            # column after this line's last list marker, from base; 0 = none
+        self.fence_item = 0      # content column of the list item opened on the fence's own line; 0 = none
+        self.fence_indent = 0    # column a closing fence's indentation is measured from
+        self.escape = False      # a backslash outside code escapes the next character
 
     def _span_run(self, n: int) -> None:
         if not self.span:
             self.span = n
         elif self.span == n:
             self.span = 0
+
+    def _leave_container(self) -> None:
+        """At the first other character of a line: a fence ends with the blockquote or list item that holds it."""
+        if self.bol and self.fence and (self.quotes < self.fence_quotes or self.col - self.base < self.fence_item):
+            self.fence = None
 
     def _end_run(self) -> None:
         c, n, at_bol = self.run_char, self.run_len, self.run_bol
@@ -1182,6 +1266,11 @@ class MarkdownCodeTracker:
                 self.closing = True
         elif at_bol and n >= 3:
             self.fence, self.fence_line, self.span = (c, n), True, 0
+            self.fence_quotes = self.quotes
+            indent = self.col - self.base
+            self.fence_item = indent if self.item else 0
+            # Four or more columns without a marker: the fence sits in a list item opened on an earlier line.
+            self.fence_indent = indent if self.item or indent >= 4 else 0
         elif c == "`":
             self._span_run(n)
 
@@ -1198,23 +1287,63 @@ class MarkdownCodeTracker:
                     i = j
                     continue
                 self._end_run()
+            if self.escape:
+                self.escape = False
+                if ch != "\n":
+                    i += 1
+                    continue
+            if self.mark:
+                if self.mark > 0 and (ch in ".)" or (ch in "0123456789" and self.mark < 9)):
+                    self.mark = -1 if ch in ".)" else self.mark + 1
+                    self.col += 1
+                    i += 1
+                    continue
+                if self.mark < 0 and ch in " \t":
+                    self.item = self.col - self.base
+                else:
+                    self.bol = False  # ordinary text after all
+                self.mark = 0
+            if ch not in " \t\r\n" and not (ch == ">" and self.quotes < self.fence_quotes):
+                self._leave_container()
             if ch == "\n":
-                if self.closing:
+                if self.closing or (self.bol and self.quotes < self.fence_quotes):
                     self.fence = None
-                elif self.bol and not self.fence:
+                if self.bol and not self.fence and not self.item:
                     self.span = 0  # blank line
-                self.closing = self.fence_line = False
+                self.closing = self.fence_line = self.quote_gap = False
                 self.bol = True
+                self.quotes = self.col = self.base = self.item = 0
+                i += 1
+            elif ch == ">" and self.bol and (not self.fence or self.quotes < self.fence_quotes):
+                self.quotes += 1
+                self.col += 1
+                self.base, self.item, self.quote_gap = self.col, 0, True
+                i += 1
+            elif self.bol and not self.fence and ch in "-*+0123456789":
+                self.mark = 1 if ch in "0123456789" else -1
+                self.col += 1
+                self.quote_gap = False
                 i += 1
             elif ch in "`~":
                 self.closing = False
-                self.run_char, self.run_len, self.run_bol = ch, 1, self.bol
+                indent = self.col - self.base - (self.fence_indent if self.fence else self.item)
+                # Under four columns of indentation closes a fence; up to four may follow a list marker.
+                self.run_char, self.run_len = ch, 1
+                self.run_bol = self.bol and (indent < 4 if self.fence else not self.item or indent <= 4)
                 self.bol = False
                 i += 1
             elif ch in " \t\r":
+                if self.bol and ch != "\r":
+                    self.col += 4 - self.col % 4 if ch == "\t" else 1
+                    self.base += self.quote_gap
+                    self.quote_gap = False
                 i += 1
             else:
                 self.bol = self.closing = False
+                if ch == "\\" and not self.fence and not self.span:
+                    self.escape = True
+                    i += 1
+                    continue
                 match = _MD_SPECIAL.search(text, i + 1)
                 i = match.start() if match else size
 
@@ -1222,6 +1351,10 @@ class MarkdownCodeTracker:
         """Whether the next (non-backtick, non-tilde) character lands inside a code span or fence."""
         if self.run_char:
             self._end_run()
+        if self.mark:
+            self.mark, self.bol = 0, False
+        self._leave_container()
+        self.escape = False
         return self.fence is not None or self.span > 0
 
 
@@ -1244,6 +1377,14 @@ class ToolCallParser:
     otherwise that </tool_call> was the close (at the natural end of the
     turn, or when the next <tool_call> shows up), and the text after it is
     parsed again.
+
+    mistral_deepseek accepts both [TOOL_CALLS][{"name": ..., "arguments": ...}] and the
+    Mistral v15 [TOOL_CALLS]name[ARGS]{...}. What follows the marker selects the form; a
+    head that is neither is released as text at once and the rest is scanned again. Any
+    frame, DeepSeek ones included, inside a Markdown code span or fence is an example and
+    stays text. After [ARGS], a JSON array or a "..." or '...' string is released whole,
+    so a marker inside it never opens a call; an object still open at an unquoted
+    [TOOL_CALLS] is released up to that marker.
     """
 
     def __init__(self, dialect: str, template: str = "", tools: list | None = None, *,
@@ -1268,12 +1409,13 @@ class ToolCallParser:
         if dialect == "mistral_deepseek":
             self.frames.update([_TOOL_FRAMES[dialect], _DEEPSEEK_FRAME, _DEEPSEEK_GROUP])
         if dialect == "gemma4":
-            self.frames.update([_TOOL_FRAMES[dialect], ("<|call>", "<call|>")])
+            self.frames.update([_TOOL_FRAMES[dialect], ("<|tool_call|>", "<|tool_call|>"), ("<|call>", "<call|>")])
         self.stray_close = ""
         self.markdown: MarkdownCodeTracker | None = None
         if dialect == "chatml_qwen":
             self.frames.update([_BARE_FUNCTION])
             self.stray_close = _TOOL_FRAMES[dialect][1]
+        if dialect in ("chatml_qwen", "mistral_deepseek"):
             self.markdown = MarkdownCodeTracker()
         self.starts = [*self.frames, *filter(None, [self.stray_close])]
         # The selected schemas also define the allowed names for every dialect.
@@ -1301,6 +1443,9 @@ class ToolCallParser:
         self.pending = ""
         self.start = ""
         self.bare = ""         # bare <function= frame phase: "name", "args" or "body"
+        # [TOOL_CALLS] frame phase: "name", "args", the bracket pair of the v15 value being scanned, or "" for the
+        # older JSON form.
+        self.mistral = ""
         self.deferred = None   # index in parts of an ambiguous </tool_call>
         self.dsml_deferred: int | None = None  # earliest deferred </｜DSML｜ calls> index in parts
         self.dsml_await_boundary = False
@@ -1322,13 +1467,14 @@ class ToolCallParser:
                     break
         return size
 
-    def _content(self, text: str) -> dict:
+    def _content(self, text: str, markup: str | None = None) -> dict:
+        """Emit text. markup, when given, is what the Markdown tracker sees in its place."""
         if self.empty_marker:
             self.rejected += 1
             text = self.empty_marker + text
             self.empty_marker = ""
         if self.markdown is not None:
-            self.markdown.feed(text)
+            self.markdown.feed(text if markup is None else markup)
         if self.after_call and text and not text.isspace():
             self.after_call = False
         return {"content": text}
@@ -1340,21 +1486,27 @@ class ToolCallParser:
             return f"{self.filtered} tool call(s) excluded by tools or tool_choice"
         return None
 
-    def _json_end(self, text: str) -> int | None:
-        """Find the end of one untagged JSON object/list across arbitrary chunks."""
+    def _json_end(self, text: str, opens: str = "[{", closes: str = "]}") -> int | None:
+        """Find the end of one untagged JSON value across arbitrary chunks. Only opens/closes count as nesting.
+
+        A Mistral frame may be a malformed Python-style dict. Its '...' strings are skipped too, so that a bracket
+        or marker inside one never ends the frame; decoding then rejects the frame whole.
+        """
         for index, ch in enumerate(text):
             if self.quoted:
                 if self.escaped:
                     self.escaped = False
                 elif ch == "\\":
                     self.escaped = True
-                elif ch == '"':
+                elif ch == self.quoted:
                     self.quoted = False
-            elif ch == '"':
-                self.quoted = True
-            elif ch in "[{":
+                    if not self.depth:
+                        return index + 1  # a bare string
+            elif ch == '"' or (ch == "'" and (self.depth or ch in opens) and self.dialect == "mistral_deepseek"):
+                self.quoted = ch  # the character that ends the string
+            elif ch in opens:
                 self.depth += 1
-            elif ch in "]}":
+            elif ch in closes:
                 self.depth -= 1
                 if self.depth <= 0:
                     return index + 1
@@ -1451,12 +1603,16 @@ class ToolCallParser:
             if not _BARE_FUNCTION_NAME.match(body):
                 raise ValueError("invalid bare function name")
             return _tool_call_functions(self.dialect, prefix + body + end, self.schemas, True)
-        return _tool_call_functions(self.dialect, body, self.schemas, closed)
+        return _tool_call_functions(self.dialect, body, self.schemas, closed,
+                                    allow_mistral_v15=prefix == _TOOL_FRAMES["mistral_deepseek"][0])
 
     def _complete(self, end: str, closed: bool = True) -> list[dict]:
         prefix = self.start
         body = "".join(self.parts)
-        self.start = self.bare = ""
+        # The ```json fence of a DeepSeek frame and the strings of a JSON one are frame data: returned as text,
+        # they must not open Markdown code that hides a later call.
+        markup = prefix if self.dialect == "mistral_deepseek" and not self.mistral else None
+        self.start = self.bare = self.mistral = ""
         self.deferred = None
         self.dsml_deferred = None
         self.dsml_await_boundary = False
@@ -1471,12 +1627,20 @@ class ToolCallParser:
         except (ValueError, TypeError, SyntaxError, RecursionError, OverflowError):
             if prefix != _BARE_FUNCTION[0] or self.dialect != "chatml_qwen":
                 self.rejected += 1
-            return [self._content(prefix + body + end)]
+            if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                # Drop trailing malformed/placeholder invoke wrappers once a valid call already decoded;
+                # otherwise fall back to the raw body without leaking <|content_invoke_tool_json|> / <|end_message|>.
+                if self.count > 0:
+                    return []
+                return [self._content(body)] if body else []
+            return [self._content(prefix + body + end, markup)]
         if self.restrict_names:
             selected = [fn for fn in functions if fn["name"] in self.schemas]
             self.filtered += len(functions) - len(selected)
             if not selected:
-                return [self._content(prefix + body + end)]
+                if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                    return [] if self.count > 0 else ([self._content(body)] if body else [])
+                return [self._content(prefix + body + end, markup)]
             functions = selected
         checked_missing: list[dict[str, Any]] = []
         for fn in functions:
@@ -1495,7 +1659,9 @@ class ToolCallParser:
             self.missing_required_details.extend(checked_missing)
             if self.strict_required:
                 self.rejected += 1
-                return [self._content(prefix + body + end)]
+                if self.dialect == "inkling2" and prefix == _TOOL_FRAMES["inkling2"][0]:
+                    return [self._content(body)] if body else []
+                return [self._content(prefix + body + end, markup)]
         self.empty_marker = ""
         self.after_call = True
         # Apply the limit across frames, before assigning IDs or emitting any SSE delta.
@@ -1516,6 +1682,76 @@ class ToolCallParser:
         self.start = self.bare = ""
         self.parts.clear()
         return self._content(held)
+
+    def _mistral_head(self, text: str) -> tuple[str | None, list[dict]]:
+        """Judge what follows [TOOL_CALLS]: (text still to process or None to wait for more, events)."""
+        marker = self.start
+        if self.mistral == "name":
+            text = "".join(self.parts) + text
+            self.parts.clear()
+            lead = _skip_space(text, 0)
+            again = text.startswith(marker, lead)
+            if lead < len(text) and not again and marker.startswith(text[lead:]):
+                self.parts.append(text)
+                return None, []
+            if lead < len(text) and text[lead] in "{[" and not again:
+                self.mistral = ""  # the JSON form
+                return text, []
+            stop = _BARE_NAME_CHARS.match(text, lead).end()
+            if lead <= _BARE_ARGS_SPACE_LIMIT and stop - lead <= _BARE_NAME_LIMIT:
+                if stop > lead and text.startswith(_MISTRAL_ARGS, stop):
+                    stop += len(_MISTRAL_ARGS)
+                    self.parts.append(text[:stop])
+                    self.mistral = "args"
+                    return text[stop:], []
+                if stop == len(text) or (stop > lead and _MISTRAL_ARGS.startswith(text[stop:])):
+                    self.parts.append(text)
+                    return None, []
+        else:
+            first = _skip_space(text, 0)
+            if first == len(text) or marker.startswith(text[first:]) and text[first:] != marker:
+                self.parts.append(text[:first])
+                self.pending = text[first:]
+                return None, []
+            pair = {"{": "{}", "[": "[]", '"': '""', "'": "''"}.get(text[first])
+            if pair and not text.startswith(marker, first):
+                self.mistral = pair
+                return text, []
+        # Neither form: return the held text and rescan what follows it for a later call.
+        self.mistral = ""
+        self.rejected += 1
+        return text, [self._release_bare("")]
+
+    def _mistral_value(self, text: str) -> tuple[str | None, list[dict]]:
+        """Scan the JSON value after [ARGS]; returns as _mistral_head does."""
+        marker, pair = self.start, self.mistral
+        cut = len(text)
+        if pair == "{}":  # only an object is a call, and only its frame can end early
+            cut = text.find(marker)
+            if cut < 0:
+                cut = len(text) - self._suffix(text, (marker,))
+        end = self._json_end(text[:cut], *pair)
+        if end is not None:
+            self.parts.append(text[:end])
+            if pair == "{}":
+                return text[end:], self._complete("")
+        else:
+            self.parts.append(text[:cut])
+            piece = text[cut:cut + len(marker)]
+            if not piece:
+                return None, []
+            if self.quoted:
+                # Argument text: inside a JSON string, or a '...' string of a Python-style dict.
+                self._json_end(piece, *pair)
+                self.parts.append(piece)
+                return text[cut + len(piece):], []
+            if piece != marker:
+                self.pending = piece
+                return None, []
+            end = cut
+        self.mistral = ""
+        self.rejected += 1
+        return text[end:], [self._release_bare("")]
 
     def feed(self, text: str) -> list[dict]:
         text, self.pending = self.pending + text, ""
@@ -1555,6 +1791,8 @@ class ToolCallParser:
                     continue
                 if self.dialect == "chatml_qwen" and start == _BARE_FUNCTION[0]:
                     self.bare = "name"
+                if self.dialect == "mistral_deepseek" and start == _TOOL_FRAMES["mistral_deepseek"][0]:
+                    self.mistral = "name"
                 self.start = start
                 self.depth = int(self.dialect == "generic_json")
                 self.quoted = self.escaped = False
@@ -1604,6 +1842,14 @@ class ToolCallParser:
                     break
                 events.append(self._release_bare(""))
                 continue  # rescan what followed the head
+            if self.mistral:
+                head = self.mistral in ("name", "args")
+                rest, released = self._mistral_head(text) if head else self._mistral_value(text)
+                events.extend(released)
+                if rest is None:
+                    break
+                text = rest
+                continue
             if self.dialect == "muse_atem" and self.start == _ATEM_INVOKE[0] and not self.parts and text:
                 if not text[0].isspace():
                     start = self.start
@@ -1662,9 +1908,17 @@ class ToolCallParser:
                 text = text[boundary.end():]
                 continue
             if end:
-                pos = text.find(end)
+                close_markers = (
+                    ("<|tool_call|>", "<tool_call|>")
+                    if self.dialect == "gemma4" and self.start in ("<|tool_call|>", "<|tool_call>")
+                    else (end,)
+                )
+                pos, matched_end = min(
+                    ((i, m) for m in close_markers if (i := text.find(m)) >= 0),
+                    default=(-1, end),
+                )
                 if pos < 0:
-                    keep = self._suffix(text, (end,))
+                    keep = self._suffix(text, close_markers)
                     fragment = text[:len(text) - keep]
                     self._inside_string(fragment)
                     self.parts.append(fragment)
@@ -1678,6 +1932,7 @@ class ToolCallParser:
                             continue
                     self.pending = text[len(text) - keep:]
                     break
+                end = matched_end
                 if self._inside_string(text[:pos]):
                     self.parts.append(text[:pos + len(end)])
                     text = text[pos + len(end):]
@@ -1772,9 +2027,22 @@ class ToolCallParser:
             self.pending = ""
             events.extend(self._complete(close))
             events.extend(self.feed(tail))
+        if self.dialect == "inkling2" and self.start == _TOOL_FRAMES["inkling2"][0]:
+            if finish_reason != "length":
+                self.parts.append(self.pending)
+                self.pending = ""
+                events.extend(self._complete("", closed=False))
+                return events
+            # Length-truncated Inkling invoke: never leak raw <|content_invoke_tool_json|> control token.
+            tail = "".join(self.parts) + self.pending
+            self.parts.clear()
+            self.pending = self.start = self.bare = ""
+            if tail and self.count == 0:
+                events.append(self._content(tail))
+            return events
         tail = self.start + "".join(self.parts) + self.pending
         self.parts.clear()
-        self.pending = self.start = self.bare = ""
+        self.pending = self.start = self.bare = self.mistral = ""
         self.deferred = None
         self.dsml_deferred = None
         self.dsml_await_boundary = False
@@ -1804,6 +2072,38 @@ class Utf8StreamDecoder:
     def flush(self) -> str:
         self._clean = True
         return self._dec.decode(b"", final=True)
+
+
+class _ReasoningTokenCounter:
+    """Count the tokens that belong to returned reasoning, tags included, from the raw piece of every token.
+
+    It runs its own splitter, so text that a stop string holds back or joins does not change the count.
+    """
+
+    def __init__(self, splitter: Any) -> None:
+        self.count = 0
+        self._opener_tokens = 0  # uncounted tokens of an opening tag the splitter still holds
+        self._splitter = splitter
+        self._utf8 = Utf8StreamDecoder()
+
+    def _inside(self) -> bool:
+        sp = self._splitter
+        inside = sp.in_think if isinstance(sp, ThinkStreamSplitter) else getattr(sp, "kind", None) == "think"
+        return inside and not sp.suppress_thinking
+
+    def add(self, piece: bytes) -> None:
+        was_inside = self._inside()
+        held = getattr(self._splitter, "_lead_buf", "").lstrip()
+        text = self._utf8.push(piece)
+        reasoning, _ = self._splitter.push(text)
+        counted = bool(was_inside or self._inside() or reasoning)
+        if counted and held and (held + text).startswith(self._splitter._open_tag or "\0"):
+            self.count += self._opener_tokens
+        self.count += counted
+        now = getattr(self._splitter, "_lead_buf", "").lstrip()
+        if not held or now != held + text:
+            self._opener_tokens = 0  # no tag, or another one, is held now
+        self._opener_tokens += bool(now) and not counted
 
 
 class _StopStrings:
@@ -1845,17 +2145,36 @@ class _StopStrings:
         return data[:keep_from]
 
 
-class ThinkStreamSplitter:
-    """Splits streaming assistant output around </think> into (reasoning_content, content) deltas."""
+def _strip_leading_close_think(text: str) -> str:
+    """Strip a stray leading </think> emitted after a prompt that already closed thinking."""
+    stripped = text.lstrip()
+    if stripped.startswith("</think>"):
+        return stripped[len("</think>"):].lstrip("\n")
+    return text
 
-    def __init__(self, in_think: bool) -> None:
+
+class ThinkStreamSplitter:
+    """Splits streaming assistant output around </think> into (reasoning_content, content) deltas.
+
+    end_tag replaces </think>. With open_tag, a thinking block may also open as the first non-space text of the
+    output or after an earlier block. suppress_thinking drops the reasoning instead of returning it.
+    """
+
+    def __init__(self, in_think: bool, *, strip_leading_close: bool = False, open_tag: str | None = None,
+                 end_tag: str = "</think>", suppress_thinking: bool = False) -> None:
         self.in_think = in_think
+        self.suppress_thinking = suppress_thinking
         self._buf = ""
-        self._end_tag = "</think>"
+        self._open_tag = open_tag
+        self._end_tag = end_tag
         self._trim_answer_start = False
+        self._strip_close = strip_leading_close
+        self._leading_close = strip_leading_close and not in_think
+        self._leading_open = open_tag is not None and not in_think
+        self._lead_buf = ""
 
     def can_emit_plain_piece(self) -> bool:
-        return not self.in_think and not self._trim_answer_start
+        return not (self.in_think or self._trim_answer_start or self._leading_close or self._leading_open)
 
     def _answer(self, text: str) -> str:
         if self._trim_answer_start:
@@ -1864,35 +2183,86 @@ class ThinkStreamSplitter:
                 self._trim_answer_start = False
         return text
 
-    def push(self, chunk: str) -> tuple[str, str]:
-        if not chunk:
-            return "", ""
-        if not self.in_think:
-            return "", self._answer(chunk)
-        self._buf += chunk
-        idx = self._buf.find(self._end_tag)
-        if idx != -1:
-            rc = self._buf[:idx]
-            rest = self._buf[idx + len(self._end_tag):]
-            self._buf = ""
-            self.in_think = False
-            # Match the non-streaming split even when the separator spans tokens.
+    def _consume_leading(self, chunk: str, answer: list[str]) -> str:
+        """Hold leading whitespace and a possible tag until a stray close, an opener or answer text decides.
+
+        Returns the text that follows a tag. Whitespace beyond a bound joins answer while the tag is awaited.
+        """
+        buf = self._lead_buf + chunk
+        self._lead_buf = ""
+        rest = buf.lstrip()  # any Unicode whitespace
+        excess = len(buf) - len(rest) - _BARE_ARGS_SPACE_LIMIT
+        if self._leading_open and excess > 0:
+            answer.append(self._answer(buf[:excess]))
+            buf = buf[excess:]
+        if self._leading_close and rest.startswith(self._end_tag):
+            self._leading_close = self._leading_open  # an opener or another stray close may still follow
             self._trim_answer_start = True
-            return rc, self._answer(rest)
-        # Keep up to len("</think>") - 1 trailing chars in case the tag spans two tokens
-        keep = len(self._end_tag) - 1
-        if len(self._buf) > keep:
-            emit = self._buf[:-keep]
-            self._buf = self._buf[-keep:]
-            return emit, ""
-        return "", ""
+            return rest[len(self._end_tag):]
+        if self._leading_open and rest.startswith(self._open_tag):
+            self._leading_close = self._leading_open = self._trim_answer_start = False
+            self.in_think = True
+            return rest[len(self._open_tag):]
+        if rest:
+            waiting = ((self._leading_close and self._end_tag.startswith(rest))
+                       or (self._leading_open and self._open_tag.startswith(rest)))
+        else:
+            waiting = self._leading_open or len(buf) < 16
+        if waiting:
+            self._lead_buf = buf
+        else:
+            self._leading_close = self._leading_open = False
+            answer.append(self._answer(buf))
+        return ""
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        reasoning: list[str] = []
+        answer: list[str] = []
+        while chunk:
+            if self.in_think:
+                thought, closed, chunk = (self._buf + chunk).partition(self._end_tag)
+                self._buf = ""
+                if closed:
+                    self.in_think = False
+                    # Match the non-streaming split even when the separator spans tokens.
+                    self._trim_answer_start = True
+                    self._leading_open = self._open_tag is not None  # another block may follow
+                    self._leading_close = self._leading_open and self._strip_close
+                else:
+                    # Keep up to len(end_tag) - 1 trailing chars in case the tag spans two tokens
+                    keep = len(self._end_tag) - 1
+                    thought, self._buf = thought[:-keep], thought[-keep:]
+                if not self.suppress_thinking:
+                    reasoning.append(thought)
+            elif self._leading_close or self._leading_open:
+                chunk = self._consume_leading(chunk, answer)
+            else:
+                answer.append(self._answer(chunk))
+                break
+        return "".join(reasoning), "".join(answer)
 
     def flush(self) -> tuple[str, str]:
+        if self._lead_buf:
+            rem = self._lead_buf
+            self._lead_buf = ""
+            self._leading_close = self._leading_open = False
+            return "", self._answer(rem)
         if not self._buf:
             return "", ""
         rem = self._buf
         self._buf = ""
-        return (rem, "") if self.in_think else ("", rem)
+        if self.in_think:
+            return "" if self.suppress_thinking else rem, ""
+        return "", rem
+
+
+NEMOCHONK_MARKERS = ("[THINK]", "[/THINK]", "[TOOL_CALLS]", _MISTRAL_ARGS)
+
+
+def _make_nemochonk_splitter(started_in_think: bool, suppress_thinking: bool = False) -> ThinkStreamSplitter:
+    """NemoChonk output: an optional leading [THINK]...[/THINK] (opened by the prompt or the model), then the answer."""
+    return ThinkStreamSplitter(started_in_think, strip_leading_close=True, open_tag="[THINK]", end_tag="[/THINK]",
+                               suppress_thinking=suppress_thinking)
 
 
 INKLING_MARKERS = (
@@ -1912,9 +2282,10 @@ class InklingStreamSplitter:
     _MARKER_RE = re.compile(r"<\|[A-Za-z0-9_]+\|>")
     _PARTIAL_RE = re.compile(r"<(\|[A-Za-z0-9_]*\|?)?$")
 
-    def __init__(self, tool_calls: bool = False) -> None:
+    def __init__(self, tool_calls: bool = False, *, suppress_thinking: bool = False) -> None:
         self.kind: str | None = "lead"  # "lead" (before any marker), None (between parts), "head", "think", "text", "other"
         self.tool_calls = tool_calls
+        self.suppress_thinking = bool(suppress_thinking)
         self._buf = ""
         self._invoke_quoted = False
         self._invoke_escaped = False
@@ -1934,7 +2305,7 @@ class InklingStreamSplitter:
 
     def _route(self, text: str) -> tuple[str, str]:
         if self.kind == "think":
-            return text, ""
+            return ("", "") if self.suppress_thinking else (text, "")
         if self.kind in ("text", "other", "lead", "invoke"):
             return "", text
         return "", ""
@@ -2005,8 +2376,8 @@ class InklingStreamSplitter:
 class MuseStreamSplitter(InklingStreamSplitter):
     """Reuse the streaming marker scanner for ATEM's per-message recipients."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, suppress_thinking: bool = False) -> None:
+        super().__init__(suppress_thinking=suppress_thinking)
         self.kind = "head"  # The prompt already includes <|start|>assistant.
         self.header: list[str] = []
 
@@ -2023,7 +2394,8 @@ class MuseStreamSplitter(InklingStreamSplitter):
                     self.kind = None
                 else:
                     self.header.append(text)
-        return (text if self.kind == "think" else "", text if self.kind == "text" else "")
+        rc = "" if self.suppress_thinking else (text if self.kind == "think" else "")
+        return (rc, text if self.kind == "text" else "")
 
     def _marker(self, m: str) -> None:
         if m == "<|start|>":
@@ -2071,9 +2443,146 @@ def inkling_marker_ids(tok: Any, worker: Any = None) -> dict[int, str]:
     return out
 
 
-def split_inkling_output(text: str, tool_calls: bool = False) -> tuple[str, str]:
+def split_inkling_output(text: str, tool_calls: bool = False, *, suppress_thinking: bool = False) -> tuple[str, str]:
     """Non-streaming Inkling split: (reasoning_content, content) with every marker removed."""
-    sp = InklingStreamSplitter(tool_calls)
+    sp = InklingStreamSplitter(tool_calls, suppress_thinking=suppress_thinking)
+    r1, t1 = sp.push(text)
+    r2, t2 = sp.flush()
+    return r1 + r2, t1 + t2
+
+
+class Gemma4StreamSplitter:
+    """Splits Gemma 4 `<|channel>thought\\n...<channel|>` blocks into (reasoning_content, content).
+
+    Empty or whitespace-only `<|channel>thought\\n<channel|>` headers are stripped cleanly without
+    emitting empty reasoning blocks or leaking raw channel markers; non-empty thought content is
+    routed to reasoning_content unless suppress_thinking is set.
+    """
+
+    _OPEN = "<|channel>"
+    _CLOSE = "<channel|>"
+    _THOUGHT = "thought"
+
+    def __init__(self, *, suppress_thinking: bool = False) -> None:
+        self.suppress_thinking = bool(suppress_thinking)
+        self.kind: str = "text"  # "text" | "header" | "think_lead" | "think"
+        self._buf = ""
+        self._header_buf = ""
+
+    def can_emit_plain_piece(self) -> bool:
+        return False
+
+    @staticmethod
+    def _suffix(text: str, marker: str) -> int:
+        for n in range(min(len(text), len(marker) - 1), 0, -1):
+            if text.endswith(marker[:n]):
+                return n
+        return 0
+
+    def push(self, chunk: str) -> tuple[str, str]:
+        if not chunk:
+            return "", ""
+        rc_parts: list[str] = []
+        txt_parts: list[str] = []
+        data = self._buf + chunk
+        self._buf = ""
+
+        while data:
+            if self.kind == "text":
+                idx = data.find(self._OPEN)
+                if idx < 0:
+                    keep = self._suffix(data, self._OPEN)
+                    if len(data) > keep:
+                        txt_parts.append(data[:len(data) - keep])
+                    self._buf = data[len(data) - keep:]
+                    break
+                if idx > 0:
+                    txt_parts.append(data[:idx])
+                data = data[idx + len(self._OPEN):]
+                self.kind = "header"
+                self._header_buf = ""
+                continue
+
+            if self.kind == "header":
+                self._header_buf += data
+                data = ""
+                if self._header_buf.startswith(self._THOUGHT):
+                    rest = self._header_buf[len(self._THOUGHT):]
+                    if not rest:
+                        break
+                    if rest.startswith(("\n", "\r", " ", "\t", "<")):
+                        if rest.startswith("\r\n"):
+                            rest = rest[2:]
+                        elif rest.startswith("\n"):
+                            rest = rest[1:]
+                        self._header_buf = ""
+                        self.kind = "think_lead"
+                        data = rest
+                        continue
+                    txt_parts.append(self._OPEN + self._header_buf)
+                    self._header_buf = ""
+                    self.kind = "text"
+                    break
+                if self._THOUGHT.startswith(self._header_buf):
+                    break
+                txt_parts.append(self._OPEN + self._header_buf)
+                self._header_buf = ""
+                self.kind = "text"
+                break
+
+            idx = data.find(self._CLOSE)
+            if idx >= 0:
+                seg = data[:idx]
+                if self.kind == "think_lead":
+                    if seg.strip():
+                        self.kind = "think"
+                        if not self.suppress_thinking:
+                            rc_parts.append(seg.lstrip("\r\n"))
+                else:
+                    if seg and not self.suppress_thinking:
+                        rc_parts.append(seg)
+                self.kind = "text"
+                data = data[idx + len(self._CLOSE):]
+                continue
+
+            keep = self._suffix(data, self._CLOSE)
+            emit = data[:len(data) - keep]
+            self._buf = data[len(data) - keep:]
+            data = ""
+            if emit:
+                if self.kind == "think_lead":
+                    if emit.strip():
+                        self.kind = "think"
+                        if not self.suppress_thinking:
+                            rc_parts.append(emit.lstrip("\r\n"))
+                elif not self.suppress_thinking:
+                    rc_parts.append(emit)
+            break
+
+        return "".join(rc_parts), "".join(txt_parts)
+
+    def flush(self) -> tuple[str, str]:
+        rc, txt = "", ""
+        if self.kind == "text":
+            txt = self._buf
+        elif self.kind == "header":
+            if not self._THOUGHT.startswith(self._header_buf) and self._header_buf != self._THOUGHT:
+                txt = self._OPEN + self._header_buf
+            self._header_buf = ""
+        elif self.kind == "think_lead":
+            if self._buf.strip() and not self.suppress_thinking:
+                rc = self._buf.lstrip("\r\n")
+        elif self.kind == "think":
+            if self._buf and not self.suppress_thinking:
+                rc = self._buf
+        self._buf = ""
+        self.kind = "text"
+        return rc, txt
+
+
+def split_gemma4_output(text: str, *, suppress_thinking: bool = False) -> tuple[str, str]:
+    """Non-streaming Gemma 4 channel split: (reasoning_content, content) with thought tags stripped."""
+    sp = Gemma4StreamSplitter(suppress_thinking=suppress_thinking)
     r1, t1 = sp.push(text)
     r2, t2 = sp.flush()
     return r1 + r2, t1 + t2
@@ -2544,10 +3053,41 @@ _THINKING_EFFORT_OFF = frozenset({"none", "off", "disabled", "false", "no", "0"}
 _THINKING_EFFORT_ON = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "on", "true", "yes", "1", "enabled"})
 
 
+def _parse_think_param(value: Any, field: str = "think") -> bool:
+    """Parse an Ollama/OpenAI `think` boolean or thinking-level string into a boolean."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        label = value.strip().lower()
+        if label in _THINKING_EFFORT_OFF:
+            return False
+        if label in _THINKING_EFFORT_ON:
+            return True
+        raise ChatRequestError(
+            f"Unsupported {field} {value!r}; expected a boolean or none/off/minimal/low/medium/high/xhigh/max"
+        )
+    raise ChatRequestError(f"{field} must be a boolean or a thinking level string")
+
+
+def _is_glm4_model(arch: str, model_name: str) -> bool:
+    name_low = (model_name or "").lower()
+    return (
+        arch in ("glm4moelite", "glm4", "chatglm")
+        or (
+            arch in ("", "custom", "deepseek2")
+            and "deepseek" not in name_low
+            and "mistral" not in name_low
+            and bool(re.search(r"(?:^|[^a-z0-9])glm-?4(?:\b|[._-])", name_low))
+        )
+    )
+
+
 def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, default: bool = False) -> bool:
     """Determine whether the optional thinking template should be active."""
     native = arch in NATIVE_THINKING_FAMILIES
-    if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe"):
+    if not native and arch not in ("qwen4exp", "qwen35", "qwen35moe") and not _is_glm4_model(arch, model_name):
         return False
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict) and ctk.get("enable_thinking") is not None:
@@ -2558,6 +3098,10 @@ def _resolve_thinking(arch: str, req: dict[str, Any], model_name: str, *, defaul
         return _parse_thinking_flag(ctk["thinking"], "thinking")
     if req.get("thinking") is not None:
         return _parse_thinking_flag(req["thinking"], "thinking")
+    if isinstance(ctk, dict) and ctk.get("think") is not None:
+        return _parse_think_param(ctk["think"], "think")
+    if req.get("think") is not None:
+        return _parse_think_param(req["think"], "think")
     raw_effort: Any = None
     if isinstance(ctk, dict) and ctk.get("reasoning_effort") is not None:
         raw_effort = ctk.get("reasoning_effort")
@@ -2738,11 +3282,19 @@ def _history_arguments(fn: dict) -> dict:
     args = fn.get("arguments", {})
     if isinstance(args, str):
         try:
-            args = json.loads(args)
+            args = _strict_json(args)
+        except UnicodeEncodeError as exc:
+            raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
         except ValueError as exc:
             raise ChatRequestError("Tool call arguments must be a JSON object") from exc
     if not isinstance(args, dict):
         raise ChatRequestError("Tool call arguments must be a JSON object")
+    try:
+        json.dumps(args, ensure_ascii=False, allow_nan=False).encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
+    except ValueError as exc:
+        raise ChatRequestError("Tool call arguments contain a non-finite number") from exc
     return args
 
 
@@ -2996,6 +3548,9 @@ def _format_muse_segments(messages: list[dict], tools: list | None = None, tool_
     return segs
 
 
+_TOOL_MARK = "\x00ARCANEMARK"  # prefix of every ToolPrompt marker key
+
+
 def _check_tool_history(req: dict, messages: list[dict]) -> bool:
     """Reject legacy function calls and misplaced tool fields. True if the messages have tool calls or results."""
     if req.get("functions") not in (None, []) or req.get("function_call") not in (None, "none"):
@@ -3076,23 +3631,45 @@ def _precheck_tools(req: dict, messages: list[dict]) -> None:
             _check_tool_result(m)
 
 
+def _order_tool_results(messages: list[dict], out: list[dict]) -> None:
+    """Sort each run of tool results in out (parallel to messages) into the order of the calls they answer.
+
+    [TOOL_RESULTS] carries no call ID, so order is the only thing that pairs a result with its call.
+    """
+    ids: list[Any] = []
+    start = 0
+    for _, group in itertools.groupby(messages, key=lambda m: m.get("role")):
+        run = list(group)
+        end = start + len(run)
+        if run[0].get("role") == "assistant":
+            ids = [call.get("id") for m in run for call in m.get("tool_calls") or []]
+        elif run[0].get("role") == "tool":
+            rank = {cid: i for i, cid in enumerate(ids) if cid}
+            out[start:end] = sorted(out[start:end], key=lambda m: rank.get(m.get("tool_call_id"), len(ids)))
+            ids = []
+        start = end
+
+
 class ToolPrompt:
     """Keep generated protocol delimiters separate from untrusted message and schema text."""
 
-    def __init__(self, dialect: str, template: str):
+    def __init__(self, dialect: str, template: str, model_name: str = ""):
         self.dialect = dialect
         self.template = template
+        self.model_name = model_name
         self.markers: dict[str, str] = {}
         self.call_tools: list[dict] = []
         self.inkling_tools = []
         self.muse_tools: list[dict] = []
         # deepseek_dsml on a deepseek41 worker: the declared tools that _format_deepseek41_segments renders itself.
         self.dsml_tools: list[dict] = []
+        # mistral_deepseek on a nemochonk worker: the declared tools that format_chat_segments renders itself.
+        self.mistral_tools: list[dict] | None = None
 
     def marker(self, text: str) -> str:
         if not text:
             return ""
-        key = "\x00ARCANEMARK" + uuid.uuid4().hex + "\x00"
+        key = _TOOL_MARK + uuid.uuid4().hex + "\x00"
         self.markers[key] = text
         return key
 
@@ -3128,6 +3705,8 @@ class ToolPrompt:
             body = "[" + name + "(" + ", ".join(f"{k}={v!r}" for k, v in args.items()) + ")]"
         elif self.dialect == "inkling2":
             body = _tool_json({"name": name, "args": args})
+        elif left == "[TOOL_CALLS]" and _MISTRAL_ARGS in self.template:
+            body = name + mark(_MISTRAL_ARGS) + _tool_json(args)
         elif left == "[TOOL_CALLS]":
             body = "[" + body + "]"
         elif left == "<｜tool▁call▁begin｜>":
@@ -3186,6 +3765,10 @@ class ToolPrompt:
         # --tool-dialect deepseek_dsml get the same DSML text inside their own turns.
         dsml = self.dialect == "deepseek_dsml"
         dsml_native = dsml and arch == "deepseek41"
+        # Mistral v15 templates write [TOOL_CALLS]name[ARGS]{...} per call, not one JSON list. NemoChonk also gets
+        # its tool list and results in the template's own turns, see _format_nemochonk_segments.
+        mistral_v15 = self.dialect == "mistral_deepseek" and (_MISTRAL_ARGS in self.template or arch == "nemochonk")
+        nemochonk_native = self.dialect == "mistral_deepseek" and arch == "nemochonk"
         out = []
         id_names = {}
         for msg in messages:
@@ -3203,7 +3786,16 @@ class ToolPrompt:
                         if not isinstance(cid, str):
                             raise ChatRequestError("Tool call IDs must be strings")
                         id_names[cid] = fn["name"]
-                    if self.dialect == "mistral_deepseek" and tool_markers(self.dialect, self.template)[0] == "[TOOL_CALLS]":
+                    if mistral_v15:
+                        # The template writes an argument string as it is; args above only validated it.
+                        raw = fn.get("arguments")
+                        raw = raw if isinstance(raw, str) else _template_tojson(args)
+                        try:
+                            raw.encode("utf-8", "strict")
+                        except UnicodeEncodeError as exc:
+                            raise ChatRequestError("Tool call arguments contain an invalid Unicode surrogate") from exc
+                        rendered.append(self.marker("[TOOL_CALLS]") + fn["name"] + self.marker(_MISTRAL_ARGS) + raw)
+                    elif self.dialect == "mistral_deepseek" and tool_markers(self.dialect, self.template)[0] == "[TOOL_CALLS]":
                         entry = {"name": fn["name"], "arguments": args}
                         if cid is not None:
                             entry["id"] = cid
@@ -3218,7 +3810,7 @@ class ToolPrompt:
                         rendered = [self.marker("[TOOL_CALLS]"), _tool_json(mistral_calls)]
                     elif dsml_calls:
                         rendered = [self.marked(_dsml_calls_segments(dsml_calls))]
-                    elif rendered and self.dialect == "mistral_deepseek":
+                    elif rendered and self.dialect == "mistral_deepseek" and not mistral_v15:
                         rendered = [self.marker(_DEEPSEEK_GROUP[0]), *rendered, self.marker(_DEEPSEEK_GROUP[1])]
                     content = m.get("content") or ""
                     if isinstance(content, list):
@@ -3239,6 +3831,14 @@ class ToolPrompt:
                     m["name"] = name
                 elif dsml_native:
                     pass  # a <tool_result> block of the merged user turn
+                elif nemochonk_native:
+                    # Bare [TOOL_RESULTS]content[/TOOL_RESULTS]. Text and content parts stay as sent; other JSON is
+                    # written as JSON text.
+                    content = m["content"]
+                    if not isinstance(content, str) and not (isinstance(content, list) and all(
+                            isinstance(p, str) or (isinstance(p, dict) and isinstance(p.get("type"), str))
+                            for p in content)):
+                        m["content"] = _template_tojson(content)
                 elif dsml:
                     # The template's bare <tool_result>...</tool_result>, with no JSON envelope.
                     content = m.get("content")
@@ -3260,12 +3860,16 @@ class ToolPrompt:
                          (name or "") + self.gemma_value(value, self.marker) + self.marker("<tool_response|>")}
                 else:
                     # Native TC and several architecture templates accept only user/assistant turns.
-                    role = "tool" if (not native and arch.startswith("qwen") and self.dialect == "chatml_qwen") else "user"
+                    is_glm4_tool = not native and _is_glm4_model(arch, getattr(self, "model_name", ""))
+                    role = "tool" if (
+                        (not native and arch.startswith("qwen") and self.dialect == "chatml_qwen")
+                        or is_glm4_tool
+                    ) else "user"
                     tags = {"chatml_qwen": ("<tool_response>", "</tool_response>"),
                             "lfm3": ("<|tool_response_start|>", "<|tool_response_end|>"),
                             "gemma4": ("<|tool_response>", "<tool_response|>"),
                             "mistral_deepseek": ("[TOOL_RESULTS]", "[/TOOL_RESULTS]")}
-                    left, right = tags.get(self.dialect, ("", ""))
+                    left, right = ("", "") if is_glm4_tool else tags.get(self.dialect, ("", ""))
                     if self.dialect == "mistral_deepseek" and "tool▁call▁begin" in self.template:
                         left, right = "<｜tool▁output▁begin｜>", "<｜tool▁output▁end｜>"
                     result = {"tool_call_id": cid, "name": name}
@@ -3281,6 +3885,20 @@ class ToolPrompt:
             out.append(m)
         if muse_native:
             return out  # Keep ATEM history and multimodal results structured until image marking.
+        if nemochonk_native:
+            _order_tool_results(messages, out)
+            if names:
+                self.mistral_tools = list(tools)
+                if choice != "auto":  # The template has no tool_choice; the default renders the tool list alone.
+                    head = out[0] if out and out[0].get("role") in ("system", "developer") else None
+                    content = head.get("content") if head else None
+                    if head is None:
+                        out.insert(0, {"role": "system", "content": instruction})
+                    elif isinstance(content, list):
+                        out[0] = {**head, "content": [*content, {"type": "text", "text": "\n\n" + instruction}]}
+                    else:
+                        out[0] = {**head, "content": content + "\n\n" + instruction if content else instruction}
+            return out
         if names and dsml:
             # The template has no tool_choice; the default (auto) renders the tool list alone.
             note = "" if choice == "auto" else instruction
@@ -3507,6 +4125,38 @@ def _parse_strict_bool(value: Any, field: str) -> bool:
     raise ChatRequestError(f"Unsupported boolean value for {field!r}: {value!r}")
 
 
+def _thinking_explicitly_disabled(req: dict[str, Any]) -> bool:
+    """True when the caller explicitly requested thinking=disabled / enable_thinking=False / think=false / reasoning.effort=none."""
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
+        val = source.get(key)
+        if val is not None:
+            return not (_parse_think_param(val, key) if key == "think" else _parse_thinking_flag(val, key))
+    raw_effort: Any = None
+    for src in (ctk.get("reasoning_effort"), req.get("reasoning_effort")):
+        if src is not None and str(src).strip():
+            raw_effort = src
+            break
+    if raw_effort is None:
+        reasoning = req.get("reasoning")
+        if isinstance(reasoning, dict) and reasoning.get("effort") is not None:
+            raw_effort = reasoning.get("effort")
+    if raw_effort is None:
+        return False
+    if isinstance(raw_effort, bool):
+        return not raw_effort
+    if isinstance(raw_effort, (int, float)):
+        return float(raw_effort) == 0.0
+    if isinstance(raw_effort, str):
+        return raw_effort.strip().lower() in _THINKING_EFFORT_OFF
+    return False
+
+
 def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str:
     """Wave-8G Qwen4 (qwen4exp) effort: off | low | high | xhigh, rendered as the official system turn.
 
@@ -3530,15 +4180,24 @@ def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str
 
     thinking: Any = None
     thinking_field = "enable_thinking"
-    for source, key in ((ctk, "enable_thinking"), (req, "enable_thinking"), (ctk, "thinking"), (req, "thinking")):
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
         if source.get(key) is not None:
             thinking = source[key]
             thinking_field = key
             break
     if thinking is not None:
-        # An explicit enable_thinking/thinking switch wins on conflict (as _resolve_thinking always let it).
-        if not _parse_thinking_flag(thinking, thinking_field):
+        # An explicit enable_thinking/thinking/think switch wins on conflict (as _resolve_thinking always let it).
+        is_on = _parse_think_param(thinking, thinking_field) if thinking_field == "think" else _parse_thinking_flag(thinking, thinking_field)
+        if not is_on:
             return "low" if muse else "off"
+        if thinking_field == "think" and isinstance(thinking, str):
+            norm_think = normalize_reasoning_effort(thinking)
+            if norm_think not in (None, "off"):
+                return "medium" if muse and thinking.strip().lower() == "medium" else norm_think
         return effort if effort not in (None, "off") else "high"
     if muse:
         if effort == "off" or (effort is None and str(req.get("model") or "").lower().endswith("-chat")):
@@ -3549,10 +4208,76 @@ def _resolve_reasoning_effort(req: dict[str, Any], *, muse: bool = False) -> str
     return "off"
 
 
+# The efforts of the NemoChonk template's [MODEL_SETTINGS] block, and the accepted aliases.
+_NEMOCHONK_EFFORTS = {
+    "minimal": "low", "low": "low", "medium": "high", "high": "high", "on": "high", "enabled": "high", "true": "high",
+    "yes": "high", "1": "high", "xhigh": "max", "max": "max",
+}
+
+
+def _resolve_nemochonk_thinking(req: dict[str, Any], json_cmd: bytes | None) -> tuple[str, str, bool]:
+    """(mode, effort, suppress) for one chat request.
+
+    mode is how the prompt ends: "open" ([THINK]), "closed" ([THINK][/THINK]) or "auto" (the bare template, where the
+    model decides). effort is the low|high|max of [MODEL_SETTINGS]. suppress drops reasoning written anyway. An
+    explicit enable_thinking/thinking switch wins over reasoning_effort, as in _resolve_reasoning_effort.
+
+    With no switch and no effort, "auto" deliberately sends effort "low" where the template defaults to "high": it
+    keeps ordinary coding and tool turns fast. Ask for "high" with reasoning_effort or enable_thinking.
+    """
+    closed = ("closed", "low", True)
+    if json_cmd is not None:
+        return closed
+    ctk = req.get("chat_template_kwargs")
+    ctk = ctk if isinstance(ctk, dict) else {}
+    reasoning = req.get("reasoning")
+    enabled: bool | None = None
+    for source, key in (
+        (ctk, "enable_thinking"), (req, "enable_thinking"),
+        (ctk, "thinking"), (req, "thinking"),
+        (ctk, "think"), (req, "think"),
+    ):
+        if source.get(key) is not None:
+            val = source[key]
+            enabled = _parse_think_param(val, key) if key == "think" else _parse_thinking_flag(val, key)
+            break
+    effort: str | None = None
+    for raw in (ctk.get("reasoning_effort"), req.get("reasoning_effort"),
+                reasoning.get("effort") if isinstance(reasoning, dict) else None):
+        if raw is None or not str(raw).strip():
+            continue
+        level = str(raw).strip().lower()  # True/False and 0/1 spell the switch names
+        if level in _THINKING_EFFORT_OFF:
+            enabled = False if enabled is None else enabled
+        elif level in _THINKING_EFFORT_ON:
+            enabled = True if enabled is None else enabled
+            effort = _NEMOCHONK_EFFORTS[level]
+        else:
+            raise ChatRequestError(f"Unsupported reasoning_effort {raw!r}; expected none/off/disabled/0 or "
+                                   "minimal/low/medium/high/xhigh/max/on/1")
+        break
+    if enabled is None and str(req.get("model") or "").lower().endswith("-chat"):
+        enabled = False
+    if enabled is None:
+        return "auto", "low", False
+    return ("open", effort or "high", False) if enabled else closed
+
+
+def _nemochonk_json_schema(json_cmd: bytes | None) -> dict[str, Any] | None:
+    """The json_schema entry of [MODEL_SETTINGS] for a J command of _parse_structured_output, as in the template."""
+    if json_cmd is None:
+        return None
+    schema = json_cmd.partition(b"J schema_hex ")[2]
+    return json.loads(bytes.fromhex(schema.decode("ascii"))) if schema else {
+        "anyOf": [{"type": "object"}, {"type": "array"}]}
+
+
 def _resolve_preserve_thinking(req: dict[str, Any]) -> bool:
     ctk = req.get("chat_template_kwargs")
     if isinstance(ctk, dict) and ctk.get("preserve_thinking") is not None:
         return _parse_strict_bool(ctk["preserve_thinking"], "preserve_thinking")
+    if req.get("preserve_thinking") is not None:
+        return _parse_strict_bool(req["preserve_thinking"], "preserve_thinking")
     return True
 
 
@@ -3668,9 +4393,14 @@ def _resolve_inkling_effort(req: dict[str, Any]) -> float:
     ctk = ctk if isinstance(ctk, dict) else {}
     thinking = req.get("thinking")
     off = False
-    for val, name in ((req.get("enable_thinking"), "enable_thinking"), (ctk.get("enable_thinking"), "enable_thinking"),
-                      (thinking if not isinstance(thinking, dict) else None, "thinking")):
-        if val is not None and not _parse_strict_bool(val, name):
+    for val, name in (
+        (req.get("enable_thinking"), "enable_thinking"),
+        (ctk.get("enable_thinking"), "enable_thinking"),
+        (thinking if not isinstance(thinking, dict) else None, "thinking"),
+        (req.get("think"), "think"),
+        (ctk.get("think"), "think"),
+    ):
+        if val is not None and not (_parse_think_param(val, name) if name == "think" else _parse_strict_bool(val, name)):
             off = True
     if isinstance(thinking, dict) and thinking.get("type") == "disabled":
         off = True
@@ -3837,11 +4567,16 @@ def _resolve_deepseek41_thinking(req: dict[str, Any]) -> tuple[bool, int, bool]:
             raise ChatRequestError(f'Invalid thinking_mode {mode!r}; expected "thinking" or "chat"')
         thinking = mode == "thinking"
     else:
-        for source, key in ((ctk, "thinking"), (ctk, "enable_thinking"), (req, "thinking"), (req, "enable_thinking")):
+        for source, key in (
+            (ctk, "thinking"), (ctk, "enable_thinking"), (ctk, "think"),
+            (req, "thinking"), (req, "enable_thinking"), (req, "think"),
+        ):
             value = source.get(key)
             if value is None:
                 continue
-            if isinstance(value, dict):
+            if key == "think":
+                thinking = _parse_think_param(value, key)
+            elif isinstance(value, dict):
                 kind = value.get("type")
                 if kind not in ("enabled", "disabled", "adaptive"):
                     raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
@@ -4021,6 +4756,10 @@ def _format_deepseek41_segments(
 
 
 QWEN35_ARCHS = ("qwen35", "qwen35moe")
+# minicpmo5_5 / zyxt run on the Qwen3.5 graph with ChatML framing but without Qwen3.5's default thinking tags
+# (mirrors tokenizer.hpp is_qwen_chat_arch() vs is_thinking_qwen_arch()).
+QWEN35_ALIAS_ARCHS = ("minicpmo5_5", "zyxt")
+QWEN35_FAMILY_ARCHS = QWEN35_ARCHS + QWEN35_ALIAS_ARCHS
 QWEN35_CHAT_FRAMINGS = ("preserve", "official_trim")
 
 
@@ -4032,6 +4771,137 @@ def _qwen35_chat_framing(value: str) -> str:
     return value
 
 
+def _format_nemochonk_segments(
+    messages: list[dict[str, Any]],
+    effort: str,
+    think_mode: str,
+    tools: list[dict] | None,
+    msg_text: Callable[[dict[str, Any]], str],
+    json_schema: dict[str, Any] | None = None,
+) -> tuple[list[tuple[str, bool]], list[str], bool]:
+    """The NemoChonk GGUF's chat_template (mistral_common v15, text subset) as (text, allow_special) pairs.
+
+    Consecutive user or assistant messages are one turn, their texts joined by a blank line; an assistant turn ends
+    with all its tool calls and one </s>. Tool results stand outside [INST]. The tool list and [MODEL_SETTINGS]
+    precede the first user turn. Adjacent texts share one segment, so the ids equal those of the flat string.
+    The template has no generation prompt: think_mode "open" appends [THINK], "closed" an empty [THINK][/THINK].
+    A final assistant message with prefix=true is continued instead: no </s> and no think tail follow it.
+    """
+    if think_mode not in ("open", "closed", "auto"):
+        raise ValueError(f"unknown NemoChonk think mode {think_mode!r}")
+    segs: list[tuple[str, bool]] = [("<s>", True)]
+
+    def text(body: str) -> None:
+        if body and not segs[-1][1]:
+            segs[-1] = (segs[-1][0] + body, False)
+        elif body:
+            segs.append((body, False))
+
+    def block(tag: str, body: str) -> None:
+        segs.append((f"[{tag}]", True))
+        text(body)
+        segs.append((f"[/{tag}]", True))
+
+    def role_of(m: dict[str, Any]) -> str:
+        role = str(m.get("role") or "user")
+        return "system" if role == "developer" else role
+
+    first_user = True
+    continued = in_think = False  # the prompt ends in an unfinished assistant turn / in its open [THINK]
+    for role, group in itertools.groupby(messages, key=role_of):
+        turn = list(group)
+        continued = in_think = False
+        if role == "system":
+            for m in turn:
+                block("SYSTEM_PROMPT", msg_text(m))
+        elif role == "user":
+            if first_user:
+                first_user = False
+                if tools:
+                    specs = []
+                    for tool in tools:
+                        fn = tool.get("function", tool)
+                        specs.append({"type": "function", "function": {
+                            "name": fn["name"], "description": fn.get("description") or "",
+                            "parameters": fn.get("parameters") or {}}})
+                    block("AVAILABLE_TOOLS", "[" + ", ".join(map(_template_tojson, specs)) + "]")
+                settings = {} if json_schema is None else {"json_schema": json_schema}
+                block("MODEL_SETTINGS", _template_tojson({**settings, "reasoning_effort": effort}))
+            block("INST", "\n\n".join(filter(None, map(msg_text, turn))))
+        elif role == "assistant":
+            # Runs of ["text", body] and ["think" | "open", thought] per message; "open" has no [/THINK].
+            runs: list[list[list[str]]] = []
+            calls = ""
+            for m in turn:
+                run: list[list[str]] = []
+                thought = m.get("reasoning_content") or m.get("reasoning")
+                if isinstance(thought, str) and thought:
+                    run.append(["think", thought])
+                content = m.get("content")
+                for part in content if isinstance(content, list) else [content]:
+                    if isinstance(part, dict) and part.get("type") == "thinking":
+                        if not isinstance(part.get("thinking"), str):
+                            raise ChatRequestError("A thinking content part needs a thinking string")
+                        run.append(["think" if part.get("closed", True) else "open", part["thinking"]])
+                        continue
+                    # ToolPrompt appended this message's calls to its text. They belong at the end of the whole turn.
+                    body, mark, call = msg_text({"content": [part] if isinstance(content, list) else part}).partition(
+                        _TOOL_MARK)
+                    calls += mark + call
+                    if body and run and run[-1][0] == "text":
+                        run[-1][1] += body
+                    elif body:
+                        run.append(["text", body])
+                runs.append(run)
+            flat = [item for run in runs for item in run]
+            if flat and all(kind == "text" for kind, _ in flat):
+                flat[-1][1] = flat[-1][1].rstrip(" ")
+            after_text = False
+            for run in runs:
+                sep = "\n\n" if after_text else ""
+                for kind, body in run:
+                    after_text = kind == "text"
+                    if after_text:
+                        text(sep + body)
+                    else:
+                        segs.append(("[THINK]", True))
+                        text(body)
+                        if kind == "think":
+                            segs.append(("[/THINK]", True))
+                    sep = ""
+            text(calls)
+            continued = turn[-1].get("prefix") is True
+            in_think = continued and not calls and bool(flat) and flat[-1][0] == "open"
+            if not continued:
+                segs.append(("</s>", True))
+        elif role == "tool":
+            for m in turn:
+                block("TOOL_RESULTS", msg_text(m))
+        else:
+            raise ChatRequestError(f"Unsupported NemoChonk message role {role!r}")
+    if continued:
+        return segs, ["</s>"], in_think
+    if think_mode != "auto":
+        segs.append(("[THINK]", True))
+        if think_mode == "closed":
+            segs.append(("[/THINK]", True))
+    return segs, ["</s>"], think_mode == "open"
+
+
+def _strip_empty_assistant_reasoning(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop empty/whitespace reasoning_content from assistant history so it is never replayed (#7114/#34177)."""
+    out: list[dict[str, Any]] = []
+    changed = False
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "assistant" and "reasoning_content" in m:
+            rc = m.get("reasoning_content")
+            if rc is None or (isinstance(rc, str) and not rc.strip()):
+                m = {k: v for k, v in m.items() if k != "reasoning_content"}
+                changed = True
+        out.append(m)
+    return out if changed else messages
+
+
 def format_chat_segments(
     arch: str,
     messages: list[dict[str, Any]],
@@ -4040,13 +4910,18 @@ def format_chat_segments(
     reasoning_effort: str | None = None,
     preserve_thinking: bool = True,
     qwen35_chat_framing: str = "preserve",
+    *,
+    mistral_tools: list[dict] | None = None,
+    nemochonk_think_mode: str = "auto",
+    nemochonk_json_schema: dict[str, Any] | None = None,
 ) -> tuple[list[tuple[str, bool]], list[str], bool]:
     """Build architecture-accurate (segment_text, allow_special) pairs + stop strings + started_in_think.
 
     Keeping structural markers (allow_special=True) separate from message bodies (allow_special=False)
     prevents prompt injection via control tokens inside user content.
     qwen4exp follows the official Qwen4 chat_template.jinja; reasoning_effort (off|low|high|xhigh) wins over
-    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing.
+    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing, and only
+    nemochonk uses mistral_tools and the nemochonk_* arguments (see _format_nemochonk_segments).
     """
     low = f"{arch} {model_name}".lower()
     segs: list[tuple[str, bool]] = []
@@ -4082,6 +4957,11 @@ def format_chat_segments(
             {"reasoning_effort": reasoning_effort} if reasoning_effort is not None
             else {"enable_thinking": bool(enable_thinking)})
         return _format_deepseek41_segments(messages, thinking=thinking, budget=budget)
+
+    if arch == "nemochonk":
+        level = _NEMOCHONK_EFFORTS.get(str(reasoning_effort or "").strip().lower(), "high" if enable_thinking else "low")
+        return _format_nemochonk_segments(messages, level, nemochonk_think_mode, mistral_tools, _msg_text,
+                                          nemochonk_json_schema)
 
     if arch == "phi3":
         for m in messages:
@@ -4124,7 +5004,7 @@ def format_chat_segments(
         segs.append(("model\n", False))
         return segs, ["<turn|>", "<eos>"], False
 
-    if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_ARCHS) and "deepseek" not in low:
+    if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_FAMILY_ARCHS) and "deepseek" not in low:
         trim = arch in QWEN35_ARCHS and _qwen35_chat_framing(qwen35_chat_framing) == "official_trim"
         for m in messages:
             role = str(m.get("role") or "user")
@@ -4154,6 +5034,57 @@ def format_chat_segments(
                 segs.append(("</think>", True))
                 segs.append(("\n\n", False))
         return segs, ["<|im_end|>", "<|endoftext|>"], started_in_think
+
+    if _is_glm4_model(arch, model_name):
+        # zai-org/GLM-4.7-Flash chat_template.jinja (trim_blocks=True, lstrip_blocks=True).
+        last_user_index = max(
+            (i for i, m in enumerate(messages) if str(m.get("role") or "user") == "user"),
+            default=-1,
+        )
+        segs.extend([("[gMASK]", True), ("<sop>", True)])
+        for i, m in enumerate(messages):
+            role = str(m.get("role") or "user")
+            content = _msg_text(m)
+            if role in ("system", "developer"):
+                segs.append(("<|system|>", True))
+                segs.append((content, False))
+            elif role == "user":
+                segs.append(("<|user|>", True))
+                segs.append((content, False))
+            elif role == "assistant":
+                segs.append(("<|assistant|>", True))
+                rc_field = m.get("reasoning_content")
+                if isinstance(rc_field, str):
+                    reasoning = rc_field
+                elif "</think>" in content:
+                    parts = content.split("</think>")
+                    head = parts[0].rstrip("\n")
+                    reasoning = head.split("<think>")[-1].lstrip("\n")
+                    content = parts[-1].lstrip("\n")
+                else:
+                    reasoning = ""
+                r = reasoning.strip()
+                if i > last_user_index and r:
+                    segs.append(("<think>", True))
+                    segs.append((r, False))
+                    segs.append(("</think>", True))
+                else:
+                    segs.append(("</think>", True))
+                body = content.strip()
+                if body:
+                    segs.append((body, False))
+            elif role == "tool":
+                prev_role = str(messages[i - 1].get("role") or "user") if i > 0 else None
+                if prev_role != "tool":
+                    segs.append(("<|observation|>", True))
+                segs.extend([("<tool_response>", True), (content, False), ("</tool_response>", True)])
+            elif role == "observation":
+                segs.append(("<|observation|>", True))
+                segs.append((content, False))
+        segs.append(("<|assistant|>", True))
+        started_in_think = bool(enable_thinking)
+        segs.append(("<think>", True) if started_in_think else ("</think>", True))
+        return segs, ["<|endoftext|>", "<|user|>", "<|observation|>"], started_in_think
 
     if "deepseek" in low:
         for m in messages:
@@ -4252,9 +5183,10 @@ def validate_decode_wire(decode_wire: str | None, mode: str) -> None:
         raise ValueError("--decode-wire bf16 is lossy and cannot run --mode lossless; use --mode balanced or speed")
 
 
-def _env_flag_enabled(name: str, default: bool = True) -> bool:
+def _env_flag_enabled(name: str, default: bool = True, env: Mapping[str, str] | None = None) -> bool:
     """Mirror b70::env_flag's atoi-style prefix for ordinary integer values."""
-    raw = os.environ.get(name)
+    source = os.environ if env is None else env
+    raw = source.get(name)
     if raw is None or raw == "":
         return default
     # Nonempty whitespace or a non-numeric prefix converts to zero.
@@ -5363,6 +6295,8 @@ def _deepseek41_slot_cap() -> tuple[int, str]:
 
 
 def max_slots_for(arch: str) -> int:
+    if arch == "nemochonk":
+        return 1  # NemoChonkGraph keeps one sequence; b70_engine refuses --slots > 1
     return _deepseek41_slot_cap()[0] if arch == "deepseek41" else MAX_SLOTS
 
 
@@ -5533,7 +6467,7 @@ def validate_lookup_args(lookup: Any, slots: int, dflash: str, draft: str, mtp: 
 
 
 DRAFT_MTP_MAX = 4  # Gemma-4 / Qwen3.5-3.8 MTP --draft depth (b70_engine: --mtp 0..4 or --spec 1..4)
-MUSE_DFLASH_SPEC_MAX = 15  # Muse Glimmer DFlash-2 --draft depth (dflash.block_size=16, 1..15)
+MUSE_DFLASH_SPEC_MAX = 16  # Muse Glimmer DFlash-2 --draft depth (engine defaults bal_m16_q4k to 15; allow 1..16)
 
 
 def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int, mtp_adaptive: bool,
@@ -5552,18 +6486,31 @@ def validate_muse_args(card_groups: list[str], slots: int, dflash: str, mtp: int
 
 
 def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None, mtp: int, slots: int,
-                          *, spec_max: int = 7) -> None:
-    """--draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>, one sequence only.
+                          *, spec_max: int = 7, arch: str = "", cards_per_replica: int = 1) -> None:
+    """Validate --draft <drafter.gguf> [--spec N | --mtp N] and --vision <mmproj.gguf>.
 
     --draft is the Inkling-2 DFlash-2 drafter (--spec 1..7), the Muse Glimmer DFlash-2 drafter (--spec 1..15), the
     Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8 nextn MTP GGUF (depth --spec 1..4 or --mtp 0..4), the
     DeepSeek-V4.1 DSpark drafter (--spec 1..5, no --mtp) or the LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7,
     one card, one slot, no --vision). The depth is given once; b70_engine applies the arch-specific range (and
-    ignores --mtp for Inkling-2, which has no MTP head)."""
+    ignores --mtp for Inkling-2, which has no MTP head).
+
+    P0-3 single-card multi-slot rules (matching b70_engine.cpp):
+    - gemma4 on 1 card/replica accepts --draft or --vision with --slots 2..64 (slot 0 serial; wide text on all slots).
+    - qwen35 / qwen35moe on 1 card/replica accepts --draft with --slots > 1 (engine clamps to slot 0 with a NOTE).
+    - Multi-card TP (cards_per_replica > 1) and all other architectures still require --slots 1."""
+    arch_low = (arch or "").strip().lower()
+    single_card = cards_per_replica <= 1
     if draft:
         if dflash:
             raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
-        if slots != 1:
+        draft_slots_ok = (slots == 1) or (single_card and arch_low in ("gemma4", *QWEN35_FAMILY_ARCHS))
+        if not draft_slots_ok:
+            if arch_low in ("gemma4", *QWEN35_FAMILY_ARCHS) and not single_card:
+                raise ValueError(
+                    f"{arch_low} --draft with --slots > 1 requires 1 card per replica "
+                    f"(got {cards_per_replica} cards, --slots {slots})"
+                )
             raise ValueError(f"--draft requires --slots 1 (got {slots})")
         if mtp < -1 or mtp > DRAFT_MTP_MAX:
             raise ValueError(f"Invalid --mtp {mtp} with --draft; expected 0..{DRAFT_MTP_MAX} (or -1 auto) for MTP drafter depth")
@@ -5572,7 +6519,14 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
         if spec is not None and (spec < 1 or spec > spec_max):
             raise ValueError(f"Invalid --spec {spec}; expected 1..{spec_max} with --draft")
     if vision and slots > 1:
-        raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
+        vision_slots_ok = single_card and arch_low == "gemma4"
+        if not vision_slots_ok:
+            if arch_low == "gemma4" and not single_card:
+                raise ValueError(
+                    f"gemma4 --vision with --slots > 1 requires 1 card per replica "
+                    f"(got {cards_per_replica} cards, --slots {slots})"
+                )
+            raise ValueError(f"--vision requires --slots 1 (got {slots}); the wide worker protocol has no image command")
 
 
 def validate_minicpmo_omni_args(
@@ -5596,7 +6550,7 @@ def validate_minicpmo_omni_args(
         if val and val.startswith("-"):
             raise ValueError(f"{flag} needs a path that does not start with '-'")
     flag = "--audio" if audio else ("--tts" if tts else "--token2wav")
-    if arch and arch not in ("qwen35", "qwen35moe"):
+    if arch and arch not in QWEN35_FAMILY_ARCHS:
         raise ValueError(f"{flag} requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got arch={arch})")
     if slots != 1:
         raise ValueError(f"{flag} requires --slots 1 (got {slots})")
@@ -6238,10 +7192,39 @@ def _video_frames(part: dict) -> list[tuple[str | _RGBFrame, float | None]]:
     return [(frame, at) for frame, at in _extract_video_frames(video, limit)]
 
 
+_MAX_IMAGES_PER_REQUEST = 16
+
+
+def _count_chat_image_parts(messages: Any) -> int:
+    """Count image content parts across OpenAI/Anthropic/Responses/Ollama-normalized chat messages."""
+    if not isinstance(messages, list):
+        return 0
+    total = 0
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") in ("image_url", "input_image", "image"):
+                    total += 1
+    return total
+
+
+def _validate_chat_image_count(messages: Any) -> None:
+    """Reject requests carrying >16 images with HTTP 400 (never 503) before worker/slot dispatch."""
+    count = _count_chat_image_parts(messages)
+    if count > _MAX_IMAGES_PER_REQUEST:
+        raise ChatRequestError(
+            f"Too many images in a single request: {count} (maximum is {_MAX_IMAGES_PER_REQUEST})"
+        )
+
+
 def _mark_chat_images(messages: list[dict], engine: Any, vision_helper: Any = None,
                       audio_helper: Any = None, video_audio: bool = False, *,
                       default_max_slice_nums: int = MINICPMO_DEFAULT_MAX_SLICE_NUMS
                       ) -> tuple[list[dict], dict[str, _ImageSource | _RGBFrame | _VideoSource]]:
+    _validate_chat_image_count(messages)
     images = {}
     marked = []
     # One native V block per video only when the worker encodes video itself; a --vision-helper or a
@@ -7539,19 +8522,97 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", *QWEN35_FAMILY_ARCHS, "deepseek41", "muse-glimmer", "lfm2moe", "nemochonk")
+# Matches b70_engine.cpp's --spec 1..3 guard for nemochonk (NemoChonkGraph::kDefaultSpec = 3, kMaxSpec = 5 internally).
+NEMOCHONK_MTP_SPEC_MAX = 3
+
+
+def draft_spec_max(arch: str) -> int:
+    """Largest --spec accepted with --draft (the spec_max of validate_inkling_args)."""
+    return (MUSE_DFLASH_SPEC_MAX if arch == "muse-glimmer"
+            else NEMOCHONK_MTP_SPEC_MAX if arch == "nemochonk" else 7)
 
 
 def validate_draft_arch(draft: str, arch: str) -> None:
     """--draft is the Inkling-2 or Muse DFlash-2 drafter, the Gemma-4 gemma4-assistant MTP drafter, the Qwen3.5/3.8
-    nextn MTP GGUF (--spec 1..4), the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot) or the
-    LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7, one card, one slot)."""
+    nextn MTP GGUF (--spec 1..4), the DeepSeek-V4.1 DSpark drafter (--spec 1..5, 1..8 cards, one slot), the
+    LFM2.5 MoE (lfm2moe) DSpark drafter (--spec 1..7, one card, one slot) or the NemoChonk MTP GGUF (--spec 1..3,
+    1, 2 or 4 cards, one slot)."""
     if draft and arch not in DRAFT_ARCHS:
         raise ValueError(
-            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 MTP / DeepSeek-V4.1 or LFM2.5 MoE DSpark"
-            f" drafter) requires an Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8, DeepSeek-V4.1 or LFM2.5 MoE"
-            f" (lfm2moe) model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
+            f"--draft (Inkling-2 or Muse DFlash-2 / Gemma-4 / Qwen3.5-3.8 / NemoChonk MTP / DeepSeek-V4.1 or"
+            f" LFM2.5 MoE DSpark drafter) requires an Inkling-2, Muse Glimmer, Gemma-4, Qwen3.5/3.8, DeepSeek-V4.1,"
+            f" LFM2.5 MoE (lfm2moe) or NemoChonk model, but the engine loaded arch={arch!r} (use --dflash for Qwen4)"
         )
+
+
+def validate_nemochonk_args(arch: str, draft: str, dflash: str, spec: int | None, mtp: int) -> None:
+    """NemoChonk drafts only with --draft <mtp-NemoChonk-*.gguf> [--spec 1..3]; b70_engine refuses the rest."""
+    if arch != "nemochonk":
+        return
+    if mtp > 0:
+        raise ValueError(f"NemoChonk does not take --mtp {mtp}; use --draft <mtp-NemoChonk-*.gguf> [--spec 1..3]")
+    if spec is not None and not (draft or dflash):
+        raise ValueError(f"NemoChonk --spec {spec} needs --draft <mtp-NemoChonk-*.gguf>")
+
+
+_LORA_SCALE_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _parse_lora_spec(spec: str) -> tuple[str, float]:
+    """Parse a --lora PATH[:SCALE] value; default scale is 1.0.
+
+    Splits on the last ':' strictly after the last '/' or '\\'. Scale must be an ASCII
+    decimal float representable as a finite non-underflowing float32 (0.0 and negative
+    scales are allowed). Path must not start with '-' (matching b70_engine's --lora guard)
+    or contain control characters. Like --draft and --vision, file existence and GGUF
+    contents are validated by b70_engine rather than here.
+    """
+    if not isinstance(spec, str) or not spec:
+        raise ValueError("--lora requires a non-empty PATH[:SCALE]")
+    last_sep = max(spec.rfind("/"), spec.rfind("\\"))
+    last_colon = spec.rfind(":")
+    path = spec
+    scale = 1.0
+    is_win_drive_relative = (
+        last_sep == -1
+        and last_colon == 1
+        and spec[0].isascii()
+        and spec[0].isalpha()
+        and bool(spec[2:])
+        and not _LORA_SCALE_RE.fullmatch(spec[2:])
+    )
+    if last_colon > last_sep and not is_win_drive_relative:
+        path = spec[:last_colon]
+        scale_text = spec[last_colon + 1:]
+        if not _LORA_SCALE_RE.fullmatch(scale_text):
+            raise ValueError(f"Invalid --lora scale in {spec!r}; expected an ASCII decimal float")
+        mantissa = scale_text.split("e", 1)[0].split("E", 1)[0]
+        nonzero_text = any(ch in "123456789" for ch in mantissa)
+        try:
+            scale = float(scale_text)
+            if not math.isfinite(scale):
+                raise ValueError
+            scale_f32 = struct.unpack("<f", struct.pack("<f", scale))[0]
+            if not math.isfinite(scale_f32) or (nonzero_text and scale_f32 == 0.0):
+                raise ValueError
+        except (ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"Invalid --lora scale in {spec!r}; scale must be a finite float32-representable value"
+            ) from exc
+    if not path:
+        raise ValueError(f"--lora path must not be empty in {spec!r}")
+    if path.startswith("-"):
+        raise ValueError(f"--lora path must not start with '-' (use ./ or an absolute path): {path!r}")
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+        raise ValueError(f"--lora path must not contain newline or control characters: {spec!r}")
+    return path, scale
+
+
+def validate_lora_args(lora_specs) -> None:
+    """Validate repeatable --lora values before spawning workers (b70_engine checks the files)."""
+    for spec in lora_specs or ():
+        _parse_lora_spec(spec)
 
 
 def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec: int = 0) -> str:
@@ -7562,6 +8623,8 @@ def spec_label(spec_kind: str, mtp: int, mtp_adaptive: bool = False, dflash_spec
         return f"dspark(k={mtp})"
     if spec_kind == "lookup":
         return f"lookup(k={mtp})"
+    if spec_kind == "nemochonk-mtp":
+        return f"nemochonk-mtp(k={mtp or dflash_spec})"
     return f"{mtp}{'+adaptive' if mtp_adaptive else ''}"
 
 
@@ -7831,6 +8894,451 @@ def _validated_park_timeout(timeout_s: float) -> float:
     return float(timeout_s)
 
 
+class VramBudgetExceededError(RuntimeError):
+    """Raised before launching b70_engine when estimated model + KV + workspace exceeds VRAM budget."""
+
+    def __init__(self, message: str, *, estimate: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.estimate = dict(estimate)
+
+
+_OOM_STDERR_MARKERS = (
+    "out of memory",
+    "out_of_device_memory",
+    "out_of_host_memory",
+    "ur_result_error_out_of",
+    "ze_result_error_out_of",
+    "std::bad_alloc",
+    "bad_alloc",
+    "failed to allocate",
+    "cannot allocate",
+    "vram",
+)
+
+
+def _classify_engine_startup_failure(rc: int | None, stderr_lines: list[str]) -> str:
+    """Build an actionable diagnostic when b70_engine exits before @@READY (never silently swallow OOM)."""
+    tail = [ln.strip() for ln in stderr_lines if ln and ln.strip()][-8:]
+    joined_low = "\n".join(tail).lower()
+    is_oom = any(marker in joined_low for marker in _OOM_STDERR_MARKERS)
+    reason = "out_of_vram" if is_oom else "startup_crash"
+    rc_str = str(rc) if rc is not None else "unknown"
+    msg = f"b70_engine exited before @@READY (rc={rc_str}, reason={reason})"
+    if tail:
+        snippet = " | ".join(tail[-3:])
+        if len(snippet) > 480:
+            snippet = snippet[-480:]
+        msg += f": {snippet}"
+    return msg
+
+
+def _gguf_kv_dims(path: Path) -> dict[str, Any]:
+    """Read GGUF architecture + KV-cache geometry (scalar or per-layer array) for VRAM estimation."""
+    scalar_sizes = (1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8)
+    read_u64 = struct.Struct("<Q").unpack_from
+    info: dict[str, Any] = {}
+    with path.open("rb") as fh, mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if data[:4] != b"GGUF":
+            return info
+        version, _, fields = struct.unpack_from("<IQQ", data, 4)
+        if version not in (2, 3):
+            return info
+        pos = 24
+        max_meta_end = min(len(data), 64 * 1024 * 1024)
+        for _ in range(fields):
+            if pos + 12 > max_meta_end:
+                break
+            klen, = read_u64(data, pos)
+            pos += 8
+            if klen > 256 or pos + klen + 4 > max_meta_end:
+                break
+            key_b = data[pos:pos + klen]
+            pos += klen
+            kind, = struct.unpack_from("<I", data, pos)
+            pos += 4
+            is_arr = kind == 9
+            count = 1
+            if is_arr:
+                if pos + 12 > max_meta_end:
+                    break
+                kind, count = struct.unpack_from("<IQ", data, pos)
+                pos += 12
+            key_s: str | None = None
+            if (key_b == b"general.architecture"
+                    or key_b.endswith((b".block_count", b".embedding_length", b".attention.head_count",
+                                       b".attention.head_count_kv", b".attention.key_length",
+                                       b".attention.value_length", b".attention.key_length_swa",
+                                       b".attention.value_length_swa", b".attention.sliding_window",
+                                       b".attention.sliding_window_pattern", b".attention.shared_kv_layers"))):
+                key_s = key_b.decode("utf-8", errors="replace")
+            if kind == 8:
+                if not is_arr and key_s is not None:
+                    if pos + 8 > max_meta_end:
+                        break
+                    slen, = read_u64(data, pos)
+                    pos += 8
+                    if slen > 4096 or pos + slen > max_meta_end:
+                        break
+                    info[key_s] = data[pos:pos + slen].decode("utf-8", errors="replace")
+                    pos += slen
+                else:
+                    if count > 2_000_000:
+                        break
+                    for _ in range(count):
+                        if pos + 8 > max_meta_end:
+                            return info
+                        slen, = read_u64(data, pos)
+                        if slen > max_meta_end - (pos + 8):
+                            return info
+                        pos += 8 + slen
+            elif kind < len(scalar_sizes) and scalar_sizes[kind]:
+                elem_sz = scalar_sizes[kind]
+                total_sz = count * elem_sz
+                if pos + total_sz > max_meta_end:
+                    break
+                if key_s is not None and kind in _GGUF_INTEGER_KINDS:
+                    fmt = _GGUF_INTEGER_KINDS[kind]
+                    if not is_arr:
+                        info[key_s], = struct.unpack_from(fmt, data, pos)
+                    elif count <= 512:
+                        info[key_s] = [struct.unpack_from(fmt, data, pos + i * elem_sz)[0] for i in range(count)]
+                elif key_s is not None and kind == 7:  # bool or bool array
+                    if not is_arr:
+                        info[key_s] = bool(data[pos])
+                    elif count <= 512:
+                        info[key_s] = [bool(data[pos + i]) for i in range(count)]
+                pos += total_sz
+            else:
+                break
+    return info
+
+
+def _total_gguf_weight_bytes(model_path: Path) -> int:
+    """Sum file size across split GGUF shards (*-00001-of-0000N.gguf) or return single-file size."""
+    try:
+        size = model_path.stat().st_size
+    except OSError:
+        return 0
+    m = re.match(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", model_path.name, re.IGNORECASE)
+    if not m:
+        return size
+    prefix, _, total_s = m.groups()
+    total = int(total_s)
+    if total <= 1 or total > 64:
+        return size
+    acc = 0
+    for idx in range(1, total + 1):
+        shard = model_path.parent / f"{prefix}-{idx:05d}-of-{total_s}.gguf"
+        try:
+            acc += shard.stat().st_size
+        except OSError:
+            return size
+    return acc
+
+
+def _safetensors_dir_vram_meta(model_dir: Path) -> tuple[int, dict[str, Any]] | None:
+    """Sum *.safetensors (or *.bin) weights and read config.json KV geometry for safetensors directories."""
+    weight_files = sorted(model_dir.glob("*.safetensors"))
+    if not weight_files:
+        weight_files = sorted(model_dir.glob("*.bin"))
+    total_bytes = 0
+    for wf in weight_files:
+        with suppress(OSError):
+            if wf.is_file():
+                total_bytes += wf.stat().st_size
+    if total_bytes < 1024:
+        return None
+    cfg_path = model_dir / "config.json"
+    cfg: dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            raw_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw_cfg, dict):
+                cfg = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else raw_cfg
+        except (OSError, ValueError):
+            cfg = {}
+    arch = str(cfg.get("model_type") or "safetensors").lower()
+    n_layers = int(cfg.get("num_hidden_layers") or cfg.get("n_layer") or 0)
+    n_heads = int(cfg.get("num_attention_heads") or cfg.get("n_head") or 0)
+    n_kv = int(cfg.get("num_key_value_heads") or n_heads or 0)
+    n_embd = int(cfg.get("hidden_size") or cfg.get("n_embd") or 0)
+    hd = int(cfg.get("head_dim") or (n_embd // n_heads if n_heads > 0 and n_embd > 0 else 128))
+    swa_w = int(cfg.get("sliding_window") or 0)
+    meta: dict[str, Any] = {
+        "general.architecture": arch,
+        f"{arch}.block_count": max(1, n_layers) if n_layers > 0 else 1,
+        f"{arch}.embedding_length": n_embd,
+        f"{arch}.attention.head_count": n_heads,
+        f"{arch}.attention.head_count_kv": n_kv,
+        f"{arch}.attention.key_length": hd,
+        f"{arch}.attention.value_length": hd,
+    }
+    if swa_w > 0:
+        meta[f"{arch}.attention.sliding_window"] = swa_w
+    layer_types = cfg.get("layer_types")
+    if isinstance(layer_types, list) and layer_types:
+        meta[f"{arch}.attention.sliding_window_pattern"] = [
+            isinstance(t, str) and "sliding" in t.lower() for t in layer_types
+        ]
+    return total_bytes, meta
+
+
+def estimate_model_vram_budget(
+    model_path: str | Path,
+    *,
+    ctx: int,
+    slots: int = 1,
+    kv: str = "f16",
+    tp: int = 1,
+    swa_ring: bool = False,
+    draft_path: str | Path | None = None,
+    reserve_gib: float | None = None,
+) -> dict[str, Any] | None:
+    """Estimate per-card VRAM requirement (GiB) from GGUF or safetensors directory before spawning b70_engine.
+
+    Returns None when model_path is missing or lacks readable weight/config metadata (e.g. unit-test stubs).
+    """
+    path = Path(model_path)
+    if path.is_dir():
+        st_res = _safetensors_dir_vram_meta(path)
+        if st_res is None:
+            return None
+        raw_bytes, meta = st_res
+    elif path.is_file():
+        try:
+            raw_bytes = _total_gguf_weight_bytes(path)
+            if raw_bytes < 1024:
+                return None
+            meta = _gguf_kv_dims(path)
+        except (OSError, ValueError, struct.error):
+            return None
+    else:
+        return None
+    arch = str(meta.get("general.architecture") or "").lower()
+    if not arch:
+        return None
+    n_layers = meta.get(f"{arch}.block_count")
+    if not isinstance(n_layers, int) or n_layers <= 0:
+        return None
+
+    n_heads_raw = meta.get(f"{arch}.attention.head_count", 0)
+    n_embd = meta.get(f"{arch}.embedding_length", 0)
+    kv_heads_raw = meta.get(f"{arch}.attention.head_count_kv", n_heads_raw)
+    default_hd = (n_embd // n_heads_raw) if (isinstance(n_embd, int) and isinstance(n_heads_raw, int) and n_heads_raw > 0) else 128
+    k_len = int(meta.get(f"{arch}.attention.key_length") or default_hd)
+    v_len = int(meta.get(f"{arch}.attention.value_length") or k_len)
+    k_len_swa = int(meta.get(f"{arch}.attention.key_length_swa") or k_len)
+    v_len_swa = int(meta.get(f"{arch}.attention.value_length_swa") or k_len_swa)
+    swa_window = int(meta.get(f"{arch}.attention.sliding_window") or 0)
+    swa_pat = meta.get(f"{arch}.attention.sliding_window_pattern")
+    shared_kv = int(meta.get(f"{arch}.attention.shared_kv_layers") or 0)
+    owner_layers = max(1, n_layers - max(0, shared_kv))
+
+    kv_low = (kv or "f16").strip().lower()
+    if kv_low in ("q8", "q8_0", "int8"):
+        bytes_per_elem = 1.0 + (2.0 / 32.0)  # int8 + 1 fp16 scale per 32 elems
+    elif kv_low in ("fp4", "q4", "q4_0"):
+        bytes_per_elem = 0.5 + (2.0 / 32.0)
+    else:
+        bytes_per_elem = 2.0
+
+    tp_n = max(1, int(tp))
+    slots_n = max(1, int(slots))
+    ctx_n = max(1, int(ctx))
+
+    def _is_swa_layer(idx: int) -> bool:
+        # Mirrors gguf.hpp cfg.layer_is_swa (meta_ia array only): without sliding_window_pattern list metadata every
+        # layer is non-SWA (never guess ((idx + 1) % 6) != 0 or accept scalar ints).
+        if swa_window <= 0 or not isinstance(swa_pat, list):
+            return False
+        if idx < len(swa_pat):
+            return bool(swa_pat[idx])
+        return False
+
+    def _kv_heads_for(idx: int) -> int:
+        if isinstance(kv_heads_raw, list) and idx < len(kv_heads_raw):
+            return max(0, int(kv_heads_raw[idx]))
+        return max(0, int(kv_heads_raw or 0))
+
+    layer_shapes: list[tuple[bool, float]] = []
+    swa_owner_count = 0
+    swa_kv_aligned32 = True
+    global_owner_count = 0
+    for l in range(owner_layers):
+        kvh = _kv_heads_for(l)
+        if kvh <= 0:
+            continue
+        is_swa = _is_swa_layer(l)
+        kd = k_len_swa if is_swa else k_len
+        vd = v_len_swa if is_swa else v_len
+        row_bytes = kvh * (kd + vd) * bytes_per_elem
+        layer_shapes.append((is_swa, row_bytes))
+        if is_swa:
+            swa_owner_count += 1
+            if (kvh * kd) % 32 != 0:
+                swa_kv_aligned32 = False
+        else:
+            global_owner_count += 1
+
+    # Gemma-4's native circular ring (mirrors gemma4_swa_kv_ring.hpp:328,386-393) allocates W + 256 rows per slot
+    # for 1..64 slots (TP=1, 1 <= W <= 2^26, SWA head_dim in {256, 512}, v_len_swa == k_len_swa, kv_dim % 32 == 0,
+    # W + 256 < ctx). Muse's mirrored ring keeps 2 * next_pow2(W + 256) rows for slots==1 & tp==1 only.
+    ring_rows_per_slot = 0
+    max_ring_window = 1 << 26
+    if swa_ring and 1 <= swa_window <= max_ring_window and swa_owner_count > 0 and tp_n == 1:
+        if (arch == "gemma4" and 1 <= slots_n <= 64 and k_len_swa in (256, 512)
+                and v_len_swa == k_len_swa and swa_kv_aligned32):
+            cand = swa_window + 256
+            if cand < ctx_n:
+                ring_rows_per_slot = cand
+        elif arch == "muse-glimmer" and slots_n == 1:
+            cap = 1
+            while cap < swa_window + 256:
+                cap <<= 1
+            if 2 * cap < ctx_n:
+                ring_rows_per_slot = 2 * cap
+
+    kv_linear_bytes = 0.0
+    kv_ideal_swa_bytes = 0.0
+    for is_swa, row_bytes in layer_shapes:
+        if is_swa:
+            actual_rows = (slots_n * ring_rows_per_slot) if ring_rows_per_slot > 0 else (slots_n * ctx_n)
+            ideal_rows = slots_n * min(ctx_n, swa_window)
+            kv_linear_bytes += actual_rows * row_bytes
+            kv_ideal_swa_bytes += ideal_rows * row_bytes
+        else:
+            kv_linear_bytes += (slots_n * ctx_n) * row_bytes
+            kv_ideal_swa_bytes += (slots_n * ctx_n) * row_bytes
+
+    draft_bytes = 0
+    if draft_path:
+        dp = Path(draft_path)
+        if dp.is_file():
+            draft_bytes = _total_gguf_weight_bytes(dp)
+
+    gib = float(1024 ** 3)
+    weights_gib = (raw_bytes + draft_bytes) / gib
+    kv_gib = kv_linear_bytes / gib
+    ideal_kv_gib = kv_ideal_swa_bytes / gib
+    swa_linear_waste_gib = max(0.0, kv_gib - ideal_kv_gib)
+    workspace_gib = 0.65 + 0.05 * slots_n
+    reserve_g = _vram_mem_reserve_gib() if reserve_gib is None else max(0.0, float(reserve_gib))
+    per_card_weights_gib = weights_gib / tp_n
+    per_card_kv_gib = kv_gib / tp_n
+    required_gib = per_card_weights_gib + per_card_kv_gib + workspace_gib + reserve_g
+    kv_per_slot_gib = (kv_gib / slots_n) / tp_n
+    return {
+        "arch": arch,
+        "layers": n_layers,
+        "kv_owner_layers": owner_layers,
+        "swa_owner_layers": swa_owner_count,
+        "global_owner_layers": global_owner_count,
+        "swa_window": swa_window,
+        "swa_ring_rows_per_slot": ring_rows_per_slot,
+        "mem_reserve_gib": round(reserve_g, 3),
+        "ctx": ctx_n,
+        "slots": slots_n,
+        "kv": kv_low,
+        "tp": tp_n,
+        "weights_gib": round(weights_gib, 3),
+        "kv_gib": round(kv_gib, 3),
+        "ideal_swa_kv_gib": round(ideal_kv_gib, 3),
+        "swa_linear_waste_gib": round(swa_linear_waste_gib, 3),
+        "workspace_gib": round(workspace_gib, 3),
+        "required_per_card_gib": round(required_gib, 3),
+        "kv_per_slot_per_card_gib": round(kv_per_slot_gib, 4),
+    }
+
+
+def _gemma4_ring_flag_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Mirror gemma4_swa_kv_ring.hpp parse_ring_on(): on unless exact 0 / false / off (case-insensitive)."""
+    source = os.environ if env is None else env
+    raw = source.get("B70_GEMMA4_SWA_KV_RING")
+    if raw is None or raw == "":
+        return True
+    return raw.lower() not in ("0", "false", "off")
+
+
+def _vram_mem_reserve_gib(env: Mapping[str, str] | None = None) -> float:
+    """Engine DeviceContext::reserve_bytes() in GiB (B70_MEM_RESERVE_MB, default 512 MiB).
+
+    Matches DeviceContext::reserve_bytes() unsigned decimal integer parsing (from_chars on uint64_t, max 2^24 MiB):
+    unset/empty B70_MEM_RESERVE_MB falls back to INK_MEM_RESERVE_MB then 512 MiB; whitespace-only or any non-empty
+    invalid value raises ValueError instead of silently falling back.
+    """
+    source = os.environ if env is None else env
+    for name in ("B70_MEM_RESERVE_MB", "INK_MEM_RESERVE_MB"):
+        raw = source.get(name)
+        if raw is None or raw == "":
+            continue
+        if not re.fullmatch(r"[0-9]+", raw):
+            raise ValueError(f"Invalid VRAM reserve MiB value: '{raw}'")
+        mib = int(raw)
+        if mib > (1 << 24):
+            raise ValueError(f"Invalid VRAM reserve MiB value: '{raw}'")
+        return mib / 1024.0
+    return 512.0 / 1024.0
+
+
+def _parse_vram_budget_gib_from_env(env: Mapping[str, str]) -> float | None:
+    """Resolve an explicit per-card VRAM budget (GiB) from B70_VRAM_BUDGET_MIB or B70_VRAM_CAP_MIB."""
+    for name in ("B70_VRAM_BUDGET_MIB", "B70_VRAM_CAP_MIB"):
+        raw = (env.get(name) or "").strip()
+        if not raw:
+            continue
+        first = raw.split(",")[0].strip()
+        try:
+            mib = float(first)
+        except ValueError:
+            continue
+        if math.isfinite(mib) and mib > 0:
+            return mib / 1024.0
+    return None
+
+
+def check_vram_budget(
+    model_path: str | Path,
+    *,
+    ctx: int,
+    slots: int = 1,
+    kv: str = "f16",
+    tp: int = 1,
+    vram_budget_gib: float | None = None,
+    swa_ring: bool = False,
+    draft_path: str | Path | None = None,
+    reserve_gib: float | None = None,
+) -> dict[str, Any] | None:
+    """Verify estimated per-card VRAM fits vram_budget_gib; raise VramBudgetExceededError if not."""
+    est = estimate_model_vram_budget(
+        model_path, ctx=ctx, slots=slots, kv=kv, tp=tp, swa_ring=swa_ring, draft_path=draft_path,
+        reserve_gib=reserve_gib,
+    )
+    if est is None:
+        return None
+    if vram_budget_gib is None:
+        return est
+    budget = float(vram_budget_gib)
+    est["available_per_card_gib"] = round(budget, 3)
+    reserve_gib = float(est["mem_reserve_gib"])
+    per_slot = est["kv_per_slot_per_card_gib"] + 0.05
+    headroom = budget - (est["weights_gib"] / est["tp"] + 0.65 + reserve_gib)
+    max_fit = max(0, int(headroom // per_slot)) if per_slot > 0 and headroom > 0 else 0
+    est["max_fitting_slots"] = max_fit
+    if est["required_per_card_gib"] > budget:
+        waste_note = (
+            f" (SWA linear allocation adds +{est['swa_linear_waste_gib']:.2f} GiB over bounded window={est['swa_window']})"
+            if est["swa_linear_waste_gib"] >= 0.25 else ""
+        )
+        raise VramBudgetExceededError(
+            f"Pre-load VRAM budget exceeded for {est['arch']}: need ~{est['required_per_card_gib']:.2f} GiB/card "
+            f"(weights={est['weights_gib']:.2f} GiB, kv={est['kv_gib']:.2f} GiB for {slots}x{ctx} {est['kv']}, "
+            f"workspace={est['workspace_gib']:.2f} GiB, reserve={reserve_gib:.2f} GiB) > available {budget:.2f} GiB/card; "
+            f"estimated max fitting slots={max_fit}{waste_note}",
+            estimate=est,
+        )
+    return est
+
+
 class EngineWorker:
     recovery_resets = 0
     has_g2 = False
@@ -7915,6 +9423,7 @@ class EngineWorker:
         audio: str = "",
         tts: str = "",
         token2wav: str = "",
+        lora: list[str] | None = None,
         mtp_weights: str | None = None,
         lookup: int | None = None,
         startup_cancel: threading.Event | None = None,
@@ -7948,13 +9457,19 @@ class EngineWorker:
         validate_decode_wire(decode_wire, mode)
         validate_p2p_mode(p2p)
         validate_dflash_args(dflash, dflash_spec, mtp, slots, mtp_weights)
-        spec_max = MUSE_DFLASH_SPEC_MAX if gguf_architecture(gguf) == "muse-glimmer" else 7
-        validate_inkling_args(draft, vision, dflash, dflash_spec, mtp, slots, spec_max=spec_max)
-        validate_lookup_args(lookup, slots, dflash, draft, mtp)
+        model_arch = gguf_architecture(gguf)
         card_spec = cards.strip() if cards.strip() else str(card)
+        card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
+        spec_max = draft_spec_max(model_arch)
+        validate_inkling_args(
+            draft, vision, dflash, dflash_spec, mtp, slots,
+            spec_max=spec_max, arch=model_arch, cards_per_replica=max(1, len(card_list)),
+        )
+        validate_nemochonk_args(model_arch, draft, dflash, dflash_spec, mtp)
+        validate_lookup_args(lookup, slots, dflash, draft, mtp)
         validate_minicpmo_omni_args(
             audio, tts, token2wav,
-            arch=gguf_architecture(gguf),
+            arch=model_arch,
             card_groups=[card_spec],
             slots=slots,
             draft=draft,
@@ -7964,7 +9479,6 @@ class EngineWorker:
             lookup=lookup,
         )
 
-        card_list = [c.strip() for c in card_spec.split(",") if c.strip()]
         is_multi = len(card_list) > 1
         extra: list[str] = []
         _validate_prefix_cache(prefix_cache_dir, prefix_cache_max_bytes)
@@ -8012,6 +9526,26 @@ class EngineWorker:
             extra.extend(["--tts", tts])
         if token2wav:
             extra.extend(["--token2wav", token2wav])
+        lora_items = list(lora or [])
+        validate_lora_args(lora_items)
+        parsed_lora = [_parse_lora_spec(lora_spec) for lora_spec in lora_items]
+        if lora_items:
+            if draft or dflash or mtp > 0:
+                print(
+                    f"[universal_server] WARNING: --lora combined with speculative decoding "
+                    f"(draft={bool(draft)}, dflash={bool(dflash)}, mtp={mtp}): drafter runs unadapted",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if slots > 1:
+                print(
+                    f"[universal_server] WARNING: --lora combined with --slots {slots}: "
+                    f"qwen35 clamps to 1 slot when LoRA adapters are loaded",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        for lora_spec in lora_items:
+            extra.extend(["--lora", lora_spec])
 
         if on_card and Path(on_card).is_file():
             if is_multi:
@@ -8096,6 +9630,9 @@ class EngineWorker:
         self.audio = audio
         self.tts = tts
         self.token2wav = token2wav
+        self.lora: list[dict[str, Any]] = [
+            {"name": Path(p).name, "path": p, "scale": s} for p, s in parsed_lora
+        ]
         self.dflash_spec = (7 if (dflash and dflash_spec is None) else (dflash_spec or 0)) if (dflash or draft) else 0
         self.lookup = lookup
         self.spec_kind = ("dflash2" if (dflash or draft)
@@ -8108,12 +9645,33 @@ class EngineWorker:
         self.ready = False
         self._startup_cancel = startup_cancel
         _check_startup(startup_cancel)
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=64)
+        self._stderr_thread: threading.Thread | None = None
+        self._stderr_stop = threading.Event()
+        self._stderr_lock = threading.Lock()
+        self._stderr_stop_w: int | None = None
+        preflight_mode = (proc_env.get("B70_VRAM_PREFLIGHT") or "auto").strip().lower()
+        if preflight_mode not in ("0", "false", "off", "no"):
+            budget_gib = _parse_vram_budget_gib_from_env(proc_env)
+            if budget_gib is not None:
+                check_vram_budget(
+                    gguf,
+                    ctx=ctx,
+                    slots=self.slots,
+                    kv=kv,
+                    tp=self.requested_tp,
+                    vram_budget_gib=budget_gib,
+                    swa_ring=(_gemma4_ring_flag_enabled(proc_env) if gguf_architecture(gguf) == "gemma4"
+                              else _env_flag_enabled("B70_GEMMA4_SWA_KV_RING", False, env=proc_env)),
+                    draft_path=draft or None,
+                    reserve_gib=_vram_mem_reserve_gib(proc_env),
+                )
         self._started_new_session = os.name != "nt"
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=sys.stderr,
+            stderr=subprocess.PIPE,
             env=proc_env,
             text=False,
             bufsize=0,
@@ -8121,6 +9679,7 @@ class EngineWorker:
             # must stay alive to finish queued work and accept its Q command cleanly.
             **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}),
         )
+        self._start_stderr_tee()
         try:
             assert self.proc.stdin and self.proc.stdout
             self._in_fd = self.proc.stdin.fileno()
@@ -8146,13 +9705,149 @@ class EngineWorker:
                 print(f"[universal_server] engine startup cleanup failed: {exc}", file=sys.stderr, flush=True)
             raise
 
+    def _stop_stderr_tee(self, *, join: bool = True) -> None:
+        stop_ev = getattr(self, "_stderr_stop", None)
+        if stop_ev is not None:
+            stop_ev.set()
+        lock = getattr(self, "_stderr_lock", None)
+        if lock is not None:
+            with lock:
+                stop_w = getattr(self, "_stderr_stop_w", None)
+                self._stderr_stop_w = None
+        else:
+            stop_w = getattr(self, "_stderr_stop_w", None)
+            self._stderr_stop_w = None
+        if stop_w is not None:
+            with suppress(OSError):
+                os.write(stop_w, b"\0")
+            with suppress(OSError):
+                os.close(stop_w)
+        thread = getattr(self, "_stderr_thread", None)
+        if join and thread is not None and thread is not threading.current_thread():
+            with suppress(Exception):
+                thread.join(timeout=0.5)
+            if not thread.is_alive():
+                self._stderr_thread = None
+
+    def _start_stderr_tee(self) -> None:
+        """Forward child stderr live to sys.stderr while retaining a bounded tail for OOM/crash diagnostics."""
+        err_stream = getattr(self.proc, "stderr", None)
+        if err_stream is None or not callable(getattr(err_stream, "readline", None)):
+            return
+        tail = self._stderr_tail
+        stop_ev = self._stderr_stop
+
+        err_fd: int | None = None
+        if os.name != "nt" and callable(getattr(err_stream, "fileno", None)):
+            with suppress(Exception):
+                cand = err_stream.fileno()
+                if isinstance(cand, int) and cand >= 0:
+                    err_fd = cand
+
+        stop_r: int | None = None
+        if err_fd is not None:
+            try:
+                stop_r, stop_w = os.pipe()
+                with self._stderr_lock:
+                    self._stderr_stop_w = stop_w
+            except OSError:
+                err_fd = None
+                stop_r = None
+
+        def _emit_line(raw_line: bytes) -> None:
+            text = raw_line.decode("utf-8", errors="replace")
+            tail.append(text.rstrip("\r\n"))
+            with suppress(Exception):
+                sys.stderr.write(text)
+                sys.stderr.flush()
+
+        def _pump_fd() -> None:
+            assert err_fd is not None and stop_r is not None
+            pending = bytearray()
+            try:
+                poller = select.poll() if hasattr(select, "poll") else None
+                if poller is not None:
+                    poller.register(err_fd, select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                    poller.register(stop_r, select.POLLIN | select.POLLHUP | select.POLLERR | select.POLLNVAL)
+                while not stop_ev.is_set():
+                    if poller is not None:
+                        events = dict(poller.poll())
+                        if stop_r in events:
+                            break
+                        ev = events.get(err_fd, 0)
+                        if ev & select.POLLIN:
+                            chunk = os.read(err_fd, 4096)
+                            if not chunk:
+                                break
+                        elif ev & (select.POLLHUP | select.POLLERR | select.POLLNVAL):
+                            break
+                        else:
+                            continue
+                    else:
+                        ready, _, _ = select.select([err_fd, stop_r], [], [])
+                        if stop_r in ready:
+                            break
+                        chunk = os.read(err_fd, 4096)
+                        if not chunk:
+                            break
+                    pending.extend(chunk)
+                    while True:
+                        nl = pending.find(b"\n")
+                        if nl == -1:
+                            break
+                        _emit_line(bytes(pending[:nl + 1]))
+                        del pending[:nl + 1]
+                if pending:
+                    _emit_line(bytes(pending))
+            except Exception:
+                pass
+            finally:
+                with suppress(OSError):
+                    os.close(stop_r)
+
+        def _pump() -> None:
+            try:
+                while not stop_ev.is_set():
+                    raw = err_stream.readline()
+                    if not isinstance(raw, (bytes, bytearray)) or not raw:
+                        break
+                    _emit_line(bytes(raw))
+            except Exception:
+                pass
+
+        target = _pump_fd if (err_fd is not None and stop_r is not None) else _pump
+        t = threading.Thread(target=target, name=f"engine-stderr-{self.card_spec}", daemon=True)
+        self._stderr_thread = t
+        try:
+            t.start()
+        except BaseException:
+            self._stderr_thread = None
+            if stop_r is not None:
+                with suppress(OSError):
+                    os.close(stop_r)
+            with self._stderr_lock:
+                stop_w = self._stderr_stop_w
+                self._stderr_stop_w = None
+            if stop_w is not None:
+                with suppress(OSError):
+                    os.close(stop_w)
+            raise
+
     def _wait_until_ready(self) -> None:
         self.capabilities: dict[str, str] = {}
         self._supports_park = False
+        self.supports_logprobs = False
         while True:
             raw_line = self._readline_bytes()
             if not raw_line:
-                raise RuntimeError(f"b70_engine exited before @@READY (rc={self.proc.poll()})")
+                rc = self.proc.poll()
+                if rc is None and callable(getattr(self.proc, "wait", None)):
+                    with suppress(Exception):
+                        rc = self.proc.wait(timeout=2.0)
+                if self._stderr_thread is not None:
+                    with suppress(Exception):
+                        self._stderr_thread.join(timeout=0.5)
+                raise RuntimeError(_classify_engine_startup_failure(rc, list(self._stderr_tail)))
             line = raw_line.decode("utf-8", errors="replace").strip()
             fields = line.split()
             if fields and fields[0] == "@@CAP":
@@ -8169,8 +9864,11 @@ class EngineWorker:
                 self.supports_json_schema = self.capabilities.get("json_schema") == "1"
                 self.supports_prefix_ckpt = self.capabilities.get("prefix_ckpt") == "1"
                 self.supports_cancel = self.capabilities.get("cancel") == "1"
+                self.supports_keep_prefix = self.supports_cancel or self.capabilities.get("keep_prefix") == "1"
                 self.supports_fork_kv = self.capabilities.get("fork_kv") == "1"
                 self.supports_kv_layout = self.capabilities.get("kv_layout") == "1"
+                self.supports_logprobs = self.capabilities.get("logprobs") == "1"
+                self.supports_wc_batch = self.capabilities.get("wc_batch") == "1"
                 self.supports_vision = _vision_enabled(self)
                 self.supports_host_cache = self.capabilities.get("host_cache") == "1"
                 self.supports_max_slice_nums = self.capabilities.get("max_slice_nums") == "1"
@@ -8316,7 +10014,8 @@ class EngineWorker:
         if not getattr(self, "draft", ""):
             return
         depth = self.observed_spec_depth
-        if self.observed_spec_kind == "dflash2" and depth and 1 <= depth <= 7 and depth == self.dflash_spec:
+        if (self.observed_spec_kind == "dflash2" and depth
+                and 1 <= depth <= MUSE_DFLASH_SPEC_MAX and depth == self.dflash_spec):
             return
         raise RuntimeError(
             f"b70_engine did not confirm Muse DFlash-2 (@@READY reported "
@@ -8522,6 +10221,8 @@ class EngineWorker:
 
     def _send_cancel_tx(self, timeout: float = 1.0) -> bool:
         """Transaction-latched cancel write under _tx_lock. True iff X is on the wire (at most once)."""
+        if not getattr(self, "supports_cancel", False):
+            return False
         deadline = time.monotonic() + timeout
         tx_lock = self._get_tx_lock()
         remaining = deadline - time.monotonic()
@@ -8868,7 +10569,7 @@ class EngineWorker:
             if can_think and role == "assistant" and reasoning:
                 if not isinstance(reasoning, str):
                     raise ChatRequestError("reasoning_content must be text")
-                if not content.startswith("<think>"):
+                if reasoning.strip() and not content.startswith("<think>"):
                     content = "<think>" + reasoning + "</think>" + content
             try:
                 encoded_content = content.encode("utf-8").hex()
@@ -9211,6 +10912,46 @@ class EngineWorker:
             raise WorkerError(f"Invalid slot-chunk reply: {line!r}")
         return next_tok
 
+    def wide_chunk_batch_step(self, items: list[tuple[int, int, list[int], bool]]) -> list[int]:
+        """WCB (#242 P0-2): pack S distinct slots' prompt chunks (sum(M_i) <= 256) into one pass.
+
+        Wire format:  WCB <S> <slot>:<pos0>:<0|1>:<tok,tok,...> ...
+        Reply format: @@WCBOK <n0>,<n1>,... <ms>   (-1 where want=0)
+        """
+        if not items:
+            return []
+        seen_slots: set[int] = set()
+        total_rows = 0
+        parts: list[str] = []
+        for slot, pos0, tokens, need in items:
+            if not tokens:
+                raise ValueError("WCB chunk needs at least one token")
+            if slot in seen_slots:
+                raise ValueError(f"WCB duplicate slot {slot}")
+            seen_slots.add(slot)
+            total_rows += len(tokens)
+            if total_rows > 256:
+                raise ValueError(f"WCB total tokens {total_rows} exceeds 256")
+            toks = ",".join(str(int(t)) for t in tokens)
+            parts.append(f"{int(slot)}:{int(pos0)}:{int(bool(need))}:{toks}")
+        cmd = f"WCB {len(items)} {' '.join(parts)}\n".encode("ascii")
+        reply = _exchange_line(self, cmd)
+        line = reply.decode("ascii", errors="replace").strip()
+        fields = line.split()
+        if len(fields) != 3 or fields[0] != "@@WCBOK":
+            raise WorkerError(f"Unexpected slot-chunk-batch reply: {line!r}")
+        try:
+            elapsed_ms = float(fields[2])
+            if not math.isfinite(elapsed_ms) or elapsed_ms < 0.0:
+                raise ValueError("non-finite elapsed_ms")
+            next_toks = [int(t) for t in fields[1].split(",")]
+        except ValueError as exc:
+            raise WorkerError(f"Malformed slot-chunk-batch reply: {line!r}") from exc
+        if len(next_toks) != len(items) or any(
+                tok < -1 or (need and tok < 0) for tok, (_, _, _, need) in zip(next_toks, items)):
+            raise WorkerError(f"Invalid slot-chunk-batch reply: {line!r}")
+        return next_toks
+
     def wide_restore_prefix(self, slot: int, tokens: list[int], lcp_hint: int = 0) -> tuple[int, int]:
         """WR (Wave-25C): restore a wide slot's longest cached prefix and arm LCP checkpointing."""
         if len(tokens) < 2:
@@ -9350,7 +11091,7 @@ class EngineWorker:
             if stop_s:
                 json_cmd += b" stops=" + stop_s.replace(" ", ",").encode("ascii")
             json_cmd += b"\n"
-        if getattr(self, "supports_cancel", False):
+        if getattr(self, "supports_cancel", False) or getattr(self, "supports_keep_prefix", False):
             return self._generate_cancellable(
                 prompt_ids, max_tokens, stop_s, on_token, on_flush, on_prefill,
                 sampling=sampling, json_cmd=json_cmd, cancel_event=cancel_event,
@@ -9524,6 +11265,7 @@ class EngineWorker:
         prepare_prompt_locked: Callable[[list[int]], list[int]] | None = None,
     ) -> tuple[int, str]:
         """Unpipelined KP -> G2 transaction with engine X cancellation and live VRAM prefix retention."""
+        can_cancel = bool(getattr(self, "supports_cancel", False))
         cancel_drain_budget = min(self._drain_timeout, _CANCEL_DRAIN_CAP_S)
         poll_interval = _CANCEL_POLL_INTERVAL_S
         with self.lock:
@@ -9568,7 +11310,7 @@ class EngineWorker:
                 nonlocal x_sent, cancel_deadline
                 if not x_sent:
                     x_sent = True
-                    cancel_deadline = time.monotonic() + cancel_drain_budget
+                    cancel_deadline = time.monotonic() + (cancel_drain_budget if can_cancel else self._drain_timeout)
                 return True
 
             def cancelled_exit() -> BaseException:
@@ -9608,7 +11350,7 @@ class EngineWorker:
             try:
                 if self.broken:
                     raise WorkerPipeError("Engine pipe lost synchronization, restart the worker")
-                if on_tx_id is not None:
+                if on_tx_id is not None and can_cancel:
                     # Not under _tx_lock: the callback may take locks whose owners are in send_cancel().
                     try:
                         on_tx_id(tx_id)
@@ -9656,7 +11398,7 @@ class EngineWorker:
                 while True:
                     check_cancel_write()
                     if not x_sent and (self._cancel_sent_flag() or self._cancel_requested(cancel_event)):
-                        if self._send_cancel_tx() or self._cancel_sent_flag():
+                        if not can_cancel or self._send_cancel_tx() or self._cancel_sent_flag():
                             start_local_cancel()
                         else:
                             self._retire_locked()
@@ -9754,7 +11496,7 @@ class EngineWorker:
                         want_cancel = (callback_error is not None or latched
                                        or self._cancel_requested(cancel_event))
                         if want_cancel:
-                            if latched:
+                            if not can_cancel or latched:
                                 start_local_cancel()
                             elif b"@@DONE" in self._rx_buf and callback_error is None:
                                 # @@DONE already buffered; no idle X needed, drain local tail.
@@ -9969,15 +11711,22 @@ class EngineWorker:
                 self._pipe_readers.close()
             else:
                 self._pipe_readers.stopping.set()
+        if getattr(self, "_stderr_stop_w", None) is not None:
+            self._stop_stderr_tee(join=True)
         if not lock_held:
             self._close_stdout_deferred = True
             return
         stdout = getattr(self.proc, "stdout", None)
+        stderr = getattr(self.proc, "stderr", None)
         if reaped:
             self._close_stdout_deferred = False
             if stdout is not None:
                 with suppress(Exception):
                     stdout.close()
+            if stderr is not None and stderr is not sys.stderr:
+                with suppress(Exception):
+                    stderr.close()
+            self._stop_stderr_tee(join=True)
         with self._abort_lock:
             abort_fds = getattr(self, "_abort_r", None), getattr(self, "_abort_w", None)
             self._abort_r = self._abort_w = None
@@ -10231,6 +11980,19 @@ class ContinuousBatchScheduler:
         # only while multi-token prompts stay on WC, and only with chunks that refresh a whole 127-row window ring.
         self._wide_cone = (caps.get("wide_cone") == "1" and self._prefill_chunk >= self._CONE_MIN_CHUNK
                            and (self._chunk_only_prefill or self._wide_cache))
+        # #242 P0-2: WCB packs S >= 2 slots' under-filled prompt chunks (sum(M_i) <= 256) in one pass;
+        # S=1 and full-chunk (>= _wcb_slot_rem_cap) long-prompt interiors stay on WC to keep M=256 XMX flash-attn.
+        self._wc_batch = (
+            caps.get("wc_batch") == "1"
+            and self._prefill_chunk > 0
+            and _env_flag_enabled("B70_WIDE_WCB", True)
+        )
+        self._wcb_max_rows = min(256, max(1, self._prefill_chunk))
+        try:
+            raw_rem_cap = int(os.environ.get("B70_WIDE_WCB_MAX_SLOT_REM", str(self._wcb_max_rows)))
+        except ValueError:
+            raw_rem_cap = self._wcb_max_rows
+        self._wcb_slot_rem_cap = max(2, raw_rem_cap)
         # #677: track slots whose most recent WC used future_tokens > 0 (incomplete upper rings).
         self._cone_dirty_slots: set[int] = set()
         self._chunk_cursor = -1
@@ -10246,6 +12008,9 @@ class ContinuousBatchScheduler:
         self.total_wide_mtp_tokens = 0
         self.total_wide_chunk_steps = 0
         self.total_wide_chunk_tokens = 0
+        self.total_wide_wcb_steps = 0
+        self.total_wide_wcb_slots = 0
+        self.total_wide_wcb_tokens = 0
         self.total_wide_cache_restored_tokens = 0
         self.max_batch_seen = 0
         self.max_wide_slot_id_seen = -1
@@ -10615,11 +12380,18 @@ class ContinuousBatchScheduler:
                 else:
                     plain.append(req)
 
-            chunk_req = self._pick_chunk(plain)
-            if chunk_req is not None:
-                plain.remove(chunk_req)
+            chunk_batch = self._pick_chunk_batch(plain)
+            chunk_req: _BatchRequest | None = None
+            if len(chunk_batch) >= 2:
+                for req in chunk_batch:
+                    plain.remove(req)
+            else:
+                chunk_batch = []
+                chunk_req = self._pick_chunk(plain)
+                if chunk_req is not None:
+                    plain.remove(chunk_req)
             if self._chunk_only_prefill or self._wide_cache:
-                # Keep multi-token prefillers on WC so they do not waste 1-token WN ticks or advance past pos=0 before WR.
+                # Keep multi-token prefillers on WC/WCB so they do not waste 1-token WN ticks or advance past pos=0 before WR.
                 plain = [req for req in plain
                          if not (req.phase == "prefill" and len(req.prompt_ids) - req.prompt_idx >= 2)]
 
@@ -10630,15 +12402,26 @@ class ContinuousBatchScheduler:
                 if self._wide_sampling and self._sync_slot_sampling():
                     speculative = [req for req in speculative if self._active.get(req.slot) is req]
                     plain = [req for req in plain if self._active.get(req.slot) is req]
+                    if chunk_batch:
+                        chunk_batch = [req for req in chunk_batch if self._active.get(req.slot) is req]
+                        if len(chunk_batch) == 1:
+                            chunk_req = chunk_batch[0]
+                            chunk_batch = []
                     if chunk_req is not None and self._active.get(chunk_req.slot) is not chunk_req:
                         chunk_req = None
-                # All eligible decoders share one WM, then at most one slot's prompt
-                # chunk (WC), then at most one W/WN before the next admission round.
+                # All eligible decoders share one WM, then prompt chunks (WCB for >=2 slots or WC for S=1),
+                # then at most one W/WN before the next admission round.
                 if speculative:
                     batch = [req for req in speculative if not req.cancel_event.is_set()]
                     if batch:
                         self._step(batch, True)
-                if chunk_req is not None and not chunk_req.cancel_event.is_set():
+                if chunk_batch:
+                    live_batch = [req for req in chunk_batch if not req.cancel_event.is_set()]
+                    if len(live_batch) >= 2:
+                        self._chunk_batch_step(live_batch)
+                    elif len(live_batch) == 1:
+                        self._chunk_step(live_batch[0])
+                elif chunk_req is not None and not chunk_req.cancel_event.is_set():
                     self._chunk_step(chunk_req)
                 if plain:
                     batch = [req for req in self._prioritize_plain(plain) if not req.cancel_event.is_set()]
@@ -11115,6 +12898,210 @@ class ContinuousBatchScheduler:
             i = j
         return min(best_l, max_hint) if best_l >= self._BURST_LCP_MIN_PREFIX else 0
 
+    def _pick_chunk_batch(self, plain: list[_BatchRequest]) -> list[_BatchRequest]:
+        """Select >=2 under-filled prefill slots for one fair round-robin WCB pass (sum(M_i) <= _wcb_max_rows).
+
+        Returns [] when wc_batch=0, when fewer than 2 eligible slots remain (leaving S=1 and full-chunk
+        >= _wcb_slot_rem_cap long-prompt interiors on WC so they keep M=256 XMX flash-attn), or while
+        an active wide_cache LCP leader is checkpointing a shared prefix for peers to restore.
+        """
+        if not self._wc_batch:
+            return []
+        candidates = [
+            req for req in plain
+            if req.phase == "prefill" and not req.cancel_event.is_set()
+            and 2 <= (len(req.prompt_ids) - req.prompt_idx) < self._wcb_slot_rem_cap
+            and req.pos < self.worker.ctx
+        ]
+        if len(candidates) < 2:
+            return []
+        has_full_chunk_peer = any(
+            req.phase == "prefill" and not req.cancel_event.is_set()
+            and (len(req.prompt_ids) - req.prompt_idx) >= self._wcb_slot_rem_cap
+            and req.pos < self.worker.ctx
+            for req in plain
+        )
+        if has_full_chunk_peer:
+            cand_rows = sum(min(len(r.prompt_ids) - r.prompt_idx, self.worker.ctx - r.pos) for r in candidates)
+            if cand_rows < self._wcb_max_rows:
+                return []
+        if self._wide_cache and any(r.wr_checked and r.lcp_target > r.pos for r in candidates):
+            return []
+        ordered = sorted(candidates, key=lambda req: (req.slot <= self._chunk_cursor, req.slot))
+        chosen = ordered[: self._wcb_max_rows]
+        self._leader_streak = 0
+        self._chunk_cursor = chosen[-1].slot
+        return chosen
+
+    @staticmethod
+    def _allocate_wcb_rows(rem_counts: list[int], budget: int) -> list[int]:
+        """Fair water-filling row allocation across S slots with sum(alloc) <= budget and every alloc_i >= 1."""
+        s = len(rem_counts)
+        if s == 0 or budget < s:
+            return []
+        alloc = [0] * s
+        remaining_budget = budget
+        active = list(range(s))
+        while active and remaining_budget > 0:
+            share = max(1, remaining_budget // len(active))
+            next_active: list[int] = []
+            progressed = False
+            for idx in active:
+                if remaining_budget <= 0:
+                    break
+                want_more = rem_counts[idx] - alloc[idx]
+                if want_more <= 0:
+                    continue
+                give = min(want_more, share, remaining_budget)
+                alloc[idx] += give
+                remaining_budget -= give
+                progressed = True
+                if alloc[idx] < rem_counts[idx]:
+                    next_active.append(idx)
+            if not progressed:
+                break
+            active = next_active
+        return alloc
+
+    def _probe_wide_cache(self, req: _BatchRequest) -> bool:
+        """Run one-time WR prefix-cache probe for req when wide_cache is enabled. Returns False if stopped/cancelled."""
+        if not (self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2):
+            return True
+        wr_tokens = req.prompt_ids[:self.worker.ctx]
+        if len(wr_tokens) >= 2:
+            if (len(req.prompt_ids) >= self._LONG_PROMPT
+                    and self._burst_coalesce_s > 0.0
+                    and not req.cancel_event.is_set() and not self._stopped):
+                with self._cond:
+                    if (not self._has_started_active_slot(req)
+                            and self._eligible_lcp_peer_count(req) < self._burst_coalesce_peers):
+                        deadline = time.monotonic() + self._burst_coalesce_s
+                        while True:
+                            if (self._stopped or req.cancel_event.is_set()
+                                    or self._has_started_active_slot(req)
+                                    or self._eligible_lcp_peer_count(req) >= self._burst_coalesce_peers):
+                                break
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            self._cond.wait(timeout=rem)
+            if self._stopped:
+                return False
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+                return False
+            lcp_hint = self._compute_burst_lcp_hint(req)
+            try:
+                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+            except RuntimeError:
+                # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
+                # when a recycled slot still has incomplete causal-cone rings: isolate and clear
+                # only this slot at pos 0, then retry WR once without resetting healthy siblings.
+                if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
+                    raise
+                self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
+                self._cone_dirty_slots.discard(req.slot)
+                restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
+            self._cone_dirty_slots.discard(req.slot)
+        else:
+            restored, lcp_target = 0, 0
+        req.wr_checked = True
+        req.pos = restored
+        req.prompt_idx = restored
+        req.restored_tokens = restored
+        req.lcp_target = lcp_target
+        req.out_queue.put(("prefill", restored))
+        if restored > 0:
+            with self._cond:
+                self.total_wide_cache_restored_tokens += restored
+        if req.cancel_event.is_set():
+            self._cancel_active(req.slot)
+            return False
+        return True
+
+    def _chunk_batch_step(self, batch: list[_BatchRequest]) -> None:
+        """Execute one WCB call across >=2 distinct prefill slots and advance every slot fairly."""
+        if self._wide_cache:
+            for req in batch:
+                if not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
+                    if not self._probe_wide_cache(req):
+                        if self._stopped:
+                            return
+                        continue
+                    # If this slot became an LCP leader, let WC checkpoint the shared prefix first
+                    # before probing sibling slots so they can WR-restore it on the next tick.
+                    if req.lcp_target > req.pos:
+                        self._chunk_step(req)
+                        return
+
+        rem_counts: list[int] = []
+        valid_reqs: list[_BatchRequest] = []
+        for req in batch:
+            if req.cancel_event.is_set() or self._active.get(req.slot) is not req:
+                continue
+            rem = min(len(req.prompt_ids) - req.prompt_idx, self.worker.ctx - req.pos)
+            if req.lcp_target > req.pos:
+                rem = min(rem, req.lcp_target - req.pos)
+            if rem >= 1:
+                valid_reqs.append(req)
+                rem_counts.append(rem)
+        if len(valid_reqs) == 1:
+            self._chunk_step(valid_reqs[0])
+            return
+        if len(valid_reqs) < 2:
+            return
+        allocs = self._allocate_wcb_rows(rem_counts, self._wcb_max_rows)
+        items: list[tuple[int, int, list[int], bool]] = []
+        finals: list[bool] = []
+        for req, n in zip(valid_reqs, allocs):
+            final = req.prompt_idx + n >= len(req.prompt_ids)
+            tokens = req.prompt_ids[req.prompt_idx : req.prompt_idx + n]
+            items.append((req.slot, req.pos, tokens, final))
+            finals.append(final)
+            self._cone_dirty_slots.discard(req.slot)
+
+        next_toks = self.worker.wide_chunk_batch_step(items)
+
+        total_rows = sum(allocs)
+        output_tokens = 0
+        max_slot = -1
+        for req, n, final, next_tok in zip(valid_reqs, allocs, finals, next_toks):
+            req.pos += n
+            req.prompt_idx += n
+            max_slot = max(max_slot, req.slot)
+            if req.cancel_event.is_set():
+                self._cancel_active(req.slot)
+            elif not final:
+                if req.pos >= self.worker.ctx:
+                    req.out_queue.put(("done", ("length", req.gen_count)))
+                    self._release_slot(req.slot)
+            else:
+                req.phase = "decode"
+                if next_tok in req.stop_ids:
+                    req.out_queue.put(("done", ("stop", req.gen_count)))
+                    self._release_slot(req.slot)
+                else:
+                    req.cur_tok = next_tok
+                    req.gen_count += 1
+                    req.out_queue.put(("tok", next_tok))
+                    output_tokens += 1
+                    if req.gen_count >= req.max_tokens or req.pos >= self.worker.ctx:
+                        req.out_queue.put(("done", ("length", req.gen_count)))
+                        self._release_slot(req.slot)
+
+        with self._cond:
+            self.total_wide_steps += 1
+            self.total_wide_tokens += total_rows
+            self.total_wide_prefill_positions += total_rows
+            self.total_wide_output_tokens += output_tokens
+            self.total_wide_chunk_steps += 1
+            self.total_wide_chunk_tokens += total_rows
+            self.total_wide_wcb_steps += 1
+            self.total_wide_wcb_slots += len(valid_reqs)
+            self.total_wide_wcb_tokens += total_rows
+            self.max_batch_seen = max(self.max_batch_seen, len(valid_reqs))
+            self.max_wide_slot_id_seen = max(self.max_wide_slot_id_seen, max_slot)
+
     def _pick_chunk(self, plain: list[_BatchRequest]) -> _BatchRequest | None:
         """Give LCP leaders and late WR probes bounded priority over round-robin WC."""
         if self._prefill_chunk <= 0:
@@ -11159,57 +13146,8 @@ class ContinuousBatchScheduler:
         return max(0, end - (req.pos + n))
 
     def _chunk_step(self, req: _BatchRequest) -> None:
-        if self._wide_cache and not req.wr_checked and req.pos == 0 and len(req.prompt_ids) >= 2:
-            wr_tokens = req.prompt_ids[:self.worker.ctx]
-            if len(wr_tokens) >= 2:
-                if (len(req.prompt_ids) >= self._LONG_PROMPT
-                        and self._burst_coalesce_s > 0.0
-                        and not req.cancel_event.is_set() and not self._stopped):
-                    with self._cond:
-                        if (not self._has_started_active_slot(req)
-                                and self._eligible_lcp_peer_count(req) < self._burst_coalesce_peers):
-                            deadline = time.monotonic() + self._burst_coalesce_s
-                            while True:
-                                if (self._stopped or req.cancel_event.is_set()
-                                        or self._has_started_active_slot(req)
-                                        or self._eligible_lcp_peer_count(req) >= self._burst_coalesce_peers):
-                                    break
-                                rem = deadline - time.monotonic()
-                                if rem <= 0:
-                                    break
-                                self._cond.wait(timeout=rem)
-                if self._stopped:
-                    return
-                if req.cancel_event.is_set():
-                    self._cancel_active(req.slot)
-                    return
-                lcp_hint = self._compute_burst_lcp_hint(req)
-                try:
-                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
-                except RuntimeError:
-                    # #677 compatibility for older pre-b9cb55b Wave-36 engines that throw on WR miss
-                    # when a recycled slot still has incomplete causal-cone rings: isolate and clear
-                    # only this slot at pos 0, then retry WR once without resetting healthy siblings.
-                    if req.slot not in self._cone_dirty_slots or getattr(self.worker, "broken", False):
-                        raise
-                    self.worker.wide_chunk_step(req.slot, 0, wr_tokens[:1], False)
-                    self._cone_dirty_slots.discard(req.slot)
-                    restored, lcp_target = self.worker.wide_restore_prefix(req.slot, wr_tokens, lcp_hint)
-                self._cone_dirty_slots.discard(req.slot)
-            else:
-                restored, lcp_target = 0, 0
-            req.wr_checked = True
-            req.pos = restored
-            req.prompt_idx = restored
-            req.restored_tokens = restored
-            req.lcp_target = lcp_target
-            req.out_queue.put(("prefill", restored))
-            if restored > 0:
-                with self._cond:
-                    self.total_wide_cache_restored_tokens += restored
-            if req.cancel_event.is_set():
-                self._cancel_active(req.slot)
-                return
+        if not self._probe_wide_cache(req):
+            return
         remaining = len(req.prompt_ids) - req.prompt_idx
         with self._cond:
             has_active_decoder = any(
@@ -11285,6 +13223,10 @@ class ContinuousBatchScheduler:
                 "wide_mtp_tokens": self.total_wide_mtp_tokens,
                 "wide_chunk_steps": self.total_wide_chunk_steps,
                 "wide_chunk_tokens": self.total_wide_chunk_tokens,
+                "wide_wcb": self._wc_batch,
+                "wide_wcb_steps": self.total_wide_wcb_steps,
+                "wide_wcb_slots": self.total_wide_wcb_slots,
+                "wide_wcb_tokens": self.total_wide_wcb_tokens,
                 "wide_prefill_chunk": self._prefill_chunk,
                 "wide_prefill_burst_chunk": self._prefill_burst_chunk,
                 "wide_cache": self._wide_cache,
@@ -11294,6 +13236,36 @@ class ContinuousBatchScheduler:
                 "wide_slot_packing": self._pack_slots,
                 "max_wide_slot_id_seen": self.max_wide_slot_id_seen,
             }
+
+    def slot_states(self, *, model_name: str = "", replica_index: int = 0,
+                    id_offset: int = 0) -> list[dict[str, Any]]:
+        """Return llama-server-compatible per-slot telemetry snapshot under the scheduler lock."""
+        n_slots = max(1, int(getattr(self.worker, "slots", 1)))
+        n_ctx = int(getattr(self.worker, "ctx", 0))
+        spec_on = bool(getattr(self.worker, "wide_mtp", False) or getattr(self.worker, "mtp", 0) > 0)
+        with self._cond:
+            active_snap = {slot: (req.pos, req.phase, req.gen_count, req.max_tokens)
+                           for slot, req in self._active.items()}
+        out: list[dict[str, Any]] = []
+        for s in range(n_slots):
+            info = active_snap.get(s)
+            is_proc = info is not None
+            pos, phase, gen_count, max_tok = info if info is not None else (0, "idle", 0, -1)
+            out.append({
+                "id": id_offset + s,
+                "id_task": s if is_proc else -1,
+                "n_ctx": n_ctx,
+                "speculative": spec_on,
+                "is_processing": is_proc,
+                "state": 1 if is_proc else 0,
+                "pos": pos,
+                "phase": phase,
+                "generated_tokens": gen_count,
+                "replica": replica_index,
+                "model": model_name,
+                "params": {"n_predict": max_tok if is_proc else -1},
+            })
+        return out
 
     def close(self) -> None:
         with self._cond:
@@ -11719,12 +13691,49 @@ class ReplicaPool:
             "wide_mtp_steps": sum(st.get("wide_mtp_steps", 0) for st in rep_status),
             "wide_mtp_rows": sum(st.get("wide_mtp_rows", 0) for st in rep_status),
             "wide_mtp_tokens": sum(st.get("wide_mtp_tokens", 0) for st in rep_status),
+            "wide_wcb": any(st["ready"] and st.get("wide_wcb", False) for st in rep_status),
+            "wide_wcb_steps": sum(st.get("wide_wcb_steps", 0) for st in rep_status),
+            "wide_wcb_slots": sum(st.get("wide_wcb_slots", 0) for st in rep_status),
+            "wide_wcb_tokens": sum(st.get("wide_wcb_tokens", 0) for st in rep_status),
             "replica_status": rep_status,
             "prefill_stall_timeout_s": prefill_timeout_s,
             "live_mem_available_mib": live_mem_available_mib,
             **({"host_cache_budget": host_cache_budget_payload}
                if host_cache_budget_payload is not None else {}),
         }
+
+    def slots_snapshot(self, model_name: str = "") -> list[dict[str, Any]]:
+        """Aggregate llama-server-compatible /slots entries across all replicas."""
+        slots_out: list[dict[str, Any]] = []
+        offset = 0
+        with self.lock:
+            reps = list(self.replicas)
+        for r in reps:
+            n_slots = max(1, int(getattr(r.engine, "slots", 1)))
+            if r.scheduler is not None and callable(getattr(r.scheduler, "slot_states", None)):
+                slots_out.extend(r.scheduler.slot_states(model_name=model_name, replica_index=r.index,
+                                                         id_offset=offset))
+            else:
+                busy = r.in_flight > 0
+                spec_on = bool(getattr(r.engine, "mtp", 0) > 0 or getattr(r.engine, "dflash_spec", 0) > 0)
+                for s in range(n_slots):
+                    is_proc = busy and s == 0
+                    slots_out.append({
+                        "id": offset + s,
+                        "id_task": 0 if is_proc else -1,
+                        "n_ctx": int(getattr(r.engine, "ctx", 0)),
+                        "speculative": spec_on,
+                        "is_processing": is_proc,
+                        "state": 1 if is_proc else 0,
+                        "pos": 0,
+                        "phase": "processing" if is_proc else "idle",
+                        "generated_tokens": 0,
+                        "replica": r.index,
+                        "model": model_name,
+                        "params": {"n_predict": -1},
+                    })
+            offset += n_slots
+        return slots_out
 
     def _replica_supports_park(self, replica: ReplicaWorker) -> bool:
         engine = replica.engine
@@ -12166,6 +14175,7 @@ def _spawn_replicas(
     audio: str = "",
     tts: str = "",
     token2wav: str = "",
+    lora: list[str] | None = None,
     mtp_weights: str | None = None,
     lookup: int | None = None,
     startup_cancel: threading.Event | None = None,
@@ -12296,6 +14306,7 @@ def _spawn_replicas(
             audio=audio,
             tts=tts,
             token2wav=token2wav,
+            lora=lora,
             lookup=lookup,
             startup_cancel=startup_cancel,
             prefix_cache_dir=prefix_cache_dir,
@@ -12409,10 +14420,10 @@ def resolve_helper_spec(spec: str) -> tuple[str, str]:
     if "::" in spec:
         model, mmproj = (part.strip() for part in spec.split("::", 1))
     else:
-        cli_dir = Path(__file__).resolve().parents[2] / "cli"
-        try:
+        for cli_dir in (Path(__file__).resolve().parents[1] / "cli", Path(__file__).resolve().parents[2] / "cli"):
             if cli_dir.is_dir() and str(cli_dir) not in sys.path:
                 sys.path.append(str(cli_dir))
+        try:
             from b70_cli.catalog import discover_models  # type: ignore
         except ImportError as exc:
             raise ValueError(f"--vision-helper {spec!r}: pass <model.gguf>::<mmproj.gguf> or a helper URL") from exc
@@ -13536,9 +15547,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--dflash-spec", "--spec", dest="dflash_spec", type=int, default=None,
                     help="Maximum drafts per step (1..7 for Qwen4, Inkling-2 or Muse Glimmer DFlash-2 [Muse default 3], "
                     "1..4 for Gemma-4 or Qwen3.5-family MTP, "
-                    "1..5 for DeepSeek-V4.1 DSpark; default 5)")
+                    "1..5 for DeepSeek-V4.1 DSpark; default 5, 1..3 for NemoChonk MTP (default 3))")
     ap.add_argument("--draft", default="", help="Single-slot Inkling-2-Mini or Muse Glimmer DFlash-2 drafter, Gemma-4 assistant, "
-                    "compatible Qwen3.5-family dense nextn drafter, or DeepSeek-V4.1 DSpark drafter GGUF")
+                    "compatible Qwen3.5-family dense nextn drafter, DeepSeek-V4.1 DSpark drafter, or NemoChonk MTP GGUF")
     ap.add_argument("--vision", default="", help="Vision projector GGUF (--slots 1, compatible with muse-glimmer "
                     "--draft). Image inputs accept base64, "
                     "public HTTP(S), or files under ARCANE_IMAGE_ROOT (default: working directory).")
@@ -13548,6 +15559,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
                     help="MiniCPM-o 5.5 native TTS talker GGUF (--slots 1, one card, no drafter).")
     ap.add_argument("--token2wav", default="", metavar="DIR",
                     help="MiniCPM-o 5.5 native token2wav GGUF directory (--slots 1, one card, no drafter).")
+    ap.add_argument("--lora", action="append", default=[], metavar="PATH[:SCALE]",
+                    help="GGUF LoRA adapter PATH with optional scale (repeatable; stacks in given order). "
+                         "Default scale is 1.0; effective scale is scale * alpha / rank. Files are loaded by b70_engine.")
     ap.add_argument("--max-slice-nums", type=_max_slice_nums_arg, default=MINICPMO_DEFAULT_MAX_SLICE_NUMS,
                     metavar="1..9",
                     help="Default MiniCPM-o vision max_slice_nums (1..9, default 9 full-detail lossless; "
@@ -13561,8 +15575,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--cors-origins", default=os.environ.get("ARCANE_CORS_ORIGINS", "*"),
                     help="Comma-separated browser origins or * (default ARCANE_CORS_ORIGINS or *)")
     ap.add_argument("--allow-private-network", action="store_true",
+                    default=_env_flag_enabled("ARCANE_ALLOW_PRIVATE_NETWORK", False),
                     help="Let the exact --cors-origins pages reach this server from a public site "
-                         "(Chrome Private Network Access); refused with --cors-origins '*'")
+                         "(Chrome Private Network Access; refused with --cors-origins '*'; env ARCANE_ALLOW_PRIVATE_NETWORK=1)")
     ap.add_argument("--auth-token-file", default="", metavar="PATH",
                     help="Require the pairing token in this file as Authorization: Bearer or X-Arcane-Pair-Token. "
                          "A missing file is created with mode 0600. ARCANE_STUDIO_TOKEN takes precedence")
@@ -13636,6 +15651,18 @@ def _ollama_chat_request(body: dict) -> dict:
         req["enable_thinking"] = think
     elif think is not None and not isinstance(think, str):
         raise ChatRequestError("think must be a boolean or a thinking level string")
+    if body.get("enable_thinking") is not None:
+        req["enable_thinking"] = _parse_strict_bool(body["enable_thinking"], "enable_thinking")
+    if isinstance(body.get("chat_template_kwargs"), dict):
+        req["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
+    if body.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(body["preserve_thinking"], "preserve_thinking")
+    elif options.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(options["preserve_thinking"], "preserve_thinking")
+    if body.get("reasoning_effort") is not None:
+        req["reasoning_effort"] = body["reasoning_effort"]
+    elif options.get("reasoning_effort") is not None:
+        req["reasoning_effort"] = options["reasoning_effort"]
     for name in ("temperature", "top_p", "top_k", "min_p", "seed", "stop"):
         if name in options:
             req[name] = options[name]
@@ -13654,7 +15681,7 @@ def _ollama_chat_request(body: dict) -> dict:
     converted = []
     for msg in messages:
         msg = dict(msg)
-        if msg.get("role") == "assistant" and "thinking" in msg:
+        if msg.get("role") == "assistant" and isinstance(msg.get("thinking"), str) and msg["thinking"].strip():
             msg["reasoning_content"] = msg["thinking"]
         if msg.get("role") == "tool" and "tool_name" in msg:
             msg["name"] = msg["tool_name"]
@@ -13682,6 +15709,8 @@ def _ollama_chat_request(body: dict) -> dict:
         for field in ("tool_choice", "parallel_tool_calls"):
             if field in body:
                 req[field] = body[field]
+    elif body.get("tool_choice") is not None:
+        req["tool_choice"] = body["tool_choice"]
     return req
 
 
@@ -13833,6 +15862,10 @@ def _anthropic_chat_request(body: dict) -> dict:
         if kind not in ("enabled", "disabled", "adaptive"):
             raise ChatRequestError("thinking.type must be enabled, disabled or adaptive")
         req["enable_thinking"] = kind != "disabled"
+    if isinstance(body.get("chat_template_kwargs"), dict):
+        req["chat_template_kwargs"] = dict(body["chat_template_kwargs"])
+    if body.get("preserve_thinking") is not None:
+        req["preserve_thinking"] = _parse_strict_bool(body["preserve_thinking"], "preserve_thinking")
     messages: list[dict] = []
     system = body.get("system")
     if system not in (None, "", []):
@@ -13876,7 +15909,9 @@ def _anthropic_chat_request(body: dict) -> dict:
             if calls:
                 msg["tool_calls"] = calls
             if reasoning:
-                msg["reasoning_content"] = "".join(reasoning)
+                joined_reasoning = "".join(reasoning)
+                if joined_reasoning.strip():
+                    msg["reasoning_content"] = joined_reasoning
             messages.append(msg)
         elif parts:
             messages.append({"role": "user", "content": parts})
@@ -13897,12 +15932,12 @@ def _anthropic_chat_request(body: dict) -> dict:
     choice = body.get("tool_choice")
     if choice is not None:
         kind = choice.get("type") if isinstance(choice, dict) else None
-        if kind == "tool" and isinstance(choice.get("name"), str):
-            req["tool_choice"] = {"type": "function", "function": {"name": choice["name"]}}
+        if kind == "tool" and isinstance(choice.get("name"), str) and choice["name"].strip():
+            req["tool_choice"] = {"type": "function", "function": {"name": choice["name"].strip()}}
         elif kind in ("auto", "any", "none"):
             req["tool_choice"] = {"auto": "auto", "any": "required", "none": "none"}[kind]
         else:
-            raise ChatRequestError("tool_choice.type must be auto, any, tool or none")
+            raise ChatRequestError("tool_choice.type must be auto, any, tool (with nonempty name) or none")
         if choice.get("disable_parallel_tool_use") is True:
             req["parallel_tool_calls"] = False
     req["messages"] = messages
@@ -13998,6 +16033,573 @@ class _AnthropicStream:
             delta["x_arcane_warning"] = warning
         self.event("message_delta", delta)
         self.event("message_stop", {"type": "message_stop"})
+
+
+def _responses_content_parts(content: Any, role: str) -> Any:
+    """Normalize OpenAI Responses message content (string or typed part list) into chat content."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise ChatRequestError("Responses message content must be a string or a list of content parts")
+    parts: list[dict[str, Any]] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append({"type": "text", "text": item})
+            continue
+        if not isinstance(item, dict):
+            raise ChatRequestError("Responses content parts must be objects")
+        kind = item.get("type")
+        if kind in ("input_text", "output_text", "text"):
+            parts.append({"type": "text", "text": str(item.get("text") or "")})
+        elif kind == "refusal":
+            parts.append({"type": "text", "text": str(item.get("refusal") or "")})
+        elif kind == "input_image":
+            if role != "user":
+                raise ChatRequestError("input_image parts are only supported on user messages")
+            raw_url = item.get("image_url")
+            url = raw_url.get("url") if isinstance(raw_url, dict) else raw_url
+            if not isinstance(url, str) or not url:
+                raise ChatRequestError("input_image parts require an image_url string")
+            img_part: dict[str, Any] = {"type": "image_url", "image_url": {"url": url}}
+            if "max_slice_nums" in item:
+                img_part["max_slice_nums"] = item["max_slice_nums"]
+            parts.append(img_part)
+        elif kind == "image_url" and role == "user":
+            parts.append(item)
+        else:
+            raise ChatRequestError(f"Unsupported Responses content part type {kind!r}")
+    if all(p.get("type") == "text" for p in parts):
+        return "".join(p["text"] for p in parts)
+    return parts
+
+
+def _responses_tool_output(value: Any) -> Any:
+    """Normalize function_call_output.output into chat tool-message content."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        parts = _responses_content_parts(value, "user")
+        return parts
+    if isinstance(value, (dict, int, float, bool)):
+        return json.dumps(value, ensure_ascii=False)
+    raise ChatRequestError("function_call_output.output must be a string, list, or JSON value")
+
+
+def _responses_chat_request(body: dict) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Map an OpenAI Responses API request (POST /v1/responses) onto Arcane's chat pipeline."""
+    stream = _parse_strict_bool(body.get("stream", False), "stream")
+    req: dict[str, Any] = {"stream": stream}
+    if "model" in body and body["model"] is not None:
+        req["model"] = body["model"]
+
+    max_out = body.get("max_output_tokens")
+    if max_out is not None:
+        if type(max_out) is not int or not 1 <= max_out <= _MAX_GENERATION_TOKENS:
+            raise ChatRequestError(f"max_output_tokens must be an integer between 1 and {_MAX_GENERATION_TOKENS}")
+        req["max_tokens"] = max_out
+
+    for name in (
+        "temperature", "top_p", "top_k", "seed",
+        "presence_penalty", "frequency_penalty",
+        "max_slice_nums", "chat_template_kwargs",
+        "enable_thinking", "preserve_thinking", "thinking", "think", "reasoning_effort",
+        "parallel_tool_calls", "stop", "stop_token_ids",
+        "strict_tool_call_required",
+    ):
+        if body.get(name) is not None:
+            req[name] = body[name]
+
+    reasoning = body.get("reasoning")
+    if reasoning is not None:
+        if not isinstance(reasoning, dict):
+            raise ChatRequestError("reasoning must be an object")
+        req["reasoning"] = reasoning
+
+    text_cfg = body.get("text")
+    if text_cfg is not None:
+        if not isinstance(text_cfg, dict):
+            raise ChatRequestError("text must be an object")
+        fmt = text_cfg.get("format")
+        if fmt is not None:
+            if not isinstance(fmt, dict):
+                raise ChatRequestError("text.format must be an object")
+            ftype = fmt.get("type")
+            if ftype == "text":
+                pass
+            elif ftype == "json_object":
+                req["response_format"] = {"type": "json_object"}
+            elif ftype == "json_schema":
+                if "json_schema" in fmt and isinstance(fmt["json_schema"], dict):
+                    req["response_format"] = fmt
+                else:
+                    schema_obj = {k: v for k, v in fmt.items() if k != "type"}
+                    req["response_format"] = {"type": "json_schema", "json_schema": schema_obj}
+            else:
+                raise ChatRequestError(f"Unsupported text.format.type {ftype!r}")
+
+    instructions = body.get("instructions")
+    if instructions is not None and not isinstance(instructions, str):
+        raise ChatRequestError("instructions must be a string")
+
+    raw_input = body.get("input")
+    if raw_input is None:
+        raise ChatRequestError("input is required")
+
+    messages: list[dict[str, Any]] = []
+    if instructions:
+        messages.append({"role": "system", "content": instructions})
+
+    pending_reasoning: list[str] = []
+
+    def _flush_reasoning(msg: dict[str, Any]) -> None:
+        if pending_reasoning:
+            joined = "".join(pending_reasoning)
+            pending_reasoning.clear()
+            if joined.strip():
+                existing = str(msg.get("reasoning_content") or "")
+                msg["reasoning_content"] = existing + joined
+
+    if isinstance(raw_input, str):
+        messages.append({"role": "user", "content": raw_input})
+    elif isinstance(raw_input, list):
+        for item in raw_input:
+            if isinstance(item, str):
+                messages.append({"role": "user", "content": item})
+                continue
+            if not isinstance(item, dict):
+                raise ChatRequestError("Each item in input must be an object or string")
+            kind = item.get("type")
+            if kind == "function_call":
+                name = item.get("name")
+                if not isinstance(name, str) or not name:
+                    raise ChatRequestError("function_call items require a nonempty name")
+                call_id = str(item.get("call_id") or item.get("id") or f"call_{uuid.uuid4().hex[:24]}")
+                raw_args = item.get("arguments", "{}")
+                if isinstance(raw_args, dict):
+                    args_str = _tool_json(raw_args)
+                elif isinstance(raw_args, str):
+                    args_str = raw_args
+                else:
+                    raise ChatRequestError("function_call.arguments must be a JSON string or object")
+                call_obj = {"id": call_id, "type": "function", "function": {"name": name, "arguments": args_str}}
+                if messages and messages[-1].get("role") == "assistant" and "tool_calls" in messages[-1]:
+                    messages[-1]["tool_calls"].append(call_obj)
+                    _flush_reasoning(messages[-1])
+                else:
+                    asst: dict[str, Any] = {"role": "assistant", "content": "", "tool_calls": [call_obj]}
+                    _flush_reasoning(asst)
+                    messages.append(asst)
+            elif kind == "function_call_output":
+                call_id = item.get("call_id")
+                if not isinstance(call_id, str) or not call_id:
+                    raise ChatRequestError("function_call_output items require a nonempty call_id")
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": _responses_tool_output(item.get("output", "")),
+                })
+            elif kind == "reasoning":
+                summary = item.get("summary")
+                if isinstance(summary, list):
+                    for part in summary:
+                        if isinstance(part, dict) and isinstance(part.get("text"), str):
+                            pending_reasoning.append(part["text"])
+                elif isinstance(item.get("content"), str):
+                    pending_reasoning.append(item["content"])
+            elif kind in (None, "message"):
+                role = item.get("role")
+                if role not in ("system", "developer", "user", "assistant", "tool"):
+                    raise ChatRequestError(f"Unsupported Responses message role {role!r}")
+                content = _responses_content_parts(item.get("content", ""), role)
+                if role == "tool":
+                    call_id = item.get("tool_call_id") or item.get("call_id")
+                    if not isinstance(call_id, str) or not call_id:
+                        raise ChatRequestError("tool messages require a tool_call_id or call_id")
+                    messages.append({"role": "tool", "tool_call_id": call_id, "content": content})
+                else:
+                    msg_obj: dict[str, Any] = {"role": role, "content": content}
+                    if role == "assistant":
+                        _flush_reasoning(msg_obj)
+                    messages.append(msg_obj)
+            else:
+                raise ChatRequestError(f"Unsupported Responses input item type {kind!r}")
+    else:
+        raise ChatRequestError("input must be a string or a list of input items")
+
+    if not messages:
+        raise ChatRequestError("input must contain at least one message or item")
+
+    raw_tools = body.get("tools")
+    normalized_tools_echo: list[dict[str, Any]] = []
+    if raw_tools not in (None, []):
+        if not isinstance(raw_tools, list):
+            raise ChatRequestError("tools must be a list")
+        converted: list[dict[str, Any]] = []
+        for tool in raw_tools:
+            if not isinstance(tool, dict):
+                raise ChatRequestError("Each tool must be an object")
+            ttype = tool.get("type")
+            if ttype != "function":
+                raise ChatRequestError(f"Only function tools are supported on /v1/responses (got {ttype!r})")
+            if isinstance(tool.get("function"), dict):
+                fn_src = tool["function"]
+            else:
+                fn_src = tool
+            name = fn_src.get("name")
+            if not isinstance(name, str) or not name:
+                raise ChatRequestError("Function tools require a nonempty name")
+            params = fn_src.get("parameters")
+            if params is None:
+                params = {"type": "object", "properties": {}}
+            elif not isinstance(params, dict):
+                raise ChatRequestError("Function tool parameters must be a JSON schema object")
+            fn: dict[str, Any] = {"name": name, "parameters": params}
+            if fn_src.get("description") is not None:
+                fn["description"] = str(fn_src["description"])
+            converted.append({"type": "function", "function": fn})
+            echo_tool: dict[str, Any] = {"type": "function", "name": name, "parameters": params}
+            if "description" in fn:
+                echo_tool["description"] = fn["description"]
+            if "strict" in fn_src:
+                echo_tool["strict"] = fn_src["strict"]
+            normalized_tools_echo.append(echo_tool)
+        req["tools"] = converted
+
+    raw_choice = body.get("tool_choice")
+    if raw_choice is not None:
+        if isinstance(raw_choice, str):
+            if raw_choice not in ("auto", "none", "required"):
+                raise ChatRequestError("tool_choice must be auto, none, required, or a function selector")
+            req["tool_choice"] = raw_choice
+        elif isinstance(raw_choice, dict):
+            if raw_choice.get("type") == "function":
+                if isinstance(raw_choice.get("name"), str) and raw_choice["name"].strip():
+                    req["tool_choice"] = {"type": "function", "function": {"name": raw_choice["name"].strip()}}
+                elif (isinstance(raw_choice.get("function"), dict)
+                      and isinstance(raw_choice["function"].get("name"), str)
+                      and raw_choice["function"]["name"].strip()):
+                    req["tool_choice"] = raw_choice
+                else:
+                    raise ChatRequestError("function tool_choice requires a nonempty name")
+            else:
+                raise ChatRequestError("tool_choice object must have type='function'")
+        else:
+            raise ChatRequestError("tool_choice must be a string or object")
+
+    req["messages"] = messages
+    meta = {
+        "instructions": instructions,
+        "max_output_tokens": max_out,
+        "temperature": body.get("temperature"),
+        "top_p": body.get("top_p"),
+        "parallel_tool_calls": body.get("parallel_tool_calls", True),
+        "previous_response_id": body.get("previous_response_id"),
+        "reasoning": reasoning if reasoning is not None else {"effort": None, "summary": None},
+        "tools": normalized_tools_echo,
+        "tool_choice": raw_choice if raw_choice is not None else "auto",
+        "metadata": body.get("metadata") if isinstance(body.get("metadata"), dict) else {},
+    }
+    return req, meta
+
+
+def _responses_usage(usage: dict[str, Any], reasoning_tokens: int = 0) -> dict[str, Any]:
+    cached = 0
+    details = usage.get("prompt_tokens_details")
+    if isinstance(details, dict) and isinstance(details.get("cached_tokens"), int):
+        cached = details["cached_tokens"]
+    inp = int(usage.get("prompt_tokens") or 0)
+    out = int(usage.get("completion_tokens") or 0)
+    rtoks = max(0, min(out, int(reasoning_tokens or 0)))
+    return {
+        "input_tokens": inp,
+        "input_tokens_details": {"cached_tokens": cached},
+        "output_tokens": out,
+        "output_tokens_details": {"reasoning_tokens": rtoks},
+        "total_tokens": inp + out,
+    }
+
+
+def _responses_shell(
+    resp_id: str,
+    created_at: int,
+    model: str,
+    meta: dict[str, Any],
+    *,
+    status: str,
+    output: list[dict[str, Any]],
+    usage: dict[str, Any] | None = None,
+    incomplete_details: dict[str, Any] | None = None,
+    error: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    return {
+        "id": resp_id,
+        "object": "response",
+        "created_at": created_at,
+        "status": status,
+        "error": error,
+        "incomplete_details": incomplete_details,
+        "instructions": meta.get("instructions"),
+        "max_output_tokens": meta.get("max_output_tokens"),
+        "model": model,
+        "output": output,
+        "parallel_tool_calls": meta.get("parallel_tool_calls", True),
+        "previous_response_id": meta.get("previous_response_id"),
+        "reasoning": meta.get("reasoning", {"effort": None, "summary": None}),
+        "temperature": meta.get("temperature"),
+        "top_p": meta.get("top_p"),
+        "tools": meta.get("tools", []),
+        "tool_choice": meta.get("tool_choice", "auto"),
+        "usage": usage,
+        "metadata": meta.get("metadata", {}),
+    }
+
+
+def _responses_message(
+    resp_id: str,
+    created_at: int,
+    model: str,
+    msg: dict[str, Any],
+    finish_reason: str,
+    usage: dict[str, Any],
+    meta: dict[str, Any],
+    *,
+    reasoning_tokens: int = 0,
+) -> dict[str, Any]:
+    output: list[dict[str, Any]] = []
+    has_reasoning = bool(msg.get("reasoning_content"))
+    if has_reasoning:
+        output.append({
+            "id": f"rs_{uuid.uuid4().hex[:24]}",
+            "type": "reasoning",
+            "status": "completed",
+            "summary": [{"type": "summary_text", "text": msg["reasoning_content"]}],
+        })
+    if msg.get("content"):
+        output.append({
+            "id": f"msg_{uuid.uuid4().hex[:24]}",
+            "type": "message",
+            "status": "completed",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": msg["content"], "annotations": []}],
+        })
+    for call in msg.get("tool_calls") or []:
+        fn = call.get("function") or {}
+        args = fn.get("arguments", "")
+        args_str = args if isinstance(args, str) else _tool_json(args)
+        output.append({
+            "id": f"fc_{uuid.uuid4().hex[:24]}",
+            "type": "function_call",
+            "status": "completed",
+            "call_id": call.get("id") or f"call_{uuid.uuid4().hex[:24]}",
+            "name": fn.get("name", ""),
+            "arguments": args_str,
+        })
+    incomplete = {"reason": "max_output_tokens"} if finish_reason == "length" else None
+    status = "incomplete" if incomplete is not None else "completed"
+    out_toks = int(usage.get("completion_tokens") or 0)
+    eff_rtoks = (max(1, min(out_toks, reasoning_tokens)) if (has_reasoning and out_toks > 0) else 0)
+    return _responses_shell(
+        resp_id, created_at, model, meta,
+        status=status, output=output,
+        usage=_responses_usage(usage, reasoning_tokens=eff_rtoks),
+        incomplete_details=incomplete,
+    )
+
+
+class _ResponsesStream:
+    """OpenAI Responses API SSE stream (Codex CLI & OpenAI SDK wire protocol)."""
+
+    def __init__(
+        self,
+        write: Callable[[bytes], Any],
+        resp_id: str,
+        created_at: int,
+        model: str,
+        meta: dict[str, Any],
+    ) -> None:
+        self.write = write
+        self.resp_id = resp_id
+        self.created_at = created_at
+        self.model = model
+        self.meta = meta
+        self.seq = 0
+        self.output: list[dict[str, Any]] = []
+        self._open_kind: str | None = None  # "reasoning" | "message"
+        self._open_index = -1
+        self._open_id = ""
+        self._open_buf: list[str] = []
+        self._space = ""  # whitespace written while no message item was open
+
+    def event(self, name: str, data: dict[str, Any]) -> None:
+        payload = {"type": name, "sequence_number": self.seq, **data}
+        self.seq += 1
+        self.write(f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8"))
+
+    def start(self) -> None:
+        shell = _responses_shell(self.resp_id, self.created_at, self.model, self.meta,
+                                 status="in_progress", output=[])
+        self.event("response.created", {"response": shell})
+        self.event("response.in_progress", {"response": shell})
+
+    def _close_open(self) -> None:
+        if self._open_kind is None:
+            return
+        full = "".join(self._open_buf)
+        idx = self._open_index
+        item_id = self._open_id
+        if self._open_kind == "reasoning":
+            part = {"type": "summary_text", "text": full}
+            self.event("response.reasoning_summary_text.done", {
+                "item_id": item_id, "output_index": idx, "summary_index": 0, "text": full,
+            })
+            self.event("response.reasoning_summary_part.done", {
+                "item_id": item_id, "output_index": idx, "summary_index": 0, "part": part,
+            })
+            done_item = {"id": item_id, "type": "reasoning", "status": "completed", "summary": [part]}
+            self.output.append(done_item)
+            self.event("response.output_item.done", {"output_index": idx, "item": done_item})
+        elif self._open_kind == "message":
+            part = {"type": "output_text", "text": full, "annotations": []}
+            self.event("response.output_text.done", {
+                "item_id": item_id, "output_index": idx, "content_index": 0, "text": full,
+            })
+            self.event("response.content_part.done", {
+                "item_id": item_id, "output_index": idx, "content_index": 0, "part": part,
+            })
+            done_item = {
+                "id": item_id, "type": "message", "status": "completed",
+                "role": "assistant", "content": [part],
+            }
+            self.output.append(done_item)
+            self.event("response.output_item.done", {"output_index": idx, "item": done_item})
+        self._open_kind = None
+        self._open_id = ""
+        self._open_buf = []
+
+    def thinking(self, delta: str) -> None:
+        if not delta:
+            return
+        if self._open_kind != "reasoning":
+            self._close_open()
+            self._open_kind = "reasoning"
+            self._open_index = len(self.output)
+            self._open_id = f"rs_{uuid.uuid4().hex[:24]}"
+            self._open_buf = []
+            self.event("response.output_item.added", {
+                "output_index": self._open_index,
+                "item": {"id": self._open_id, "type": "reasoning", "status": "in_progress", "summary": []},
+            })
+            self.event("response.reasoning_summary_part.added", {
+                "item_id": self._open_id, "output_index": self._open_index, "summary_index": 0,
+                "part": {"type": "summary_text", "text": ""},
+            })
+        self._open_buf.append(delta)
+        self.event("response.reasoning_summary_text.delta", {
+            "item_id": self._open_id, "output_index": self._open_index, "summary_index": 0, "delta": delta,
+        })
+
+    def text(self, delta: str, *, final: bool = False) -> None:
+        if not delta:
+            return
+        if self._open_kind != "message":
+            # Whitespace alone opens no message item: around tool calls the non-streaming response has none either.
+            self._space += delta
+            if self._space.isspace() and not final:
+                return
+            delta, self._space = self._space, ""
+            self._close_open()
+            self._open_kind = "message"
+            self._open_index = len(self.output)
+            self._open_id = f"msg_{uuid.uuid4().hex[:24]}"
+            self._open_buf = []
+            self.event("response.output_item.added", {
+                "output_index": self._open_index,
+                "item": {
+                    "id": self._open_id, "type": "message", "status": "in_progress",
+                    "role": "assistant", "content": [],
+                },
+            })
+            self.event("response.content_part.added", {
+                "item_id": self._open_id, "output_index": self._open_index, "content_index": 0,
+                "part": {"type": "output_text", "text": "", "annotations": []},
+            })
+        self._open_buf.append(delta)
+        self.event("response.output_text.delta", {
+            "item_id": self._open_id, "output_index": self._open_index, "content_index": 0, "delta": delta,
+        })
+
+    def tool_calls(self, calls: list[dict[str, Any]]) -> None:
+        self._close_open()
+        for call in calls:
+            fn = call.get("function") or {}
+            name = fn.get("name", "")
+            args = fn.get("arguments", "")
+            args_str = args if isinstance(args, str) else _tool_json(args)
+            idx = len(self.output)
+            item_id = f"fc_{uuid.uuid4().hex[:24]}"
+            call_id = call.get("id") or f"call_{uuid.uuid4().hex[:24]}"
+            self.event("response.output_item.added", {
+                "output_index": idx,
+                "item": {
+                    "id": item_id, "type": "function_call", "status": "in_progress",
+                    "call_id": call_id, "name": name, "arguments": "",
+                },
+            })
+            if args_str:
+                self.event("response.function_call_arguments.delta", {
+                    "item_id": item_id, "output_index": idx, "delta": args_str,
+                })
+            self.event("response.function_call_arguments.done", {
+                "item_id": item_id, "output_index": idx, "name": name, "arguments": args_str,
+            })
+            done_item = {
+                "id": item_id, "type": "function_call", "status": "completed",
+                "call_id": call_id, "name": name, "arguments": args_str,
+            }
+            self.output.append(done_item)
+            self.event("response.output_item.done", {"output_index": idx, "item": done_item})
+
+    def finish(
+        self,
+        finish_reason: str,
+        usage: dict[str, Any],
+        warning: str | None = None,
+        *,
+        reasoning_tokens: int = 0,
+    ) -> None:
+        space, self._space = self._space, ""
+        kinds = {item["type"] for item in self.output}
+        if "message" in kinds or "function_call" not in kinds:
+            # Whitespace after prose, or the whole answer. Around calls alone the non-streaming response drops it too.
+            self.text(space, final=True)
+        self._close_open()
+        incomplete = {"reason": "max_output_tokens"} if finish_reason == "length" else None
+        status = "incomplete" if incomplete is not None else "completed"
+        has_reasoning = any(item.get("type") == "reasoning" for item in self.output)
+        out_toks = int(usage.get("completion_tokens") or 0)
+        eff_rtoks = (max(1, min(out_toks, reasoning_tokens)) if (has_reasoning and out_toks > 0) else 0)
+        final_resp = _responses_shell(
+            self.resp_id, self.created_at, self.model, self.meta,
+            status=status, output=list(self.output),
+            usage=_responses_usage(usage, reasoning_tokens=eff_rtoks),
+            incomplete_details=incomplete,
+        )
+        payload: dict[str, Any] = {"response": final_resp}
+        if warning:
+            payload["x_arcane_warning"] = warning
+        self.event("response.incomplete" if incomplete is not None else "response.completed", payload)
+
+    def fail(self, message: str, kind: str = "server_error") -> None:
+        err = {"code": kind, "message": message}
+        failed_resp = _responses_shell(
+            self.resp_id, self.created_at, self.model, self.meta,
+            status="failed", output=list(self.output), error=err,
+        )
+        self.event("response.failed", {"response": failed_resp})
 
 
 _JSON_TYPES = {"object", "array", "string", "integer", "number", "boolean", "null"}
@@ -14230,6 +16832,127 @@ def _ollama_event(model: str, msg: dict, finish: str | None = None, usage: dict 
             # An explicitly timed post-first interval carries its own matching count.
             event.update(timings)
     return event
+
+
+def _llama_timings_obj(
+    clock: _GenerationClock,
+    prompt_tokens: int,
+    eval_count: int,
+    cached_tokens: int | None,
+    native_prefill: bool,
+    observer: _PrefillObserver | None = None,
+) -> dict[str, Any]:
+    """Build a llama.cpp-compatible `timings` object strictly from observed clock timestamps."""
+    end = clock.end if clock.end is not None else time.perf_counter_ns()
+    cache_n = int(cached_tokens or 0)
+    prompt_n = max(0, int(prompt_tokens) - cache_n)
+    out: dict[str, Any] = {
+        "cache_n": cache_n,
+        "prompt_n": prompt_n,
+        "prompt_ms": 0.0,
+        "prompt_per_token_ms": 0.0,
+        "prompt_per_second": 0.0,
+        "predicted_n": max(0, int(eval_count)),
+        "predicted_ms": 0.0,
+        "predicted_per_token_ms": 0.0,
+        "predicted_per_second": 0.0,
+    }
+    if clock.gen_start is None:
+        return out
+    boundary = clock.prefill_end if native_prefill and clock.prefill_end is not None else clock.first_token
+    if boundary is None:
+        boundary = end
+    if clock.gen_start <= boundary <= end:
+        prompt_ms = (boundary - clock.gen_start) / 1_000_000.0
+        receipt = observer.receipt if observer is not None else None
+        if receipt is not None:
+            fed_words = receipt[0].split()
+            if len(fed_words) >= 4 and fed_words[:2] == [b"@@FED", str(prompt_tokens).encode()]:
+                w_ns = _worker_ns(fed_words[3])
+                if w_ns > 0:
+                    prompt_ms = w_ns / 1_000_000.0
+        out["prompt_ms"] = round(prompt_ms, 4)
+        if prompt_n > 0 and prompt_ms > 0.0:
+            out["prompt_per_token_ms"] = round(prompt_ms / prompt_n, 4)
+            out["prompt_per_second"] = round(prompt_n * 1000.0 / prompt_ms, 4)
+        pred_end = clock.last_token if (clock.last_token is not None and clock.last_token >= boundary) else end
+        pred_ms = max(0.0, (pred_end - boundary) / 1_000_000.0)
+        out["predicted_ms"] = round(pred_ms, 4)
+        if eval_count > 0 and pred_ms > 0.0:
+            out["predicted_per_token_ms"] = round(pred_ms / eval_count, 4)
+            out["predicted_per_second"] = round(eval_count * 1000.0 / pred_ms, 4)
+    return out
+
+
+def _parse_logprobs_request(req: Mapping[str, Any], *, is_chat: bool) -> tuple[bool, int]:
+    """Validate OpenAI logprobs / top_logprobs parameters cleanly across chat and text completions."""
+    raw_lp = req.get("logprobs")
+    raw_top = req.get("top_logprobs")
+    if is_chat:
+        if raw_lp is not None and type(raw_lp) is not bool:
+            raise ChatRequestError("logprobs must be a boolean for /v1/chat/completions")
+        want = bool(raw_lp)
+        if raw_top is not None:
+            if type(raw_top) is not int or not 0 <= raw_top <= 20:
+                raise ChatRequestError("top_logprobs must be an integer between 0 and 20")
+            if not want:
+                raise ChatRequestError("top_logprobs requires logprobs=true")
+            return True, raw_top
+        return want, 0
+    # /v1/completions accepts null, bool, or integer 0..5.
+    if raw_lp is None or raw_lp is False:
+        return False, 0
+    if raw_lp is True:
+        return True, 1
+    if type(raw_lp) is int and 0 <= raw_lp <= 5:
+        return True, raw_lp
+    raise ChatRequestError("logprobs must be an integer between 0 and 5 (or boolean/null) for /v1/completions")
+
+
+def _format_openai_logprobs(
+    records: list[dict[str, Any]],
+    *,
+    is_chat: bool,
+) -> dict[str, Any]:
+    """Format observed per-token logprob records into OpenAI chat or text-completion schema."""
+    if is_chat:
+        content = []
+        for rec in records:
+            tok_str = str(rec.get("token", ""))
+            top_list = [
+                {
+                    "token": str(t.get("token", "")),
+                    "logprob": float(t.get("logprob", 0.0)),
+                    "bytes": list(str(t.get("token", "")).encode("utf-8")),
+                }
+                for t in (rec.get("top_logprobs") or ())
+            ]
+            content.append({
+                "token": tok_str,
+                "logprob": float(rec.get("logprob", 0.0)),
+                "bytes": list(tok_str.encode("utf-8")),
+                "top_logprobs": top_list,
+            })
+        return {"content": content}
+    tokens: list[str] = []
+    token_logprobs: list[float] = []
+    top_logprobs: list[dict[str, float]] = []
+    text_offset: list[int] = []
+    offset = 0
+    for rec in records:
+        tok_str = str(rec.get("token", ""))
+        tokens.append(tok_str)
+        token_logprobs.append(float(rec.get("logprob", 0.0)))
+        top_map = {str(t.get("token", "")): float(t.get("logprob", 0.0)) for t in (rec.get("top_logprobs") or ())}
+        top_logprobs.append(top_map)
+        text_offset.append(offset)
+        offset += len(tok_str)
+    return {
+        "tokens": tokens,
+        "token_logprobs": token_logprobs,
+        "top_logprobs": top_logprobs,
+        "text_offset": text_offset,
+    }
 
 
 _GENERATION_PATHS = frozenset({
@@ -14527,7 +17250,8 @@ class _RealtimeTurn:
                 stop_strs = ["<|eot|>", "<|end_of_text|>"]
             else:
                 segs, stop_strs, in_think = format_chat_segments(arch, messages, self.model_name,
-                                                                 qwen35_chat_framing=framing or "preserve")
+                                                                 qwen35_chat_framing=framing or "preserve",
+                                                                 nemochonk_think_mode="closed")
                 # Only hybrid Qwen3 checkpoints declare this switch. Match the actual generation
                 # branch, not a model name or a mention of <think> in the history renderer.
                 if (arch == "qwen3" and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
@@ -14574,9 +17298,9 @@ class _RealtimeTurn:
         splitter: Any = ThinkStreamSplitter(in_think)
         if arch in INKLING2_ARCHS:
             marker_ids, splitter = inkling_marker_ids(tok, worker=eng), InklingStreamSplitter()
-        elif arch == "muse-glimmer":
-            splitter = MuseStreamSplitter()
-            for marker in ("<|start|>", "<|message|>", "<|eom|>"):
+        elif arch in ("muse-glimmer", "nemochonk"):
+            splitter = MuseStreamSplitter() if arch == "muse-glimmer" else _make_nemochonk_splitter(in_think)
+            for marker in ("<|start|>", "<|message|>", "<|eom|>") if arch == "muse-glimmer" else NEMOCHONK_MARKERS:
                 ids = encode_chat_segments(tok, [(marker, True)], worker=eng, framing=framing)
                 if len(ids) == 1 and not tok.piece_bytes(ids[0]):
                     marker_ids[ids[0]] = marker
@@ -15171,6 +17895,3028 @@ def _merge_header_names(base: str, extra: str) -> str:
     return ", ".join(reversed(names.values()))
 
 
+_WEB_UI_SECURITY_HEADERS: dict[str, str] = {
+    "Content-Security-Policy": (
+        "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+        "img-src 'self' data:; frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
+}
+
+_BUILTIN_WEB_UI_HTML = r"""<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'; object-src 'none';">
+<title>Arcane Engine — Oversight Console</title>
+<style>
+  :root,
+  [data-theme="light"] {
+    --bg: #fbfbfa;
+    --surface: #ffffff;
+    --surface-subtle: #f4f4f0;
+    --surface-hover: #ecece6;
+    --border: #e5e5df;
+    --border-strong: #cfcfc7;
+    --text: #161615;
+    --text-muted: #5f5f58;
+    --text-faint: #8a8a82;
+    --ink: #161615;
+    --ink-contrast: #fbfbfa;
+    --code-bg: #f5f5f1;
+    --code-head: #ecece7;
+    --bar-track: #ecece6;
+    --ok: #1d6b46;
+    --ok-bg: #ebf5ef;
+    --ok-border: #c5e3d1;
+    --warn: #875800;
+    --warn-bg: #fbf4e3;
+    --warn-border: #ead5a1;
+    --bad: #962b2b;
+    --bad-bg: #fbeceb;
+    --bad-border: #ecc8c5;
+    --backdrop: rgba(22, 22, 21, 0.28);
+    --shadow-sm: 0 1px 2px rgba(22, 22, 21, 0.04);
+    --shadow-md: 0 12px 32px rgba(22, 22, 21, 0.10), 0 1px 3px rgba(22, 22, 21, 0.05);
+    --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
+  }
+
+  [data-theme="dark"] {
+    --bg: #111110;
+    --surface: #181817;
+    --surface-subtle: #20201e;
+    --surface-hover: #282825;
+    --border: #2a2a26;
+    --border-strong: #3d3d38;
+    --text: #eeeeea;
+    --text-muted: #a3a39b;
+    --text-faint: #77776f;
+    --ink: #eeeeea;
+    --ink-contrast: #121211;
+    --code-bg: #161614;
+    --code-head: #22221f;
+    --bar-track: #252522;
+    --ok: #6cc89a;
+    --ok-bg: #162920;
+    --ok-border: #254d39;
+    --warn: #e5b75a;
+    --warn-bg: #2a2212;
+    --warn-border: #4d3c1c;
+    --bad: #e98a86;
+    --bad-bg: #2c1919;
+    --bad-border: #512927;
+    --backdrop: rgba(0, 0, 0, 0.56);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.52);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-size: 14.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  button, input, select, textarea { font: inherit; color: inherit; }
+
+  .shell {
+    min-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* ---------- Top Header ---------- */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 10px 24px;
+    background: var(--bg);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex-shrink: 0;
+  }
+  .brand-mark { width: 22px; height: 22px; display: grid; place-items: center; color: var(--ink); }
+  .brand-name { font-weight: 650; font-size: 15px; letter-spacing: -0.02em; }
+  .brand-sub {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 7px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text-muted);
+  }
+
+  .nav-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--surface);
+  }
+  .nav-tab {
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .nav-tab:hover { color: var(--text); background: var(--surface-subtle); }
+  .nav-tab:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .nav-tab[aria-selected="true"] { background: var(--ink); color: var(--ink-contrast); }
+
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 11px;
+    font-size: 12.5px;
+    font-weight: 500;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 120ms ease, border-color 120ms ease;
+  }
+  .btn:hover { background: var(--surface-subtle); border-color: var(--border-strong); }
+  .btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-icon { width: 32px; padding: 0; }
+  .btn-xs { height: 26px; padding: 0 9px; font-size: 11.5px; }
+  .btn-primary { background: var(--ink); color: var(--ink-contrast); border-color: var(--ink); }
+  .btn-primary:hover { opacity: 0.88; background: var(--ink); border-color: var(--ink); }
+  .btn-danger { color: var(--bad); border-color: var(--bad-border); background: var(--bad-bg); }
+
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-faint);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill-ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+  .pill-warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
+  .pill-bad { color: var(--bad); background: var(--bad-bg); border-color: var(--bad-border); }
+
+  /* ---------- Main Container ---------- */
+  .main {
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 26px 24px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  .page-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+    margin-bottom: 4px;
+  }
+  .page-title {
+    margin: 0;
+    font-size: clamp(22px, 3vw, 28px);
+    font-weight: 630;
+    letter-spacing: -0.025em;
+    line-height: 1.18;
+  }
+  .page-sub {
+    margin: 5px 0 0;
+    color: var(--text-muted);
+    font-size: 13.5px;
+    max-width: 72ch;
+  }
+  .page-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .view[hidden] { display: none; }
+  .view { display: flex; flex-direction: column; gap: 20px; }
+
+  /* ---------- Cards & Grids ---------- */
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .grid-doc { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    box-shadow: var(--shadow-sm);
+    min-width: 0;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .card-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-faint);
+  }
+  .card-title { margin: 0; font-size: 14.5px; font-weight: 620; letter-spacing: -0.01em; }
+  .card-big {
+    font-size: 24px;
+    font-weight: 620;
+    letter-spacing: -0.03em;
+    font-family: var(--font-mono);
+    line-height: 1.15;
+  }
+  .card-note { font-size: 12px; color: var(--text-muted); line-height: 1.45; }
+
+  .pill-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  /* ---------- Hairline Progress Bars ---------- */
+  .meter { display: flex; flex-direction: column; gap: 5px; }
+  .meter-top {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .meter-top strong { color: var(--text); font-weight: 600; }
+  .meter-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bar-track);
+    overflow: hidden;
+  }
+  .meter-fill { height: 100%; width: 0%; background: var(--ink); transition: width 180ms ease; }
+  .meter-fill.warn { background: var(--warn); }
+  .meter-fill.bad { background: var(--bad); }
+
+  /* ---------- Tables ---------- */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    min-width: 560px;
+  }
+  th, td {
+    text-align: left;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-faint);
+    background: var(--surface-subtle);
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.mono { font-family: var(--font-mono); font-size: 12px; }
+  .empty-row {
+    padding: 18px 14px;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    text-align: center;
+  }
+  .empty-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+  .empty-box[hidden] { display: none; }
+  .table-wrap[hidden] { display: none; }
+
+  /* ---------- Key-Value List ---------- */
+  .kv-list { display: flex; flex-direction: column; }
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .kv-row:last-child { border-bottom: 0; }
+  .kv-k { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
+  .kv-v { font-family: var(--font-mono); font-size: 12px; color: var(--text); text-align: right; word-break: break-word; }
+
+  /* ---------- Doctor Check Card ---------- */
+  .doc-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .doc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .doc-name { font-weight: 600; font-size: 13px; }
+  .doc-detail { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); word-break: break-word; }
+
+  /* ---------- Forms & Inputs ---------- */
+  .form-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field label {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .input, .select, .textarea {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    outline: none;
+    width: 100%;
+  }
+  .input, .select { height: 34px; padding: 0 10px; }
+  .textarea { padding: 10px 12px; resize: vertical; min-height: 74px; line-height: 1.5; }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--ink); }
+
+  .callout {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+  .callout.warn { border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn); }
+
+  /* ---------- Code Blocks ---------- */
+  .code-block {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--code-bg);
+    overflow: hidden;
+  }
+  .code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px 6px 12px;
+    background: var(--code-head);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .code-block pre {
+    margin: 0;
+    padding: 12px 14px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre;
+  }
+
+  .tab-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tab-btn {
+    height: 29px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .tab-btn:hover { color: var(--text); background: var(--surface-subtle); }
+  .tab-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .tab-btn[aria-selected="true"] { background: var(--ink); color: var(--ink-contrast); border-color: var(--ink); }
+
+  /* ---------- Slide-Over Drawer & Modal ---------- */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: var(--backdrop);
+    display: flex;
+    justify-content: flex-end;
+  }
+  .backdrop[hidden] { display: none; }
+  .backdrop.center { justify-content: center; align-items: center; padding: 16px; }
+
+  .drawer {
+    width: min(460px, 100vw);
+    height: 100%;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    box-shadow: var(--shadow-md);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-card {
+    width: min(440px, 100%);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 15px 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .panel-title { margin: 0; font-size: 15px; font-weight: 620; }
+  .panel-sub { margin: 2px 0 0; font-size: 12px; color: var(--text-muted); }
+  .panel-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 16px 18px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .smoke-out {
+    min-height: 120px;
+    max-height: 300px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--code-bg);
+    padding: 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .foot {
+    padding: 14px 24px 20px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-faint);
+    max-width: 1240px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  /* ---------- Responsive Mobile (390px) ---------- */
+  @media (max-width: 960px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @media (max-width: 820px) {
+    .topbar { flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
+    .nav-tabs { order: 3; width: 100%; overflow-x: auto; justify-content: flex-start; }
+    .main { padding: 18px 14px 32px; gap: 18px; }
+    .page-head { flex-direction: column; align-items: flex-start; }
+    .grid-3, .grid-2, .grid-doc { grid-template-columns: 1fr; }
+    .foot { padding: 12px 14px 18px; }
+  }
+
+  @media (max-width: 420px) {
+    .grid-4, .form-grid { grid-template-columns: 1fr; }
+    .brand-sub { display: none; }
+    .topbar-actions { gap: 4px; }
+    .topbar-actions .btn { height: 28px; padding: 0 8px; font-size: 11.5px; }
+    .topbar-actions .btn-icon { width: 28px; }
+    .nav-tab { padding: 0 9px; font-size: 11.5px; }
+    .drawer { width: 100vw; border-left: 0; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <!-- Sticky Topbar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+          <polygon points="12 2.5 21 19.5 3 19.5"></polygon>
+          <line x1="12" y1="9.5" x2="12" y2="19.5"></line>
+        </svg>
+      </div>
+      <span class="brand-name">Arcane Engine</span>
+      <span class="brand-sub">/ui Console</span>
+    </div>
+
+    <nav class="nav-tabs" id="mainNav" role="tablist" aria-label="Engine console sections">
+      <button type="button" class="nav-tab" id="tab-overview" role="tab" data-view="overview" aria-selected="true" aria-controls="view-overview" tabindex="0">Overview</button>
+      <button type="button" class="nav-tab" id="tab-diagnostics" role="tab" data-view="diagnostics" aria-selected="false" aria-controls="view-diagnostics" tabindex="-1">Diagnostics &amp; Fit</button>
+      <button type="button" class="nav-tab" id="tab-config" role="tab" data-view="config" aria-selected="false" aria-controls="view-config" tabindex="-1">Config &amp; Connect</button>
+    </nav>
+
+    <div class="topbar-actions">
+      <button type="button" class="btn" id="btnRefreshAll">Refresh</button>
+      <button type="button" class="btn" id="btnOpenSmoke" aria-controls="smokeDrawer" aria-expanded="false">Smoke Test</button>
+      <button type="button" class="btn" id="btnOpenKey">
+        <span class="dot" id="keyDot"></span>
+        <span>API Key</span>
+      </button>
+      <button type="button" class="btn btn-icon" id="btnTheme" title="Toggle light/dark theme" aria-label="Toggle theme">
+        <span id="themeIcon" aria-hidden="true">&#9790;</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- Console Header -->
+    <div class="page-head">
+      <div>
+        <div class="eyebrow">Oversight &middot; Management &middot; Zero-CDN</div>
+        <h1 class="page-title">Engine Operations Console</h1>
+        <p class="page-sub">
+          Live telemetry, active slots, driver/ASPM diagnostics, hardware fit checks, and client configs.
+          Looking for full prompting, workspaces, or Live Omni? Open <strong>Arcane Desktop</strong> (Studio UI).
+        </p>
+      </div>
+      <div class="page-meta">
+        <span class="pill" id="connPill" role="status" aria-live="polite" aria-atomic="true"><span class="dot" id="connDot"></span><span id="connText">Connecting…</span></span>
+        <span class="pill" id="faultPill">FAULT_DELTA <strong id="faultVal">—</strong></span>
+        <span class="pill" id="lastPollPill">Updated <strong id="lastPollVal">—</strong></span>
+      </div>
+    </div>
+
+    <!-- ================= VIEW 1: OVERVIEW (DEFAULT) ================= -->
+    <section class="view" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <!-- Status & Telemetry Strip -->
+      <div class="grid-4">
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Accelerator</span>
+            <span class="pill" id="healthBadge">offline</span>
+          </div>
+          <div class="card-big" id="gpuModelVal" style="font-size:18px;">—</div>
+          <div class="pill-row">
+            <span class="pill" id="driverBadge">NEO / Driver <strong>—</strong></span>
+            <span class="pill" id="aspmBadge">ASPM <strong>—</strong></span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">VRAM &amp; Win11 Commit</span>
+            <span class="pill" id="memBadge">—</span>
+          </div>
+          <div class="meter">
+            <div class="meter-top"><span>VRAM</span><strong id="vramText">—</strong></div>
+            <div class="meter-track"><div class="meter-fill" id="vramBar"></div></div>
+          </div>
+          <div class="meter">
+            <div class="meter-top"><span>Commit</span><strong id="commitText">—</strong></div>
+            <div class="meter-track"><div class="meter-fill" id="commitBar"></div></div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Active Serving Target</span>
+            <span class="pill" id="modePill">Mode <strong id="modeVal">—</strong></span>
+          </div>
+          <div class="card-big" id="activeModelVal" style="font-size:16px;word-break:break-word;">—</div>
+          <div class="pill-row">
+            <span class="pill" id="kvPill">KV <strong id="kvVal">—</strong></span>
+            <span class="pill" id="loraPill">--lora <strong id="loraVal">none</strong></span>
+            <span class="pill" id="visionPill">--vision <strong id="visionVal">off</strong></span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Live Throughput</span>
+            <span class="pill" id="slotCountPill">Slots <strong id="slotCountVal">0</strong></span>
+          </div>
+          <div style="display:flex;gap:18px;align-items:baseline;flex-wrap:wrap;">
+            <div>
+              <div class="card-big" id="tpsVal">—</div>
+              <div class="card-note">agg tok/s</div>
+            </div>
+            <div>
+              <div class="card-big" id="ttftVal" style="font-size:20px;">—</div>
+              <div class="card-note">TTFT ms</div>
+            </div>
+          </div>
+          <div class="card-note" id="tpsNote">Polls /slots, /health, /props every 5 s while visible.</div>
+        </article>
+      </div>
+
+      <!-- Active Slots Table -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Active Slots (/slots)</h2>
+            <div class="card-note">Per-slot state, context usage, prefix hit rate, and live prefill progress.</div>
+          </div>
+          <span class="pill" id="slotsStatusPill">waiting</span>
+        </div>
+        <div class="table-wrap" id="slotsTableWrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>Slot</th>
+                <th>State</th>
+                <th>Model / Request</th>
+                <th>Ctx (Used / Cap)</th>
+                <th>KV Hit</th>
+                <th>tok/s</th>
+                <th>TTFT</th>
+                <th>Progress</th>
+              </tr>
+            </thead>
+            <tbody id="slotsTableBody">
+              <tr><td colspan="8" class="empty-row">Waiting for /slots telemetry…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="empty-row empty-box" id="slotsEmptyMsg">Waiting for /slots telemetry…</div>
+      </article>
+
+      <!-- Snapshot Summary Row -->
+      <div class="grid-3">
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Doctor Health</span>
+            <button type="button" class="btn btn-xs" data-jump="diagnostics">Open</button>
+          </div>
+          <div class="card-note" id="overviewDoctorSum">Run or poll b70 doctor --json to inspect NEO, ze_loader.dll, ASPM, and WHEA 17.</div>
+        </article>
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">P2P Mesh (/v1/p2p/peers)</span>
+            <button type="button" class="btn btn-xs" data-jump="diagnostics">Inspect</button>
+          </div>
+          <div class="card-note" id="overviewPeersSum">No peer snapshot yet. Graceful offline state.</div>
+        </article>
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Client Wiring</span>
+            <button type="button" class="btn btn-xs" data-jump="config">Snippets</button>
+          </div>
+          <div class="card-note">1-click configs for Claude Code (no /v1), Codex CLI v0.118+, OpenCode, Cline, Odysseus, and Social Stream Ninja.</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ================= VIEW 2: DIAGNOSTICS & FIT ================= -->
+    <section class="view" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+      <!-- b70 doctor --json -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Diagnostics (b70 doctor --json)</h2>
+            <div class="card-note">Driver floor (NEO &gt;= 26.44 / Win11 8976 &amp; 9261 WHQL), ze_loader.dll, PCIe/ASPM, WHEA 17, commit formula &amp; cache hygiene.</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <span class="pill" id="doctorBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+            <button type="button" class="btn btn-xs" id="btnToggleDoctorPaste">Paste JSON</button>
+          </div>
+        </div>
+        <div id="doctorPasteBox" hidden style="display:none;flex-direction:column;gap:8px;">
+          <textarea id="doctorPasteInput" class="textarea" placeholder='Paste redacted output of "b70 doctor --json" here to inspect offline…'></textarea>
+          <div style="display:flex;gap:6px;justify-content:flex-end;">
+            <button type="button" class="btn btn-xs" id="btnDoctorClear">Clear</button>
+            <button type="button" class="btn btn-xs btn-primary" id="btnDoctorParse">Load JSON</button>
+          </div>
+        </div>
+        <div class="grid-doc" id="doctorCardsGrid"></div>
+      </article>
+
+      <!-- Interactive /v1/fit Checker -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Hardware Fit Checker (/v1/fit)</h2>
+            <div class="card-note">Pre-flight VRAM, RAM, and Win11 WDDM commit estimate before pulling or loading a checkpoint.</div>
+          </div>
+          <span class="pill" id="fitBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+        </div>
+        <form id="fitForm" class="form-grid">
+          <div class="field">
+            <label for="fitModel">Model / Preset</label>
+            <input type="text" id="fitModel" class="input" value="qwen4-35b-a3b-b70">
+          </div>
+          <div class="field">
+            <label for="fitCtx">Context (tokens)</label>
+            <select id="fitCtx" class="select">
+              <option value="8192">8,192</option>
+              <option value="32768" selected>32,768</option>
+              <option value="65536">65,536</option>
+              <option value="131072">131,072</option>
+              <option value="262144">262,144</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fitKv">KV Precision</label>
+            <select id="fitKv" class="select">
+              <option value="fp16" selected>FP16 (Lossless)</option>
+              <option value="q8_0">Q8_0 (Balanced)</option>
+              <option value="fp4">FP4 (Lossy opt-in)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fitSlots">Slots</label>
+            <select id="fitSlots" class="select">
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+              <option value="8">8</option>
+            </select>
+          </div>
+          <div class="field">
+            <button type="submit" class="btn btn-primary" style="height:34px;">Check /v1/fit</button>
+          </div>
+        </form>
+        <div id="fitResultBox" class="kv-list"></div>
+        <div class="callout">
+          Win11 WDDM commit calibration (Dell T2 R6): <code>ceil(1.011 * (vram_mib + vmm_reserved_va_mib) + hpc_budget_mib + 1000)</code>.
+          Never mix unverified tok/s claims when offline.
+        </div>
+      </article>
+
+      <!-- P2P Peers Table -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Encrypted P2P Mesh (/v1/p2p/peers)</h2>
+            <div class="card-note">Whole-request ninja-p2p bridge peers (schema: arcane-cap-v1).</div>
+          </div>
+          <span class="pill" id="peersBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+        </div>
+        <div class="table-wrap" id="peersTableWrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>Peer ID</th>
+                <th>Trust Tier</th>
+                <th>RTT</th>
+                <th>Active Models</th>
+                <th>Free VRAM</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="peersTableBody">
+              <tr><td colspan="6" class="empty-row">Waiting for /v1/p2p/peers…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="empty-row empty-box" id="peersEmptyMsg">Waiting for /v1/p2p/peers…</div>
+        <div class="callout warn">
+          Privacy note: Tier 0 (pinned DTLS / LAN) and Tier 1 (password room) stay private. Tier 2 U-split inference (k=4) enforces <code>uSplitMinK &gt;= 4</code> but can still leak partial tokens/activations — keep secrets on Tier 0.
+        </div>
+      </article>
+    </section>
+
+    <!-- ================= VIEW 3: CONFIG & CONNECT ================= -->
+    <section class="view" id="view-config" role="tabpanel" aria-labelledby="tab-config" hidden>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Runtime Flags &amp; Environment</h2>
+              <div class="card-note">Read-only snapshot from /props and /health (secrets redacted).</div>
+            </div>
+            <span class="pill" id="propsBadge">waiting</span>
+          </div>
+          <div id="flagsKvList" class="kv-list"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Loaded Models (/v1/models)</h2>
+              <div class="card-note">Select the target model used inside Connect Apps snippets &amp; smoke tests.</div>
+            </div>
+            <span class="pill" id="modelsBadge">waiting</span>
+          </div>
+          <div id="modelsKvList" class="kv-list"></div>
+        </article>
+      </div>
+
+      <!-- Connect Apps -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Connect Apps (1-Click Local Configs)</h2>
+            <div class="card-note">Loopback / Docker-alias presets with zero external URLs or CDN references.</div>
+          </div>
+          <div class="field" style="width:240px;">
+            <label for="connectBaseInput">Server Origin</label>
+            <input type="text" id="connectBaseInput" class="input" value="http://127.0.0.1:8001">
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <span class="pill" id="connectSourceBadge">offline preset</span>
+          <span style="font-size:11.5px;color:var(--text-muted);">Claude Code &amp; Ollama: NO <code>/v1</code> &middot; Codex, OpenCode, Cline, Odysseus: <code>/v1</code> &middot; Server flags: <code>--vision</code>, <code>--lora</code>, <code>--auth-token-file</code>, <code>--model-name</code></span>
+        </div>
+        <div class="tab-row" id="connectTabs" role="tablist" aria-label="Client apps">
+          <button type="button" class="tab-btn" id="tab-app-claude_code" role="tab" data-app="claude_code" aria-selected="true" aria-controls="connectSnippetPanel" tabindex="0">Claude Code</button>
+          <button type="button" class="tab-btn" id="tab-app-codex" role="tab" data-app="codex" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Codex CLI v0.118+</button>
+          <button type="button" class="tab-btn" id="tab-app-opencode" role="tab" data-app="opencode" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">OpenCode</button>
+          <button type="button" class="tab-btn" id="tab-app-cline" role="tab" data-app="cline" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Cline</button>
+          <button type="button" class="tab-btn" id="tab-app-odysseus" role="tab" data-app="odysseus" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Odysseus</button>
+          <button type="button" class="tab-btn" id="tab-app-ssn" role="tab" data-app="ssn" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Social Stream Ninja</button>
+        </div>
+        <div id="connectSnippetPanel" role="tabpanel" aria-labelledby="tab-app-claude_code" style="display:flex;flex-direction:column;gap:10px;">
+          <div id="connectCallout" class="callout"></div>
+          <div class="code-block">
+            <div class="code-head">
+              <span id="connectTargetPath">~/.claude/settings.json</span>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn btn-xs" id="btnDownloadConnect">Download</button>
+                <button type="button" class="btn btn-xs" id="btnCopyConnect">Copy</button>
+              </div>
+            </div>
+            <pre id="connectSnippet"></pre>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>Arcane Engine Oversight Console &middot; Zero-CDN &middot; Strict CSP</span>
+    <span id="footOrigin">Same-origin API &middot; Prompting &amp; Studio live in Arcane Desktop</span>
+  </footer>
+</div>
+
+<!-- Secondary Compact Drawer: Quick Smoke Test -->
+<div class="backdrop" id="smokeDrawer" role="dialog" aria-modal="true" aria-labelledby="smokeTitle" hidden>
+  <div class="drawer">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title" id="smokeTitle">Quick Smoke Test</h2>
+        <p class="panel-sub">Minimal endpoint sanity check (POST /v1/chat/completions).</p>
+      </div>
+      <button type="button" class="btn btn-icon" data-close="smokeDrawer" aria-label="Close Quick Smoke Test">&times;</button>
+    </div>
+    <div class="panel-body">
+      <div class="callout">
+        <strong>Note:</strong> This console is for oversight &amp; config only. <strong>Arcane Desktop</strong> is the full prompting, vision, Live Omni, and Studio UI.
+      </div>
+      <div class="field">
+        <label for="smokeModel">Target Model</label>
+        <input type="text" id="smokeModel" class="input" value="default">
+      </div>
+      <div class="field">
+        <label for="smokePrompt">Tiny Prompt</label>
+        <textarea id="smokePrompt" class="textarea">Reply with OK and the active model name.</textarea>
+      </div>
+      <div style="display:flex;gap:10px;align-items:flex-end;">
+        <div class="field" style="width:120px;">
+          <label for="smokeMaxTok">max_tokens</label>
+          <input type="number" id="smokeMaxTok" class="input" value="64" min="1" max="512">
+        </div>
+        <button type="button" class="btn" id="btnSmokeThink" aria-pressed="false" style="height:34px;">Think: off</button>
+        <button type="button" class="btn btn-danger" id="btnSmokeStop" style="height:34px;" hidden>Stop</button>
+        <button type="button" class="btn btn-primary" id="btnSmokeRun" style="height:34px;flex:1;">Run Smoke</button>
+      </div>
+      <div class="pill-row">
+        <span class="pill" id="smokeStatusBadge" role="status" aria-live="polite" aria-atomic="true">idle</span>
+        <span class="pill">TTFT <strong id="smokeTtft">—</strong></span>
+        <span class="pill">Speed <strong id="smokeTps">—</strong></span>
+        <span class="pill">Tokens <strong id="smokeToks">—</strong></span>
+      </div>
+      <div class="smoke-out" id="smokeOutput">Output appears here as plain escaped text.</div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: --auth-token-file (sessionStorage only) -->
+<div class="backdrop center" id="apiKeyModal" role="dialog" aria-modal="true" aria-labelledby="apiKeyTitle" hidden>
+  <div class="modal-card">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title" id="apiKeyTitle">Server Pairing Token (--auth-token-file)</h2>
+        <p class="panel-sub">Stored in sessionStorage for this browser tab only.</p>
+      </div>
+      <button type="button" class="btn btn-icon" data-close="apiKeyModal" aria-label="Close API Key modal">&times;</button>
+    </div>
+    <div class="panel-body">
+      <div class="field">
+        <label for="apiKeyInput">Bearer Token (ARCANE_API_KEY / B70_API_KEY)</label>
+        <div style="display:flex;gap:6px;">
+          <input type="password" id="apiKeyInput" class="input" placeholder="Optional on 127.0.0.1 loopback" autocomplete="off">
+          <button type="button" class="btn" id="btnToggleKeyVis" style="height:34px;">Show</button>
+        </div>
+      </div>
+      <div class="callout">
+        Sent solely as <code>Authorization: Bearer &lt;token&gt;</code> to same-origin endpoints. Never persisted to disk or sent to external origins.
+      </div>
+      <div id="apiKeyTestOut" role="status" aria-live="polite" style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);"></div>
+      <div style="display:flex;justify-content:space-between;gap:8px;">
+        <button type="button" class="btn" id="btnClearKey">Clear</button>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn" id="btnTestKey">Test /v1/models</button>
+          <button type="button" class="btn btn-primary" id="btnSaveKey">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+
+/* =========================================================================
+ * Arcane Engine Oversight Console — Strict Safe DOM (zero untrusted markup)
+ * ========================================================================= */
+
+const STORAGE_KEY_API = "arcane_engine_console_api_key";
+const STORAGE_KEY_THEME = "arcane_engine_console_theme";
+
+const state = {
+  activeView: "overview",
+  activeAppTab: "claude_code",
+  activeModel: "default",
+  activeCtx: 65536,
+  models: [],
+  connectBundle: null,
+  connectBundleKey: "",
+  connectTimer: null,
+  engineOnline: false,
+  smokeThink: false,
+  smokeAbort: null,
+  pollTimer: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props, children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "className") node.className = String(v);
+      else if (k === "text") node.textContent = String(v);
+      else if (k === "colSpan") node.setAttribute("colspan", String(v));
+      else if (k === "style" && typeof v === "object") {
+        for (const [sk, sv] of Object.entries(v)) node.style[sk] = String(sv);
+      } else if (k.startsWith("aria-") || k === "role" || k === "title" || k === "type" || k === "id") {
+        node.setAttribute(k, String(v));
+      }
+    }
+  }
+  if (children !== undefined && children !== null) {
+    const arr = Array.isArray(children) ? children : [children];
+    for (const c of arr) {
+      if (c === null || c === undefined || c === false) continue;
+      node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+  }
+  return node;
+}
+
+function getApiKey() {
+  try { return sessionStorage.getItem(STORAGE_KEY_API) || ""; } catch { return ""; }
+}
+function setApiKey(val) {
+  try {
+    if (val) sessionStorage.setItem(STORAGE_KEY_API, val);
+    else sessionStorage.removeItem(STORAGE_KEY_API);
+  } catch { /* ignore */ }
+  $("keyDot").className = "dot" + (getApiKey() ? " ok" : "");
+}
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const tok = getApiKey();
+  if (tok) h["Authorization"] = "Bearer " + tok;
+  return h;
+}
+
+function apiOrigin() {
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    return window.location.origin;
+  }
+  return "http://127.0.0.1:8001";
+}
+
+function copyText(text, btn) {
+  const orig = btn ? btn.textContent : "";
+  const done = () => {
+    if (!btn) return;
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+function fallbackCopy(text, cb) {
+  const ta = el("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "readonly");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch { /* ignore */ }
+  document.body.removeChild(ta);
+  if (cb) cb();
+}
+
+function setPill(id, text, level) {
+  const p = $(id);
+  if (!p) return;
+  p.textContent = text;
+  p.className = "pill" + (level ? " pill-" + level : "");
+}
+
+function statusLevel(raw) {
+  const s = String(raw || "").toLowerCase();
+  if (/fail|critical|error|fatal|bad|red|oom|uncorrected|block|no_fit/.test(s)) return "bad";
+  if (/warn|tight|amber|orange|degrad|missing|offline|stale|capped|stream|nvme/.test(s)) return "warn";
+  if (/ok|pass|ready|green|healthy|clean|full_vram/.test(s)) return "ok";
+  return "";
+}
+
+function fmtBytesMiB(mib) {
+  if (mib === null || mib === undefined || mib === "") return "\u2014";
+  const n = Number(mib);
+  if (!Number.isFinite(n) || n < 0) return "\u2014";
+  if (n >= 1024) return (n / 1024).toFixed(2) + " GiB";
+  return Math.round(n) + " MiB";
+}
+
+function updateMeter(barId, textId, used, total) {
+  const u = Number(used);
+  const t = Number(total);
+  const bar = $(barId);
+  const txt = $(textId);
+  if (!Number.isFinite(u) || !Number.isFinite(t) || t <= 0) {
+    bar.style.width = "0%";
+    bar.className = "meter-fill";
+    txt.textContent = "\u2014";
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, (u / t) * 100));
+  bar.style.width = pct.toFixed(1) + "%";
+  bar.className = "meter-fill" + (pct >= 92 ? " bad" : (pct >= 80 ? " warn" : ""));
+  txt.textContent = fmtBytesMiB(u) + " / " + fmtBytesMiB(t) + " (" + Math.round(pct) + "%)";
+}
+
+/* ---------- Pure Renderers (tested directly in Node XSS harness!) ---------- */
+function renderKvRows(container, rows) {
+  container.replaceChildren();
+  if (!rows || rows.length === 0) {
+    container.appendChild(el("div", { className: "card-note", text: "No fields reported." }));
+    return;
+  }
+  for (const [k, v] of rows) {
+    const valStr = typeof v === "object" && v !== null ? JSON.stringify(v) : String(v ?? "\u2014");
+    container.appendChild(el("div", { className: "kv-row" }, [
+      el("span", { className: "kv-k", text: String(k) }),
+      el("span", { className: "kv-v", text: valStr }),
+    ]));
+  }
+}
+
+function renderSlotsTable(tbody, slots) {
+  tbody.replaceChildren();
+  const isMainSlots = tbody && tbody.id === "slotsTableBody";
+  const wrap = isMainSlots ? $("slotsTableWrap") : null;
+  const emptyBox = isMainSlots ? $("slotsEmptyMsg") : null;
+  if (!Array.isArray(slots) || slots.length === 0) {
+    const msg = "No active slots reported (offline or idle).";
+    tbody.appendChild(el("tr", null, el("td", { colSpan: 8, className: "empty-row", text: msg })));
+    if (wrap) wrap.hidden = true;
+    if (emptyBox) { emptyBox.textContent = msg; emptyBox.hidden = false; }
+    return;
+  }
+  if (wrap) wrap.hidden = false;
+  if (emptyBox) emptyBox.hidden = true;
+  for (const s of slots) {
+    const st = String(s.state || (s.is_processing ? "running" : "idle"));
+    const lv = /error|fault|hang/i.test(st) ? "bad" : (/prefill|decode|run/i.test(st) ? "ok" : "");
+    const used = s.n_ctx_used ?? s.tokens_used ?? s.n_past ?? "\u2014";
+    const cap = s.n_ctx ?? s.ctx_cap ?? "\u2014";
+    const hit = s.kv_hit_pct !== undefined ? Number(s.kv_hit_pct).toFixed(1) + "%" : "\u2014";
+    const tps = s.tok_s !== undefined ? Number(s.tok_s).toFixed(1) : "\u2014";
+    const ttft = s.ttft_ms !== undefined ? Math.round(Number(s.ttft_ms)) + " ms" : "\u2014";
+    const prog = s.prompt_progress && s.prompt_progress.total
+      ? Math.round((Number(s.prompt_progress.processed || 0) / Number(s.prompt_progress.total)) * 100) + "%"
+      : (s.progress_pct !== undefined ? Math.round(Number(s.progress_pct)) + "%" : "\u2014");
+    tbody.appendChild(el("tr", null, [
+      el("td", { className: "mono", text: String(s.id ?? s.slot_id ?? "?") }),
+      el("td", null, el("span", { className: "pill" + (lv ? " pill-" + lv : ""), text: st })),
+      el("td", { className: "mono", text: String(s.model || s.task_id || "\u2014") }),
+      el("td", { className: "mono", text: String(used) + " / " + String(cap) }),
+      el("td", { className: "mono", text: hit }),
+      el("td", { className: "mono", text: tps }),
+      el("td", { className: "mono", text: ttft }),
+      el("td", { className: "mono", text: prog }),
+    ]));
+  }
+}
+
+function renderPeersTable(tbody, peerData) {
+  tbody.replaceChildren();
+  const isMainPeers = tbody && tbody.id === "peersTableBody";
+  const wrap = isMainPeers ? $("peersTableWrap") : null;
+  const emptyBox = isMainPeers ? $("peersEmptyMsg") : null;
+  const peers = peerData && Array.isArray(peerData.peers) ? peerData.peers : [];
+  if (peers.length === 0) {
+    const msg = peerData
+      ? ("Schema " + String(peerData.schema || "arcane-cap-v1") + " \u00B7 " + (peerData.enabled ? "0 remote peers connected." : "P2P bridge disabled."))
+      : "Endpoint /v1/p2p/peers unavailable (offline).";
+    tbody.appendChild(el("tr", null, el("td", { colSpan: 6, className: "empty-row", text: msg })));
+    if (wrap) wrap.hidden = true;
+    if (emptyBox) { emptyBox.textContent = msg; emptyBox.hidden = false; }
+    return;
+  }
+  if (wrap) wrap.hidden = false;
+  if (emptyBox) emptyBox.hidden = true;
+  const privacyLabels = {
+    tier0_pinned_lan: { text: "Tier 0 \u00B7 LAN", lv: "ok" },
+    tier1_trusted_room: { text: "Tier 1 \u00B7 Room", lv: "" },
+    tier2_usplit_swarm: { text: "Tier 2 \u00B7 U-split", lv: "warn" },
+  };
+  for (const p of peers) {
+    let tierText = "\u2014";
+    let tierLv = "";
+    if (p.privacyMode && typeof p.privacyMode === "string") {
+      const mapped = privacyLabels[p.privacyMode];
+      if (mapped) {
+        tierText = mapped.text;
+        tierLv = mapped.lv;
+      } else {
+        tierText = p.privacyMode;
+        tierLv = /tier0/i.test(p.privacyMode) ? "ok" : (/tier2/i.test(p.privacyMode) ? "warn" : "");
+      }
+    } else if (p.trustTier !== undefined && p.trustTier !== null) {
+      tierText = "Tier " + String(p.trustTier);
+      tierLv = String(p.trustTier) === "0" ? "ok" : (String(p.trustTier) === "2" ? "warn" : "");
+    } else if (p.trust_tier !== undefined && p.trust_tier !== null) {
+      tierText = "Tier " + String(p.trust_tier);
+      tierLv = String(p.trust_tier) === "0" ? "ok" : (String(p.trust_tier) === "2" ? "warn" : "");
+    }
+
+    const rttText = p.rttMs !== undefined && p.rttMs !== null
+      ? String(p.rttMs) + " ms"
+      : (p.latencyClass ? String(p.latencyClass) : "\u2014");
+
+    let modelsText = "idle";
+    if (Array.isArray(p.activeModels)) {
+      const names = p.activeModels.map((m) => {
+        if (m && typeof m === "object") return String(m.id || m.name || m.model || "");
+        return String(m ?? "");
+      }).filter(Boolean);
+      modelsText = names.length > 0 ? names.join(", ") : "idle";
+    } else if (p.activeModels && typeof p.activeModels === "object") {
+      modelsText = String(p.activeModels.id || p.activeModels.name || "idle");
+    } else if (p.activeModels) {
+      modelsText = String(p.activeModels);
+    }
+
+    let vramMb = null;
+    if (Array.isArray(p.gpus) && p.gpus.length > 0) {
+      let sum = 0;
+      let found = false;
+      for (const g of p.gpus) {
+        if (g && typeof g === "object" && g.vramFreeMb !== undefined && g.vramFreeMb !== null && Number.isFinite(Number(g.vramFreeMb))) {
+          sum += Number(g.vramFreeMb);
+          found = true;
+        }
+      }
+      if (found) vramMb = sum;
+    }
+    if (vramMb === null) {
+      if (p.vramFreeMb !== undefined && p.vramFreeMb !== null) vramMb = p.vramFreeMb;
+      else if (p.vramFreeMiB !== undefined && p.vramFreeMiB !== null) vramMb = p.vramFreeMiB;
+    }
+
+    const pausedReason = p.quota && typeof p.quota === "object" ? p.quota.pausedReason : null;
+    const statusText = pausedReason
+      ? ("paused: " + String(pausedReason))
+      : String(p.status || "online");
+
+    tbody.appendChild(el("tr", null, [
+      el("td", { className: "mono", text: String(p.peerId || p.id || "peer") }),
+      el("td", null, el("span", { className: "pill" + (tierLv ? " pill-" + tierLv : ""), text: tierText })),
+      el("td", { className: "mono", text: rttText }),
+      el("td", { className: "mono", text: modelsText }),
+      el("td", { className: "mono", text: vramMb !== null ? fmtBytesMiB(vramMb) : "\u2014" }),
+      el("td", { className: "mono", text: statusText }),
+    ]));
+  }
+}
+
+function normalizeDoctorChecks(doc) {
+  if (!doc || typeof doc !== "object") return [];
+  const isV2 = doc.schema_version === "arcane.doctor.v2" || Array.isArray(doc.findings);
+  if (isV2) {
+    const out = [];
+    if (doc.overall_status !== undefined) {
+      const meta = [];
+      if (doc.schema_version) meta.push(String(doc.schema_version));
+      if (doc.arcane_version) meta.push("v" + String(doc.arcane_version));
+      if (doc.recommended_gpu_bdf) meta.push("gpu " + String(doc.recommended_gpu_bdf));
+      if (doc.generated_at_utc) meta.push(String(doc.generated_at_utc));
+      out.push({
+        name: "overall_status",
+        status: String(doc.overall_status),
+        detail: meta.join(" \u00B7 ") || "Doctor v2 report",
+      });
+    }
+    if (doc.runtime && typeof doc.runtime === "object") {
+      if (doc.runtime.neo && typeof doc.runtime.neo === "object") {
+        const neo = doc.runtime.neo;
+        out.push({
+          name: "runtime.neo",
+          status: neo.meets_floor === false ? "fail" : (neo.nemochonk_loop_risk ? "warn" : "ok"),
+          detail: "NEO " + String(neo.version || "\u2014") +
+            (neo.igc_version ? " \u00B7 IGC " + String(neo.igc_version) : "") +
+            (neo.floor_version ? " (floor " + String(neo.floor_version) + ")" : ""),
+        });
+      }
+      if (doc.runtime.win11_driver && typeof doc.runtime.win11_driver === "object") {
+        const drv = doc.runtime.win11_driver;
+        out.push({
+          name: "runtime.win11_driver",
+          status: (drv.meets_floor === false || drv.bsod_0xd1_risk) ? "fail" : (drv.beta_9261_collision_risk ? "warn" : "ok"),
+          detail: String(drv.version || "\u2014") + " (" + String(drv.branch || "unknown") + ")" +
+            (drv.whql_9261_verified === true ? " \u00B7 WHQL verified" : ""),
+        });
+      }
+      if (doc.runtime.ze_loader_check && typeof doc.runtime.ze_loader_check === "object") {
+        const ze = doc.runtime.ze_loader_check;
+        const bad = ze.stale_system32_v123 || ze.openvino_conflict_194267;
+        out.push({
+          name: "runtime.ze_loader_check",
+          status: bad ? "fail" : (ze.bundled_pinned ? "ok" : "warn"),
+          detail: String(ze.version || "\u2014") + " \u00B7 " + String(ze.resolved_path || "\u2014"),
+        });
+      }
+    }
+    if (doc.cache && typeof doc.cache === "object" && doc.cache.status) {
+      out.push({
+        name: "cache",
+        status: String(doc.cache.status),
+        detail: "NEO_CACHE_PERSISTENT=" + String(doc.cache.neo_cache_persistent ?? "\u2014") +
+          ", writable=" + String(Boolean(doc.cache.neo_cache_dir_writable)) +
+          (doc.cache.cold_load_risk ? " (cold-load risk)" : ""),
+      });
+    }
+    if (doc.config_audit && typeof doc.config_audit === "object" && doc.config_audit.predicted_wddm_commit_mib !== undefined) {
+      const ca = doc.config_audit;
+      out.push({
+        name: "config_audit",
+        status: ca.cap_refusal_exit_code && ca.cap_refusal_exit_code >= 1 ? "ok" : "warn",
+        detail: "commit_pred=" + fmtBytesMiB(ca.predicted_wddm_commit_mib) +
+          ", vmm_reserved_va=" + fmtBytesMiB(ca.vmm_reserved_va_mib) +
+          ", hpc_budget=" + fmtBytesMiB(ca.hpc_budget_mib),
+      });
+    }
+    if (doc.hang_isolation && typeof doc.hang_isolation === "object" && doc.hang_isolation.state) {
+      const hi = doc.hang_isolation;
+      out.push({
+        name: "hang_isolation",
+        status: hi.state === "healthy" ? "ok" : (hi.state === "fault_latched_503" ? "fail" : "warn"),
+        detail: String(hi.state) + (hi.last_fault_reason ? " \u00B7 " + String(hi.last_fault_reason) : ""),
+      });
+    }
+    if (Array.isArray(doc.findings)) {
+      for (const f of doc.findings) {
+        if (!f || typeof f !== "object") continue;
+        const header = (f.component ? String(f.component) + ": " : "") + String(f.code || "finding");
+        const parts = [];
+        if (f.gpu_bdf) parts.push("[" + String(f.gpu_bdf) + "]");
+        if (f.message) parts.push(String(f.message));
+        if (f.remediation) parts.push("Remediation: " + String(f.remediation));
+        out.push({
+          name: header,
+          status: String(f.severity || "info"),
+          detail: parts.join(" "),
+        });
+      }
+    }
+    if (out.length === 0 && doc.schema_version) {
+      out.push({ name: "overall_status", status: "info", detail: String(doc.schema_version) + " (0 findings)" });
+    }
+    return out;
+  }
+  if (Array.isArray(doc.checks)) {
+    return doc.checks.map((c) => ({
+      name: String(c.name || c.id || c.code || "check"),
+      status: String(c.status || c.severity || (c.ok === true ? "pass" : (c.ok === false ? "warn" : "info"))),
+      detail: String(c.detail || c.message || c.summary || ""),
+    }));
+  }
+  const out = [];
+  for (const [k, v] of Object.entries(doc)) {
+    if (k === "schema" || k === "schema_version" || k === "timestamp" || k === "generated_at_utc" || k === "redacted") continue;
+    if (Array.isArray(v)) {
+      const items = v.map((item) => (item && typeof item === "object")
+        ? String(item.code || item.name || item.id || item.message || JSON.stringify(item))
+        : String(item));
+      out.push({ name: k, status: "info", detail: items.join(", ") || "(empty)" });
+    } else if (v && typeof v === "object") {
+      out.push({
+        name: k,
+        status: String(v.status || v.severity || (v.ok === true ? "pass" : (v.ok === false ? "warn" : "info"))),
+        detail: String(v.detail || v.message || JSON.stringify(v)),
+      });
+    } else {
+      out.push({ name: k, status: "info", detail: String(v) });
+    }
+  }
+  return out;
+}
+
+function renderDoctorCards(grid, doc) {
+  grid.replaceChildren();
+  const checks = normalizeDoctorChecks(doc);
+  if (checks.length === 0) {
+    const placeholders = [
+      ["Driver / NEO Floor", "offline", "Expected: Linux NEO >= 26.44.40734.8 or Win11 8976 Pro / 9261 WHQL."],
+      ["ze_loader.dll Path", "offline", "Verify bundled loader (>= 1.34) overrides System32 v1.2.3."],
+      ["PCIe Link / ASPM / ReBAR", "offline", "Flag x1/Gen1 downgrade or disabled Resizable BAR."],
+      ["WHEA 17 / Uncorrected", "offline", "Distinguish cold-ramp ID 17 bursts from fatal 18/19/47."],
+      ["WDDM Commit & Pagefile", "offline", "Uses Dell T2 R6 formula incl. VMM reserved VA."],
+      ["NEO Cache & L0 V2 Guard", "offline", "NEO_CACHE_PERSISTENT=1, SYCL_UR_USE_LEVEL_ZERO_V2=0."],
+    ];
+    for (const [name, st, detail] of placeholders) {
+      grid.appendChild(el("div", { className: "doc-card" }, [
+        el("div", { className: "doc-top" }, [
+          el("span", { className: "doc-name", text: name }),
+          el("span", { className: "pill", text: st }),
+        ]),
+        el("div", { className: "doc-detail", text: detail }),
+      ]));
+    }
+    return { pass: 0, warn: 0, fail: 0, offline: true };
+  }
+
+  let pass = 0, warn = 0, fail = 0;
+  for (const c of checks) {
+    const lv = statusLevel(c.status);
+    if (lv === "ok" && String(c.status || "").toLowerCase() !== "info") pass++;
+    else if (lv === "bad") fail++;
+    else if (lv === "warn") warn++;
+    grid.appendChild(el("div", { className: "doc-card" }, [
+      el("div", { className: "doc-top" }, [
+        el("span", { className: "doc-name", text: c.name }),
+        el("span", { className: "pill" + (lv ? " pill-" + lv : ""), text: c.status }),
+      ]),
+      el("div", { className: "doc-detail", text: c.detail }),
+    ]));
+  }
+  return { pass, warn, fail, offline: false };
+}
+
+/* ---------- Connect Apps (Zero External URLs!) ---------- */
+function cleanOriginInput() {
+  const raw = ($("connectBaseInput").value || "").trim().replace(/\/+$/, "");
+  if (/^https?:\/\/[A-Za-z0-9._-]+(?::\d+)?$/i.test(raw) && !/\/\/0\.0\.0\.0(?::|$)/.test(raw)) return raw;
+  return apiOrigin();
+}
+
+function parseConnectOriginParts() {
+  const raw = cleanOriginInput();
+  try {
+    const u = new URL(raw);
+    const scheme = u.protocol === "https:" ? "https" : "http";
+    const host = u.hostname || "127.0.0.1";
+    const port = u.port ? Number(u.port) : (scheme === "https:" ? 443 : 80);
+    return { scheme, host, port: (port >= 1 && port <= 65535) ? port : 8001 };
+  } catch {
+    return { scheme: "http", host: "127.0.0.1", port: 8001 };
+  }
+}
+
+function buildConnectSpecFromBundle(appId, bundle) {
+  if (!bundle || typeof bundle !== "object") return null;
+  const entry = bundle[appId];
+  if (!entry || typeof entry !== "object") return null;
+  if (appId === "claude_code") {
+    return {
+      path: String(entry.target_path || "~/.claude/settings.json"),
+      filename: "claude_code.settings.json",
+      mime: "application/json",
+      warn: true,
+      note: "Live /v1/connect/exporters preset: ANTHROPIC_BASE_URL omits /v1 (Claude Code appends /v1/messages?beta=true). Includes x-claude-code-request-class peer routing defaults.",
+      body: JSON.stringify(entry.settings || entry, null, 2),
+    };
+  }
+  if (appId === "codex") {
+    return {
+      path: String(entry.target_path || "~/.codex/config.toml"),
+      filename: "codex.config.toml",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: Codex CLI v0.118+ requires POST /v1/responses (MUST include /v1) and real JSON response.* SSE events.",
+      body: String(entry.toml || ""),
+    };
+  }
+  if (appId === "opencode") {
+    return {
+      path: String(entry.target_path || "opencode.jsonc"),
+      filename: "opencode.jsonc",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: explicit tools=true and context/output limits prevent 200K fallback OOMs; reasoning_content replay enabled.",
+      body: String(entry.jsonc || ""),
+    };
+  }
+  if (appId === "cline") {
+    const notes = Array.isArray(entry.notes) ? entry.notes.join(" ") : "BYOK compact-prompt preset with isolated MCP settings path.";
+    return {
+      path: String(entry.target_path || "~/.cline/data/settings/cline_settings.json"),
+      filename: "cline.settings.json",
+      mime: "application/json",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: " + notes,
+      body: JSON.stringify(entry.settings || entry, null, 2),
+    };
+  }
+  if (appId === "odysseus") {
+    return {
+      path: String(entry.target_path || "docker-compose.arcane.yml"),
+      filename: "docker-compose.arcane.yml",
+      mime: "text/plain",
+      warn: false,
+      note: "Live /v1/connect/exporters preset (Odysseus v" + String(entry.version_target || "1.0.9") + "): Docker override via host.docker.internal. Server flags: --vision, --lora, --auth-token-file, --model-name.",
+      body: String(entry.docker_compose_override_yaml || ""),
+    };
+  }
+  if (appId === "ssn") {
+    return {
+      path: "Social Stream Ninja (SSApp >= " + String(entry.ssapp_min_version || "0.4.40") + ")",
+      filename: "ssn.preset.json",
+      mime: "application/json",
+      warn: false,
+      note: "Live /v1/connect/exporters preset: " + String(entry.localhost_trap_warning || "Requires CORS + Private Network Access (PNA) preflight headers."),
+      body: JSON.stringify(entry, null, 2),
+    };
+  }
+  return null;
+}
+
+function buildConnectSpec(appId) {
+  const fromServer = buildConnectSpecFromBundle(appId, state.connectBundle);
+  if (fromServer) return fromServer;
+  const root = cleanOriginInput();
+  const v1 = root + "/v1";
+  const dockerV1 = root.replace(/127\.0\.0\.1|localhost/i, "host.docker.internal") + "/v1";
+  const model = state.activeModel || "default";
+
+  const specs = {
+    claude_code: {
+      path: "~/.claude/settings.json",
+      filename: "claude_code.settings.json",
+      mime: "application/json",
+      warn: true,
+      note: "CRITICAL: Do NOT add /v1 to ANTHROPIC_BASE_URL — Claude Code appends /v1/messages?beta=true itself. Set a dummy non-empty token to avoid falling back to cloud quota.",
+      body: JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: root,
+          ANTHROPIC_AUTH_TOKEN: "${ARCANE_API_KEY}",
+          ANTHROPIC_MODEL: model,
+        },
+      }, null, 2),
+    },
+    codex: {
+      path: "~/.codex/config.toml (user-level only)",
+      filename: "codex.config.toml",
+      mime: "text/plain",
+      warn: false,
+      note: "Codex CLI v0.118+ removed wire_api = \"chat\" and requires POST /v1/responses (MUST include /v1). Only real JSON response.* SSE events reset stream_idle_timeout_ms (not : ping).",
+      body: [
+        "# User-level ~/.codex/config.toml (project .codex ignores providers)",
+        'model = "' + model + '"',
+        'model_provider = "arcane"',
+        "",
+        "[model_providers.arcane]",
+        'name = "Arcane Local"',
+        'base_url = "' + v1 + '"',
+        'wire_api = "responses"',
+        'env_key = "ARCANE_API_KEY"',
+        "stream_idle_timeout_ms = 600000",
+      ].join("\n"),
+    },
+    opencode: {
+      path: "opencode.jsonc",
+      filename: "opencode.jsonc",
+      mime: "text/plain",
+      warn: false,
+      note: "Zero-CDN offline preset (external $schema intentionally omitted). Enables reasoning_content replay, finish_reason enforcement, and stream usage.",
+      body: JSON.stringify({
+        update: "disable",
+        provider: {
+          arcane: {
+            npm: "@opencode/ai/providers/openai-compatible",
+            name: "Arcane Local",
+            options: {
+              baseURL: v1,
+              apiKey: "{env:ARCANE_API_KEY}",
+              headerTimeout: 300000,
+              chunkTimeout: 900000,
+            },
+            compatibility: {
+              reasoningField: "reasoning_content",
+              requireReasoning: true,
+              requireFinishReason: true,
+              streamUsage: true,
+            },
+            models: { [model]: { name: model, tools: true, reasoning: true } },
+          },
+        },
+      }, null, 2),
+    },
+    cline: {
+      path: "~/.cline/data/settings/cline_settings.json",
+      filename: "cline.settings.json",
+      mime: "application/json",
+      warn: false,
+      note: "BYOK preset with compact prompt enabled for local <=64K context windows. Keep MCP entries isolated in cline_mcp_settings.json.",
+      body: JSON.stringify({
+        "cline.apiProvider": "openai",
+        "cline.openAiBaseUrl": v1,
+        "cline.openAiApiKey": "${ARCANE_API_KEY}",
+        "cline.openAiModelId": model,
+        "cline.useCompactPrompt": true,
+        "cline.enableNativeToolCalling": true,
+        "cline.openAiModelInfo": {
+          supportsPromptCache: true,
+          supportsReasoningEffort: true,
+        },
+      }, null, 2),
+    },
+    odysseus: {
+      path: "docker-compose.arcane.yml (Odysseus >= v1.0.9)",
+      filename: "docker-compose.arcane.yml",
+      mime: "text/plain",
+      warn: false,
+      note: "Dockerized Odysseus connects via host.docker.internal (bind 172.16.0.0/12 + --auth-token-file). Keep --lora ajax-adapter-f32.gguf (scale 1.0) on Ajax-9B; honors think: false and reasoning_effort: \"none\".",
+      body: [
+        "# COMPOSE_FILE=docker-compose.yml:docker-compose.arcane.yml docker compose up -d",
+        "services:",
+        "  odysseus:",
+        "    environment:",
+        '      APP_BIND: "127.0.0.1"',
+        '      ARCANE_ENDPOINT_URL: "' + dockerV1 + '"',
+        '      OPENAI_API_KEY: "${ARCANE_API_KEY}"',
+        "    extra_hosts:",
+        '      - "host.docker.internal:host-gateway"',
+        "",
+        "# model: ajax-9b | parser: qwen3_coder | co-host slot: ajax-router (0.8B)",
+      ].join("\n"),
+    },
+    ssn: {
+      path: "Social Stream Ninja (PNA / CORS & dock.html TTS)",
+      filename: "ssn.preset.json",
+      mime: "text/plain",
+      warn: false,
+      note: "Browser docks hitting loopback require CORS + Private Network Access (PNA) preflight headers from Arcane.",
+      body: [
+        "Required PNA / CORS headers:",
+        "  Access-Control-Allow-Origin: <your-dock-origin>",
+        "  Access-Control-Allow-Private-Network: true",
+        "  Access-Control-Allow-Headers: Content-Type, Authorization",
+        "",
+        "dock.html custom TTS query:",
+        "  dock.html?ttsprovider=customtts",
+        "    &openaiendpoint=" + root + "/v1/audio/speech",
+        "    &openaimodel=tts-1&voiceopenai=af_bella&openaiformat=wav",
+        "",
+        "LLM endpoint: " + v1 + "/chat/completions",
+      ].join("\n"),
+    },
+  };
+  return specs[appId] || specs.claude_code;
+}
+
+async function fetchConnectBundle(force) {
+  if (window.location.protocol !== "http:" && window.location.protocol !== "https:") return;
+  const parts = parseConnectOriginParts();
+  const model = state.activeModel || "default";
+  const ctx = Math.max(1024, Number(state.activeCtx) || 65536);
+  const key = [parts.scheme, parts.host, parts.port, model, ctx, getApiKey() ? "1" : "0"].join("|");
+  if (!force && state.connectBundle && state.connectBundleKey === key) return;
+  const qs = new URLSearchParams({
+    scheme: parts.scheme,
+    host: parts.host,
+    port: String(parts.port),
+    model: model,
+    context_length: String(ctx),
+  }).toString();
+  const r = await safeFetchJson("/v1/connect/exporters?" + qs);
+  if (r.ok && r.data && typeof r.data === "object" && r.data.security_audit === "passed") {
+    state.connectBundle = r.data;
+    state.connectBundleKey = key;
+    setPill("connectSourceBadge", "live /v1/connect/exporters", "ok");
+  } else {
+    state.connectBundle = null;
+    state.connectBundleKey = "";
+    setPill("connectSourceBadge", "offline fallback (" + (r.error || "unavailable") + ")", "warn");
+  }
+  renderConnectTab(state.activeAppTab);
+}
+
+function downloadConnectSpec() {
+  const spec = buildConnectSpec(state.activeAppTab);
+  const content = String(spec.body || "");
+  if (!content) return;
+  const filename = String(spec.filename || (state.activeAppTab + ".txt")).replace(/[^A-Za-z0-9._-]/g, "_");
+  const blob = new Blob([content], { type: (spec.mime || "text/plain") + ";charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function renderConnectTab(appId) {
+  state.activeAppTab = appId;
+  document.querySelectorAll("#connectTabs .tab-btn").forEach((b) => {
+    const active = b.dataset.app === appId;
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
+  });
+  const panel = $("connectSnippetPanel");
+  if (panel && panel.setAttribute) panel.setAttribute("aria-labelledby", "tab-app-" + appId);
+  const spec = buildConnectSpec(appId);
+  $("connectTargetPath").textContent = spec.path;
+  $("connectSnippet").textContent = spec.body;
+  const c = $("connectCallout");
+  c.textContent = spec.note;
+  c.className = "callout" + (spec.warn ? " warn" : "");
+}
+
+/* ---------- Network Polling (Graceful Offline!) ---------- */
+async function safeFetchJson(path) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const resp = await fetch(path, { headers: authHeaders({ Accept: "application/json" }), signal: ctrl.signal });
+    if (!resp.ok) return { ok: false, status: resp.status, error: "HTTP " + resp.status };
+    const data = await resp.json();
+    return { ok: true, status: resp.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, error: (err && err.name === "AbortError") ? "timeout" : "offline" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pollAll() {
+  const [healthR, propsR, slotsR, modelsR, peersR, doctorR] = await Promise.all([
+    safeFetchJson("/health"),
+    safeFetchJson("/props"),
+    safeFetchJson("/slots"),
+    safeFetchJson("/v1/models"),
+    safeFetchJson("/v1/p2p/peers"),
+    safeFetchJson("/v1/doctor"),
+  ]);
+
+  const anyOk = [healthR, propsR, slotsR, modelsR, peersR, doctorR].some((r) => r.ok);
+  state.engineOnline = healthR.ok;
+  $("connDot").className = "dot " + (anyOk ? "ok" : "warn");
+  $("connText").textContent = anyOk ? "Connected" : "Offline preview";
+  const now = new Date();
+  $("lastPollVal").textContent = now.toTimeString().slice(0, 8);
+
+  const health = healthR.ok && healthR.data && typeof healthR.data === "object" ? healthR.data : null;
+  const props = propsR.ok && propsR.data && typeof propsR.data === "object" ? propsR.data : null;
+
+  // Overview Strip
+  if (health || props) {
+    const hStatus = String((health && (health.status || health.state)) || "ready");
+    setPill("healthBadge", hStatus, statusLevel(hStatus) || "ok");
+    $("gpuModelVal").textContent = String((health && (health.gpu || health.device || health.sku)) || (props && props.gpu) || "Unknown GPU");
+    $("driverBadge").textContent = "NEO/Drv " + String((health && (health.neo_version || health.driver_version)) || "\u2014");
+    $("aspmBadge").textContent = "ASPM " + String((health && (health.aspm || health.pcie_link)) || "\u2014");
+    const fd = health && health.fault_delta !== undefined ? health.fault_delta : "\u2014";
+    $("faultVal").textContent = String(fd);
+    $("faultPill").className = "pill" + (Number(fd) > 0 ? " pill-bad" : (fd === 0 ? " pill-ok" : ""));
+
+    const vUsed = (health && health.vram_used_mib) ?? (props && props.vram_used_mib);
+    const vTot = (health && health.vram_total_mib) ?? (props && props.vram_total_mib);
+    const cUsed = (health && health.commit_used_mib) ?? (health && health.wddm_commit_mib);
+    const cTot = (health && health.commit_limit_mib);
+    updateMeter("vramBar", "vramText", vUsed, vTot);
+    updateMeter("commitBar", "commitText", cUsed, cTot);
+    setPill("memBadge", (health && health.pressure_state) ? String(health.pressure_state) : "ok", statusLevel(health && health.pressure_state));
+
+    const mode = String((health && health.quality_mode) || (props && props.quality_mode) || "Lossless");
+    $("modeVal").textContent = mode;
+    $("modePill").className = "pill" + (/speed|lossy|fp4/i.test(mode) ? " pill-warn" : " pill-ok");
+    const kv = String((health && health.kv_mode) || (props && props.kv_mode) || "FP16");
+    $("kvVal").textContent = kv;
+    $("kvPill").className = "pill" + (/fp4|lossy/i.test(kv) ? " pill-warn" : "");
+    $("loraVal").textContent = String((health && health.active_lora) || (props && props.lora) || "none");
+    const vis = (health && health.vision_enabled) || (props && props.vision_enabled);
+    $("visionVal").textContent = vis ? "on" : "off";
+
+    const tps = (health && (health.agg_tok_s ?? health.tok_s));
+    const ttft = (health && health.ttft_ms);
+    $("tpsVal").textContent = tps !== undefined ? Number(tps).toFixed(1) : "\u2014";
+    $("ttftVal").textContent = ttft !== undefined ? String(Math.round(Number(ttft))) : "\u2014";
+  } else {
+    setPill("healthBadge", "offline", "warn");
+    $("gpuModelVal").textContent = "No engine connected";
+    updateMeter("vramBar", "vramText", NaN, NaN);
+    updateMeter("commitBar", "commitText", NaN, NaN);
+    setPill("memBadge", "offline", "warn");
+    $("faultVal").textContent = "\u2014";
+  }
+
+  // Active Slots
+  const slotsArr = slotsR.ok ? (Array.isArray(slotsR.data) ? slotsR.data : (Array.isArray(slotsR.data && slotsR.data.slots) ? slotsR.data.slots : [])) : null;
+  renderSlotsTable($("slotsTableBody"), slotsArr || []);
+  $("slotCountVal").textContent = slotsArr ? String(slotsArr.length) : "0";
+  setPill("slotsStatusPill", slotsR.ok ? ((slotsArr ? slotsArr.length : 0) + " tracked") : slotsR.error, slotsR.ok ? "ok" : "warn");
+
+  // Models
+  const modelsArr = modelsR.ok && modelsR.data && Array.isArray(modelsR.data.data) ? modelsR.data.data : [];
+  state.models = modelsArr;
+  if (modelsArr.length > 0) {
+    if (!modelsArr.some((m) => m.id === state.activeModel)) state.activeModel = String(modelsArr[0].id || "default");
+    const activeMeta = modelsArr.find((m) => m.id === state.activeModel);
+    if (activeMeta && Number(activeMeta.context_length) > 0) state.activeCtx = Number(activeMeta.context_length);
+    else if (props && props.default_generation_settings && Number(props.default_generation_settings.n_ctx) > 0) state.activeCtx = Number(props.default_generation_settings.n_ctx);
+    $("activeModelVal").textContent = state.activeModel;
+    $("smokeModel").value = state.activeModel;
+    setPill("modelsBadge", modelsArr.length + " loaded", "ok");
+    const listEl = $("modelsKvList");
+    listEl.replaceChildren();
+    for (const m of modelsArr) {
+      const id = String(m.id || "unnamed");
+      const btn = el("button", { type: "button", className: "btn btn-xs", text: id === state.activeModel ? "Active" : "Select" });
+      btn.addEventListener("click", () => {
+        state.activeModel = id;
+        if (Number(m.context_length) > 0) state.activeCtx = Number(m.context_length);
+        $("activeModelVal").textContent = id;
+        $("smokeModel").value = id;
+        renderConnectTab(state.activeAppTab);
+        fetchConnectBundle(false);
+      });
+      listEl.appendChild(el("div", { className: "kv-row", style: { alignItems: "center" } }, [
+        el("span", { className: "kv-k", text: id + (m.context_length ? " (ctx=" + m.context_length + ")" : "") }),
+        btn,
+      ]));
+    }
+  } else {
+    setPill("modelsBadge", modelsR.ok ? "0 loaded" : modelsR.error, modelsR.ok ? "" : "warn");
+    $("activeModelVal").textContent = (health && health.model) || (props && props.model) || "\u2014";
+    renderKvRows($("modelsKvList"), [[modelsR.ok ? "models" : "status", modelsR.ok ? "none loaded" : modelsR.error]]);
+  }
+  renderConnectTab(state.activeAppTab);
+  fetchConnectBundle(false);
+
+  // Runtime Flags & Env (/props + /health)
+  const flagRows = [];
+  const srcFlags = Object.assign({}, health || {}, props || {});
+  const allowedFlagKeys = [
+    "version", "bind", "auth_enabled", "zero_archive", "kv_mode", "quality_mode",
+    "max_images_per_request", "responses_api", "messages_api", "json_schema",
+    "prefill_layer_slice", "arc_batch", "sycl_ur_use_level_zero_v2",
+    "neo_cache_persistent", "active_lora", "vision_enabled",
+  ];
+  for (const k of allowedFlagKeys) {
+    if (srcFlags[k] !== undefined) flagRows.push([k, srcFlags[k]]);
+  }
+  if (flagRows.length === 0) {
+    flagRows.push(["SYCL_UR_USE_LEVEL_ZERO_V2", "0 (recommended)"]);
+    flagRows.push(["NEO_CACHE_PERSISTENT", "1 (recommended)"]);
+    flagRows.push(["ARC_BATCH", "64 (Win11 0xD1 guard)"]);
+    flagRows.push(["/props & /health", "offline — showing defaults"]);
+  }
+  renderKvRows($("flagsKvList"), flagRows);
+  setPill("propsBadge", propsR.ok ? "live" : propsR.error, propsR.ok ? "ok" : "warn");
+
+  // P2P Peers
+  renderPeersTable($("peersTableBody"), peersR.ok ? peersR.data : null);
+  if (peersR.ok && peersR.data) {
+    const cnt = Array.isArray(peersR.data.peers) ? peersR.data.peers.length : 0;
+    setPill("peersBadge", peersR.data.enabled ? (cnt + " peers") : "disabled", peersR.data.enabled ? "ok" : "");
+    $("overviewPeersSum").textContent = peersR.data.enabled
+      ? (cnt + " peer(s) on " + String(peersR.data.schema || "arcane-cap-v1") + ".")
+      : "P2P bridge disabled on this server.";
+  } else {
+    setPill("peersBadge", peersR.error, "warn");
+    $("overviewPeersSum").textContent = "Endpoint /v1/p2p/peers unavailable (" + peersR.error + ").";
+  }
+
+  // Doctor (/v1/doctor live unless user pasted offline JSON)
+  if (doctorR.ok && doctorR.data) {
+    const sum = renderDoctorCards($("doctorCardsGrid"), doctorR.data);
+    const overall = doctorR.data.overall_status ? String(doctorR.data.overall_status) : "";
+    const lvl = sum.fail ? "bad" : (sum.warn ? "warn" : (overall ? (statusLevel(overall) || "ok") : "ok"));
+    const label = (overall ? overall + " \u00B7 " : "") + sum.pass + " pass / " + sum.warn + " warn / " + sum.fail + " fail";
+    setPill("doctorBadge", label, lvl);
+    $("overviewDoctorSum").textContent = "Live doctor" + (overall ? " (" + overall + ")" : "") + ": " + sum.pass + " pass, " + sum.warn + " warn, " + sum.fail + " fail.";
+  } else if (!$("doctorCardsGrid").dataset.manual) {
+    renderDoctorCards($("doctorCardsGrid"), null);
+    setPill("doctorBadge", doctorR.error, "warn");
+  }
+}
+
+/* ---------- Interactive /v1/fit Query ---------- */
+async function runFitCheck(e) {
+  if (e) e.preventDefault();
+  const model = ($("fitModel").value || "").trim() || "default";
+  const ctx = $("fitCtx").value;
+  const kv = $("fitKv").value;
+  const slots = $("fitSlots").value;
+  const qs = "?model=" + encodeURIComponent(model) + "&ctx=" + encodeURIComponent(ctx) + "&kv=" + encodeURIComponent(kv) + "&slots=" + encodeURIComponent(slots);
+  setPill("fitBadge", "checking…", "");
+  const r = await safeFetchJson("/v1/fit" + qs);
+  if (r.ok && r.data && typeof r.data === "object") {
+    const d = r.data;
+    const isCanonical = d.schema_version === "arcane.fit.v1" || d.fit_tier !== undefined || d.badge_label !== undefined || (d.memory_mib && typeof d.memory_mib === "object");
+    if (isCanonical) {
+      const badgeText = String(d.badge_label || d.fit_tier || d.badge || d.status || d.verdict || d.fit || "ok");
+      const badgeLevel = (d.badge === "green" ? "ok"
+        : (d.badge === "red" ? "bad"
+          : (d.badge === "amber" || d.badge === "orange" ? "warn"
+            : (d.badge === "cyan" ? "" : statusLevel(d.fit_tier || badgeText)))));
+      setPill("fitBadge", badgeText, badgeLevel);
+      const rows = [];
+      if (d.schema_version) rows.push(["schema_version", d.schema_version]);
+      if (d.model) rows.push(["model", String(d.model) + (d.quant ? " (" + String(d.quant) + ")" : "")]);
+      if (d.fit_tier) rows.push(["fit_tier", d.fit_tier]);
+      if (d.badge_label) rows.push(["badge_label", d.badge_label + (d.badge ? " [" + String(d.badge) + "]" : "")]);
+      if (d.win11_pagefile_warning !== undefined) rows.push(["win11_pagefile_warning", d.win11_pagefile_warning ? "WARN \u2014 check pagefile" : "false"]);
+      if (d.hardware && typeof d.hardware === "object") {
+        rows.push(["hardware", String(d.hardware.gpu_summary || "\u2014") + " (" + String(d.hardware.os || "\u2014") + ", src=" + String(d.hardware.hardware_source || "\u2014") + ")"]);
+      }
+      if (d.memory_mib && typeof d.memory_mib === "object") {
+        const m = d.memory_mib;
+        rows.push(["vram_usage", fmtBytesMiB(m.total_vram_mib) + " / " + fmtBytesMiB(m.usable_vram_mib) + " (headroom " + fmtBytesMiB(m.headroom_vram_mib) + ")"]);
+        rows.push(["kv_at_ctx_mib", fmtBytesMiB(m.kv_at_ctx_mib)]);
+        if (m.offloaded_ram_mib !== undefined) rows.push(["offloaded_ram_mib", fmtBytesMiB(m.offloaded_ram_mib)]);
+        if (m.wddm_predicted_commit_mib !== undefined && m.wddm_predicted_commit_mib !== null) rows.push(["wddm_predicted_commit_mib", fmtBytesMiB(m.wddm_predicted_commit_mib)]);
+        if (m.vmm_reserved_va_mib !== undefined && m.vmm_reserved_va_mib !== null) rows.push(["vmm_reserved_va_mib", fmtBytesMiB(m.vmm_reserved_va_mib)]);
+        if (m.hpc_budget_mib !== undefined && m.hpc_budget_mib !== null) rows.push(["hpc_budget_mib", fmtBytesMiB(m.hpc_budget_mib)]);
+        if (m.disk_required_mib !== undefined) rows.push(["disk_required / free", fmtBytesMiB(m.disk_required_mib) + " / " + fmtBytesMiB(m.disk_free_mib)]);
+      }
+      if (d.recommended_preset && typeof d.recommended_preset === "object") {
+        const rp = d.recommended_preset;
+        rows.push(["recommended_preset", String(rp.quant || "") + " ctx=" + String(rp.ctx ?? "") + " slots=" + String(rp.slots ?? "") + " kv=" + String(rp.kv || "") + " mode=" + String(rp.quality_mode || "")]);
+      }
+      if (d.speed_estimate && typeof d.speed_estimate === "object") {
+        const se = d.speed_estimate;
+        const range = Array.isArray(se.decode_range) ? " [" + se.decode_range.join("-") + "]" : "";
+        rows.push(["speed_estimate", String(se.decode_tok_s ?? "\u2014") + " tok/s" + range + " (" + String(se.estimate_source || "heuristic") + ", " + String(se.confidence || "low") + ", " + String(se.sampling || "") + ")"]);
+      }
+      if (Array.isArray(d.warnings) && d.warnings.length > 0) {
+        rows.push(["warnings", d.warnings.map((w) => (w && typeof w === "object") ? ("[" + String(w.severity || "info") + "] " + String(w.code || "") + ": " + String(w.message || "")) : String(w)).join(" | ")]);
+      }
+      renderKvRows($("fitResultBox"), rows);
+    } else {
+      const st = String(d.status || d.verdict || d.fit || "ok");
+      setPill("fitBadge", st, statusLevel(st) || "ok");
+      renderKvRows($("fitResultBox"), Object.entries(d).slice(0, 14));
+    }
+  } else {
+    setPill("fitBadge", r.error || "offline", "warn");
+    renderKvRows($("fitResultBox"), [
+      ["endpoint", "/v1/fit" + qs],
+      ["status", r.error || "offline"],
+      ["note", "Connect to a live Arcane server (or run b70 fit --json) for hardware-exact VRAM/commit fit."],
+    ]);
+  }
+}
+
+/* ---------- Secondary Compact Quick Smoke Test ---------- */
+async function runSmokeTest() {
+  if (state.smokeAbort) return;
+  const out = $("smokeOutput");
+  const model = ($("smokeModel").value || state.activeModel || "default").trim();
+  const prompt = ($("smokePrompt").value || "").trim() || "Reply with OK.";
+  const maxTokens = Math.max(1, Math.min(512, Number($("smokeMaxTok").value || 64)));
+
+  out.textContent = "";
+  setPill("smokeStatusBadge", "running…", "");
+  $("smokeTtft").textContent = "\u2014";
+  $("smokeTps").textContent = "\u2014";
+  $("smokeToks").textContent = "\u2014";
+  $("btnSmokeRun").hidden = true;
+  $("btnSmokeStop").hidden = false;
+  state.smokeAbort = new AbortController();
+
+  const t0 = performance.now();
+  let tFirst = null;
+  let toks = 0;
+  let text = "";
+
+  const payload = {
+    model,
+    messages: [{ role: "user", content: prompt }],
+    max_tokens: maxTokens,
+    stream: true,
+    return_progress: true,
+    stream_options: { include_usage: true },
+  };
+  if (!state.smokeThink) {
+    payload.think = false;
+    payload.reasoning_effort = "none";
+  }
+
+  try {
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json", Accept: "text/event-stream" }),
+      body: JSON.stringify(payload),
+      signal: state.smokeAbort.signal,
+    });
+    if (!resp.ok) {
+      if (resp.status === 501 || (!state.engineOnline && (resp.status === 404 || resp.status === 405))) {
+        const offlineErr = new Error("Engine unreachable (offline preview)");
+        offlineErr.offlinePreview = true;
+        throw offlineErr;
+      }
+      throw new Error("HTTP " + resp.status);
+    }
+    if (!resp.body) throw new Error("empty stream");
+
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder("utf-8");
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const frames = buf.split(/\r?\n\r?\n/);
+      buf = frames.pop() || "";
+      for (const frame of frames) {
+        for (const rawLine of frame.split(/\r?\n/)) {
+          const line = rawLine.trim();
+          if (!line.startsWith("data:")) continue;
+          const ds = line.slice(5).trim();
+          if (ds === "[DONE]") continue;
+          let evt;
+          try { evt = JSON.parse(ds); } catch { continue; }
+          const ch = evt.choices && evt.choices[0];
+          if (ch && ch.delta && typeof ch.delta.content === "string") {
+            if (tFirst === null) tFirst = performance.now();
+            text += ch.delta.content;
+            toks++;
+            out.textContent = text;
+          }
+          if (evt.usage && typeof evt.usage.completion_tokens === "number") toks = evt.usage.completion_tokens;
+        }
+      }
+    }
+    const tEnd = performance.now();
+    const ttft = tFirst !== null ? Math.round(tFirst - t0) + " ms" : "\u2014";
+    const tps = (tFirst !== null && toks > 0) ? (toks / Math.max((tEnd - tFirst) / 1000, 0.001)).toFixed(1) + " t/s" : "\u2014";
+    $("smokeTtft").textContent = ttft;
+    $("smokeTps").textContent = tps;
+    $("smokeToks").textContent = String(toks);
+    setPill("smokeStatusBadge", "200 OK", "ok");
+    if (!text) out.textContent = "(stream completed with empty content)";
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      setPill("smokeStatusBadge", "stopped", "warn");
+    } else if ((err && err.offlinePreview) || !state.engineOnline || (err && err.name === "TypeError")) {
+      setPill("smokeStatusBadge", "offline", "warn");
+      out.textContent = "Engine unreachable (offline preview)";
+    } else {
+      setPill("smokeStatusBadge", "error", "bad");
+      out.textContent = "Smoke test failed: " + (err && err.message ? err.message : "Engine unreachable (offline preview)");
+    }
+  } finally {
+    state.smokeAbort = null;
+    $("btnSmokeRun").hidden = false;
+    $("btnSmokeStop").hidden = true;
+  }
+}
+
+/* ---------- Navigation & Theme ---------- */
+function switchView(viewId) {
+  state.activeView = viewId;
+  document.querySelectorAll("#mainNav .nav-tab").forEach((b) => {
+    const active = b.dataset.view === viewId;
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
+  });
+  ["overview", "diagnostics", "config"].forEach((v) => {
+    $("view-" + v).hidden = (v !== viewId);
+  });
+}
+
+function bindRovingTablist(tablistId, tabSelector, onActivate) {
+  const list = $(tablistId);
+  if (!list) return;
+  list.addEventListener("keydown", (e) => {
+    const tabs = Array.from(list.querySelectorAll(tabSelector));
+    if (tabs.length === 0) return;
+    const curIdx = tabs.indexOf(document.activeElement);
+    if (curIdx < 0) return;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (curIdx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    if (nextIdx < 0) return;
+    e.preventDefault();
+    const target = tabs[nextIdx];
+    target.focus();
+    onActivate(target);
+  });
+}
+
+function setTheme(theme, persist = true) {
+  const t = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", t);
+  $("themeIcon").textContent = t === "dark" ? "\u2600" : "\u263E";
+  if (persist) {
+    try { localStorage.setItem(STORAGE_KEY_THEME, t); } catch { /* ignore */ }
+  }
+}
+
+function openOverlay(id) {
+  $(id).hidden = false;
+  if (id === "smokeDrawer") $("btnOpenSmoke").setAttribute("aria-expanded", "true");
+  if (id === "apiKeyModal") {
+    $("apiKeyInput").value = getApiKey();
+    $("apiKeyTestOut").textContent = "";
+    setTimeout(() => $("apiKeyInput").focus(), 20);
+  }
+}
+function closeOverlay(id) {
+  $(id).hidden = true;
+  if (id === "smokeDrawer") $("btnOpenSmoke").setAttribute("aria-expanded", "false");
+}
+
+function init() {
+  let savedTheme = null;
+  try { savedTheme = localStorage.getItem(STORAGE_KEY_THEME); } catch { /* ignore */ }
+  if (savedTheme === "dark" || savedTheme === "light") {
+    setTheme(savedTheme, false);
+  } else {
+    const prefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    setTheme(prefersDark ? "dark" : "light", false);
+  }
+  $("keyDot").className = "dot" + (getApiKey() ? " ok" : "");
+
+  const orig = apiOrigin();
+  $("connectBaseInput").value = orig;
+  $("footOrigin").textContent = "Origin: " + orig + " \u00B7 Prompting & Studio live in Arcane Desktop";
+
+  renderDoctorCards($("doctorCardsGrid"), null);
+  renderConnectTab("claude_code");
+  switchView("overview");
+
+  // Nav & quick jump buttons
+  document.querySelectorAll("#mainNav .nav-tab").forEach((b) => {
+    b.addEventListener("click", () => switchView(b.dataset.view));
+  });
+  bindRovingTablist("mainNav", ".nav-tab", (tab) => switchView(tab.dataset.view));
+  document.querySelectorAll("[data-jump]").forEach((b) => {
+    b.addEventListener("click", () => switchView(b.dataset.jump));
+  });
+
+  // Theme, refresh, overlays
+  $("btnTheme").addEventListener("click", () => {
+    setTheme((document.documentElement.getAttribute("data-theme") || "light") === "dark" ? "light" : "dark", true);
+  });
+  $("btnRefreshAll").addEventListener("click", () => pollAll());
+  $("btnOpenSmoke").addEventListener("click", () => openOverlay("smokeDrawer"));
+  $("btnOpenKey").addEventListener("click", () => openOverlay("apiKeyModal"));
+
+  document.querySelectorAll("[data-close]").forEach((b) => {
+    b.addEventListener("click", () => closeOverlay(b.dataset.close));
+  });
+  document.querySelectorAll(".backdrop").forEach((bd) => {
+    bd.addEventListener("click", (e) => { if (e.target === bd) closeOverlay(bd.id); });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") ["smokeDrawer", "apiKeyModal"].forEach(closeOverlay);
+  });
+
+  // Doctor offline paste
+  $("btnToggleDoctorPaste").addEventListener("click", () => {
+    const box = $("doctorPasteBox");
+    const show = box.hidden;
+    box.hidden = !show;
+    box.style.display = show ? "flex" : "none";
+  });
+  $("btnDoctorClear").addEventListener("click", () => {
+    $("doctorPasteInput").value = "";
+    delete $("doctorCardsGrid").dataset.manual;
+    renderDoctorCards($("doctorCardsGrid"), null);
+    setPill("doctorBadge", "cleared", "");
+  });
+  $("btnDoctorParse").addEventListener("click", () => {
+    try {
+      const doc = JSON.parse($("doctorPasteInput").value || "{}");
+      $("doctorCardsGrid").dataset.manual = "1";
+      const sum = renderDoctorCards($("doctorCardsGrid"), doc);
+      setPill("doctorBadge", "pasted: " + sum.pass + "p/" + sum.warn + "w/" + sum.fail + "f", sum.fail ? "bad" : (sum.warn ? "warn" : "ok"));
+      $("overviewDoctorSum").textContent = "Loaded pasted doctor JSON: " + sum.pass + " pass, " + sum.warn + " warn, " + sum.fail + " fail.";
+    } catch {
+      setPill("doctorBadge", "invalid JSON", "bad");
+    }
+  });
+
+  // Fit form
+  $("fitForm").addEventListener("submit", runFitCheck);
+
+  // Connect Apps tabs
+  document.querySelectorAll("#connectTabs .tab-btn").forEach((b) => {
+    b.addEventListener("click", () => renderConnectTab(b.dataset.app));
+  });
+  bindRovingTablist("connectTabs", ".tab-btn", (tab) => renderConnectTab(tab.dataset.app));
+  $("connectBaseInput").addEventListener("input", () => {
+    renderConnectTab(state.activeAppTab);
+    if (state.connectTimer) clearTimeout(state.connectTimer);
+    state.connectTimer = setTimeout(() => fetchConnectBundle(false), 250);
+  });
+  $("btnDownloadConnect").addEventListener("click", downloadConnectSpec);
+  $("btnCopyConnect").addEventListener("click", () => copyText($("connectSnippet").textContent || "", $("btnCopyConnect")));
+
+  // Quick Smoke Test
+  $("btnSmokeThink").addEventListener("click", () => {
+    state.smokeThink = !state.smokeThink;
+    $("btnSmokeThink").setAttribute("aria-pressed", state.smokeThink ? "true" : "false");
+    $("btnSmokeThink").textContent = "Think: " + (state.smokeThink ? "on" : "off");
+  });
+  $("btnSmokeRun").addEventListener("click", runSmokeTest);
+  $("btnSmokeStop").addEventListener("click", () => { if (state.smokeAbort) state.smokeAbort.abort(); });
+
+  // API key modal
+  $("btnToggleKeyVis").addEventListener("click", () => {
+    const inp = $("apiKeyInput");
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    $("btnToggleKeyVis").textContent = isPw ? "Hide" : "Show";
+  });
+  $("btnSaveKey").addEventListener("click", () => {
+    setApiKey($("apiKeyInput").value.trim());
+    closeOverlay("apiKeyModal");
+    pollAll();
+  });
+  $("btnClearKey").addEventListener("click", () => {
+    $("apiKeyInput").value = "";
+    setApiKey("");
+    $("apiKeyTestOut").textContent = "Key cleared.";
+  });
+  $("btnTestKey").addEventListener("click", async () => {
+    setApiKey($("apiKeyInput").value.trim());
+    $("apiKeyTestOut").textContent = "Probing /v1/models…";
+    const r = await safeFetchJson("/v1/models");
+    $("apiKeyTestOut").textContent = r.ok ? ("OK — HTTP " + r.status) : ("Failed — " + r.error);
+  });
+
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    pollAll();
+    state.pollTimer = setInterval(() => { if (!document.hidden) pollAll(); }, 5000);
+  } else {
+    $("connDot").className = "dot warn";
+    $("connText").textContent = "Offline file preview";
+    renderKvRows($("flagsKvList"), [
+      ["SYCL_UR_USE_LEVEL_ZERO_V2", "0 (recommended)"],
+      ["NEO_CACHE_PERSISTENT", "1 (recommended)"],
+      ["ARC_BATCH", "64 (Win11 0xD1 guard)"],
+      ["mode", "file:// preview — start b70 serve for live telemetry"],
+    ]);
+    renderKvRows($("modelsKvList"), [["status", "offline file preview"]]);
+    renderSlotsTable($("slotsTableBody"), []);
+    renderPeersTable($("peersTableBody"), null);
+    setPill("slotsStatusPill", "offline", "warn");
+    setPill("peersBadge", "offline", "warn");
+    setPill("propsBadge", "offline", "warn");
+    setPill("modelsBadge", "offline", "warn");
+    setPill("doctorBadge", "offline", "warn");
+    setPill("fitBadge", "offline", "warn");
+    renderKvRows($("fitResultBox"), [["status", "Click Check /v1/fit once connected to a running server."]]);
+  }
+}
+
+init();
+</script>
+</body>
+</html>
+"""
+
+_BUILTIN_WEB_UI_BYTES = _BUILTIN_WEB_UI_HTML.encode("utf-8")
+
+
+def _display_host_for_url(host: str) -> str:
+    if host in ("", "0.0.0.0", "::"):
+        return "127.0.0.1"
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _sse_ping_interval_s() -> float:
+    raw = os.environ.get("ARCANE_SSE_PING_INTERVAL_S")
+    if raw is None or not raw.strip():
+        return 15.0
+    try:
+        val = float(raw.strip())
+    except ValueError:
+        return 15.0
+    if not math.isfinite(val) or val <= 0.0:
+        return 0.0
+    return val
+
+
+def _format_lora_health(eng: Any) -> list[dict[str, Any]]:
+    items = getattr(eng, "lora", None) or ()
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if isinstance(item, dict):
+            path_val = str(item.get("path") or item.get("name") or "")
+            name_val = str(item.get("name") or (Path(path_val).name if path_val else "adapter"))
+            out.append({"name": name_val, "scale": float(item.get("scale", 1.0))})
+        elif isinstance(item, str):
+            p, s = _parse_lora_spec(item)
+            out.append({"name": Path(p).name, "scale": s})
+    return out
+
+
+def _fit_read_commit_status_fallback() -> dict[str, int | str | None] | None:
+    """Stdlib-only OS commit status reader for standalone universal_server.py."""
+    if sys.platform == "win32":
+        import ctypes
+
+        class _MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        status = _MemoryStatusEx()
+        status.dwLength = ctypes.sizeof(status)
+        try:
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+        except (AttributeError, OSError):
+            return None
+        mib = 1024 * 1024
+        return {
+            "commit_limit_mb": int(status.ullTotalPageFile // mib),
+            "commit_avail_mb": int(status.ullAvailPageFile // mib),
+            "phys_total_mb": int(status.ullTotalPhys // mib),
+            "phys_avail_mb": int(status.ullAvailPhys // mib),
+            "source": "GlobalMemoryStatusEx",
+        }
+    try:
+        vals: dict[str, int] = {}
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            key, _, rest = line.partition(":")
+            if key in ("CommitLimit", "Committed_AS", "MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+                parts = rest.split()
+                if parts and parts[0].isdecimal():
+                    vals[key] = int(parts[0])
+        if not vals:
+            return None
+        phys_total = vals["MemTotal"] // 1024 if "MemTotal" in vals else None
+        phys_avail = vals["MemAvailable"] // 1024 if "MemAvailable" in vals else None
+        if "CommitLimit" in vals and "Committed_AS" in vals:
+            limit_mb = vals["CommitLimit"] // 1024
+            avail_mb = max(0, (vals["CommitLimit"] - vals["Committed_AS"]) // 1024)
+            return {
+                "commit_limit_mb": limit_mb,
+                "commit_avail_mb": avail_mb,
+                "phys_total_mb": phys_total,
+                "phys_avail_mb": phys_avail,
+                "source": "/proc/meminfo",
+            }
+        if phys_total is not None and phys_avail is not None:
+            return {
+                "commit_limit_mb": phys_total + (vals.get("SwapTotal", 0) // 1024),
+                "commit_avail_mb": phys_avail + (vals.get("SwapFree", 0) // 1024),
+                "phys_total_mb": phys_total,
+                "phys_avail_mb": phys_avail,
+                "source": "/proc/meminfo (ram+swap fallback)",
+            }
+    except (OSError, UnicodeError):
+        return None
+    return None
+
+
+def _ensure_b70_cli_on_sys_path() -> None:
+    """Ensure adjacent ../cli or repo cli directory is on sys.path when present."""
+    here = Path(__file__).resolve()
+    for cand in (here.parents[1] / "cli", here.parents[2] / "cli"):
+        if (cand / "b70_cli" / "doctor.py").is_file() or (cand / "b70_cli" / "hardware.py").is_file():
+            cand_str = str(cand)
+            if cand_str not in sys.path:
+                sys.path.insert(0, cand_str)
+
+
+def _import_b70_doctor_module() -> Any | None:
+    """Import b70_cli.doctor if available on sys.path or adjacent ../cli / repo cli directories."""
+    try:
+        from b70_cli import doctor as b70_doctor
+        return b70_doctor
+    except ImportError:
+        pass
+    _ensure_b70_cli_on_sys_path()
+    try:
+        from b70_cli import doctor as b70_doctor
+        return b70_doctor
+    except ImportError:
+        return None
+
+
+def _import_b70_hardware_module() -> Any | None:
+    """Import b70_cli.hardware if available on sys.path or adjacent ../cli / repo cli directories."""
+    try:
+        from b70_cli import hardware as b70_hardware
+        return b70_hardware
+    except ImportError:
+        pass
+    _ensure_b70_cli_on_sys_path()
+    try:
+        from b70_cli import hardware as b70_hardware
+        return b70_hardware
+    except ImportError:
+        return None
+
+
+def _import_connect_exporters_module() -> Any | None:
+    """Import sibling connect_exporters.py if present (graceful None fallback when absent)."""
+    try:
+        import connect_exporters
+        return connect_exporters
+    except ImportError:
+        pass
+    serve_dir = str(Path(__file__).resolve().parent)
+    if serve_dir not in sys.path:
+        sys.path.insert(0, serve_dir)
+    try:
+        import connect_exporters
+        return connect_exporters
+    except ImportError:
+        return None
+
+
+def _evaluate_connect_exporters_http(
+    qs: Mapping[str, list[str]],
+    *,
+    default_port: int = 8001,
+    default_model: str = "qwen3-coder-30b-a3b",
+    default_ctx: int = 65536,
+) -> dict[str, Any]:
+    """Handle GET /v1/connect/exporters via sibling connect_exporters.py."""
+    mod = _import_connect_exporters_module()
+    if mod is None:
+        raise RuntimeError("connect_exporters module unavailable")
+
+    def _q(name: str, fallback: str) -> str:
+        vals = qs.get(name)
+        return vals[0].strip() if (vals and vals[0].strip() != "") else fallback
+
+    host = _q("host", "127.0.0.1")
+    scheme = _q("scheme", "http").lower()
+    raw_port = _q("port", str(default_port if 1 <= int(default_port) <= 65535 else 8001))
+    try:
+        port = int(raw_port)
+    except ValueError as exc:
+        raise ValueError(f"Invalid port: {raw_port!r}") from exc
+    model_id = _q("model", default_model or "qwen3-coder-30b-a3b")
+    raw_ctx = _q("context_length", _q("ctx", str(default_ctx if int(default_ctx) > 0 else 65536)))
+    try:
+        ctx_len = int(raw_ctx)
+    except ValueError as exc:
+        raise ValueError(f"Invalid context_length: {raw_ctx!r}") from exc
+    if ctx_len <= 0:
+        raise ValueError(f"context_length must be positive, got {ctx_len}")
+    raw_max_out = _q("max_output_tokens", str(min(16384, ctx_len)))
+    try:
+        max_out = int(raw_max_out)
+    except ValueError as exc:
+        raise ValueError(f"Invalid max_output_tokens: {raw_max_out!r}") from exc
+    if max_out <= 0:
+        raise ValueError(f"max_output_tokens must be positive, got {max_out}")
+
+    api_key_env = _q("api_key_env", "ARCANE_API_KEY")
+    docker_host_alias = _q("docker_host_alias", "host.docker.internal")
+    obs_lan_raw = qs.get("obs_lan_host", [""])[0].strip()
+    obs_lan_host = obs_lan_raw if obs_lan_raw else None
+    app_filter = qs.get("app", [""])[0].strip().lower()
+
+    target = mod.ArcaneTarget(
+        host=host,
+        port=port,
+        scheme=scheme,
+        model_id=model_id,
+        context_length=ctx_len,
+        max_output_tokens=max_out,
+        api_key_env=api_key_env,
+        docker_host_alias=docker_host_alias,
+        obs_lan_host=obs_lan_host,
+    )
+    bundle = mod.export_all(target)
+    server_flags = dict(getattr(mod, "UNIVERSAL_SERVER_CLI_FLAGS", {}))
+    if app_filter:
+        if app_filter not in mod.SUPPORTED_APPS:
+            raise ValueError(
+                f"Unsupported app {app_filter!r}; expected one of: {', '.join(mod.SUPPORTED_APPS)}"
+            )
+        return {
+            "object": "connect_exporter",
+            "schema_version": 1,
+            "security_audit": "passed",
+            "app": app_filter,
+            "base_root": target.base_root,
+            "base_v1": target.base_v1,
+            "ollama_base_url": target.base_root,
+            "server_flags": server_flags,
+            "preset": bundle[app_filter],
+        }
+    return {
+        "object": "connect_exporters_bundle",
+        "schema_version": 1,
+        "security_audit": "passed",
+        "base_root": target.base_root,
+        "base_v1": target.base_v1,
+        "ollama_base_url": target.base_root,
+        "server_flags": server_flags,
+        **bundle,
+    }
+
+
+_DOCTOR_CACHE_LOCK = threading.Lock()
+_DOCTOR_CACHE_TTL_S = 15.0
+_DOCTOR_PROBE_TIMEOUT_S = 2.5
+_DOCTOR_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "data": None}
+_DOCTOR_INFLIGHT: dict[str, Any] = {"event": None, "key": None, "error": None}
+
+
+def _host_cache_env_fallback() -> dict[str, Any]:
+    """Pure-stdlib host cache env summary matching schemas/doctor-v2.schema.json."""
+    b70_flag = os.environ.get("B70_HOST_CACHE")
+    b70_mb = os.environ.get("B70_HOST_CACHE_MB")
+    ink_flag = os.environ.get("INK_SNAP")
+    ink_mb = os.environ.get("INK_SNAP_MAX_MB")
+    b70_disabled = b70_flag is not None and str(b70_flag).lower() in ("0", "false", "off")
+    ink_disabled = False
+    if ink_flag is not None and str(ink_flag) != "":
+        m = re.match(r"^[ \t\n\v\f\r]*([+-]?[0-9]+)", str(ink_flag))
+        ink_disabled = (int(m.group(1)) if m else 0) == 0
+    if ink_disabled:
+        ink_knob, ink_eff = "INK_SNAP", "disabled (INK_SNAP=0)"
+    elif ink_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{ink_mb} MiB (explicit INK_SNAP_MAX_MB)"
+    elif b70_disabled or b70_mb == "0":
+        ink_knob, ink_eff = "INK_SNAP", "disabled (forwarded from B70_HOST_CACHE)"
+    elif b70_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{b70_mb} MiB (forwarded from B70_HOST_CACHE_MB)"
+    else:
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", "1024 MiB default (clamped downward on multi-replica low-RAM hosts)"
+    return {
+        "b70_host_cache": b70_flag if b70_flag not in (None, "") else None,
+        "b70_host_cache_mb": b70_mb if b70_mb not in (None, "") else None,
+        "ink_snap": ink_flag if ink_flag not in (None, "") else None,
+        "ink_snap_max_mb": ink_mb if ink_mb not in (None, "") else None,
+        "inkling_effective_knob": ink_knob,
+        "inkling_effective_summary": ink_eff,
+    }
+
+
+def _doctor_fallback_v2(reason: str) -> dict[str, Any]:
+    """Lightweight pure-stdlib Doctor v2 fallback conforming to schemas/doctor-v2.schema.json."""
+    import platform
+
+    os_label = f"{platform.system()} {platform.release()} ({platform.machine()})".strip() or "unknown"
+    glibc_ver = "n/a"
+    glibc_ok = False
+    if sys.platform.startswith("linux"):
+        lib_name, lib_ver = platform.libc_ver()
+        if lib_name.lower() == "glibc" and lib_ver:
+            glibc_ver = lib_ver
+            parts = [int(p) for p in re.findall(r"\d+", lib_ver)[:2]]
+            if len(parts) == 2:
+                glibc_ok = (parts[0], parts[1]) >= (2, 39)
+
+    mem = _fit_read_commit_status_fallback() or {}
+    phys_total_mb = mem.get("phys_total_mb")
+    phys_avail_mb = mem.get("phys_avail_mb")
+    ram_total_gib = round(float(phys_total_mb) / 1024.0, 1) if isinstance(phys_total_mb, int) and phys_total_mb >= 0 else 0.0
+    ram_avail_gib = round(float(phys_avail_mb) / 1024.0, 1) if isinstance(phys_avail_mb, int) and phys_avail_mb >= 0 else 0.0
+
+    try:
+        disk_free_gib = round(shutil.disk_usage(Path.home()).free / (1024**3), 1)
+    except OSError:
+        disk_free_gib = 0.0
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+    return {
+        "schema_version": 2,
+        "os": os_label,
+        "glibc": {"version": glibc_ver, "ok": glibc_ok},
+        "gpus": [],
+        "b70_count": 0,
+        "free_b70_cards": [],
+        "supported_arc_count": 0,
+        "free_supported_arc_cards": [],
+        "sycl_runtime": {
+            "ok": False,
+            "path": None,
+            "provenance": "missing",
+            "selected_engine_root": None,
+            "selected_engine_error": None,
+            "selected_bundle_ok": False,
+            "selected_bundle_path": None,
+            "host_ok": False,
+            "host_path": None,
+        },
+        "level_zero": {
+            "ok": False,
+            "loader": None,
+            "intel_gpu": None,
+            "neo_version": None,
+        },
+        "ram_gib": {"total": ram_total_gib, "available": ram_avail_gib},
+        "swap_gib": {"total": None, "free": None},
+        "host_cache_env": _host_cache_env_fallback(),
+        "ffmpeg": {"ok": bool(ffmpeg_path), "path": ffmpeg_path, "ffprobe": ffprobe_path},
+        "asr_helper": None,
+        "tts_helper": None,
+        "disk_free_gib": disk_free_gib,
+        "server_python": sys.executable or None,
+        "llama_server": None,
+        "ctxkeeper": None,
+        "warnings": [reason],
+        "fixes": [],
+        "checks_v2": [
+            {
+                "id": "standalone_fallback",
+                "status": "warn",
+                "summary": reason,
+                "remediation": "Install b70_cli or run `b70 doctor --json` for full hardware and driver checks.",
+                "details": {"mode": "standalone_fallback"},
+            }
+        ],
+    }
+
+
+def _evaluate_doctor_http() -> dict[str, Any]:
+    """Handle GET /v1/doctor with TTL caching, bounded <=2.5s wait, and schemas/doctor-v2.schema.json fallback."""
+    b70_hw = _import_b70_hardware_module()
+    if b70_hw is None:
+        return _doctor_fallback_v2("b70_cli.hardware unavailable; using standalone doctor-v2 fallback.")
+
+    cache_key = (b70_hw, getattr(b70_hw, "run_doctor", None), getattr(b70_hw, "report_to_dict", None))
+    now = time.monotonic()
+    wait_event: threading.Event | None = None
+    with _DOCTOR_CACHE_LOCK:
+        if (
+            _DOCTOR_CACHE["key"] == cache_key
+            and _DOCTOR_CACHE["data"] is not None
+            and _DOCTOR_CACHE_TTL_S > 0.0
+            and (now - _DOCTOR_CACHE["ts"]) < _DOCTOR_CACHE_TTL_S
+        ):
+            return _DOCTOR_CACHE["data"]
+        if _DOCTOR_INFLIGHT["event"] is not None and _DOCTOR_INFLIGHT["key"] == cache_key:
+            wait_event = _DOCTOR_INFLIGHT["event"]
+        elif _DOCTOR_INFLIGHT["event"] is None:
+            wait_event = threading.Event()
+            _DOCTOR_INFLIGHT["event"] = wait_event
+            _DOCTOR_INFLIGHT["key"] = cache_key
+            _DOCTOR_INFLIGHT["error"] = None
+
+            def _probe() -> None:
+                err_msg: str | None = None
+                payload: dict[str, Any] | None = None
+                try:
+                    rep = b70_hw.run_doctor()
+                    payload = b70_hw.report_to_dict(rep, verbose=False)
+                except Exception as exc:
+                    err_msg = f"b70 doctor probe error: {exc}"
+                finally:
+                    with _DOCTOR_CACHE_LOCK:
+                        if payload is not None:
+                            _DOCTOR_CACHE["key"] = cache_key
+                            _DOCTOR_CACHE["ts"] = time.monotonic()
+                            _DOCTOR_CACHE["data"] = payload
+                        if _DOCTOR_INFLIGHT["event"] is wait_event:
+                            _DOCTOR_INFLIGHT["error"] = err_msg
+                            _DOCTOR_INFLIGHT["event"] = None
+                            _DOCTOR_INFLIGHT["key"] = None
+                    wait_event.set()
+
+            threading.Thread(target=_probe, name="arcane-doctor-probe", daemon=True).start()
+        else:
+            # Another unrelated probe is still running; do not block behind it beyond our bound.
+            return _doctor_fallback_v2("b70 doctor probe already in progress; returning standalone doctor-v2 fallback.")
+
+    finished = wait_event.wait(timeout=_DOCTOR_PROBE_TIMEOUT_S)
+    with _DOCTOR_CACHE_LOCK:
+        if _DOCTOR_CACHE["key"] == cache_key and _DOCTOR_CACHE["data"] is not None:
+            return _DOCTOR_CACHE["data"]
+        err_msg = _DOCTOR_INFLIGHT["error"]
+    if finished and err_msg:
+        return _doctor_fallback_v2(err_msg)
+    return _doctor_fallback_v2(
+        f"b70 doctor probe timed out after {_DOCTOR_PROBE_TIMEOUT_S:g}s; returning standalone doctor-v2 fallback."
+    )
+
+
+def _fit_nonneg_float(value: Any, name: str) -> float:
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a non-negative finite number") from exc
+    if not math.isfinite(num) or num < 0.0:
+        raise ValueError(f"{name} must be a non-negative finite number")
+    return num
+
+
+def _fit_pos_int(value: Any, name: str) -> int:
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        s = str(value).strip()
+        if not s or not s.lstrip("+").isdecimal():
+            raise ValueError
+        num = int(s)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a positive integer") from exc
+    if num < 1:
+        raise ValueError(f"{name} must be >= 1")
+    return num
+
+
+def _normalize_ple_vram_param(raw: str | None) -> str | None:
+    """Normalize ple_vram query param to full|partial|host|default (or None when omitted)."""
+    if raw is None:
+        return None
+    norm = str(raw).strip().lower()
+    if norm == "":
+        return None
+    if norm == "default":
+        return "default"
+    if norm in ("full", "1", "true"):
+        return "full"
+    if norm == "partial":
+        return "partial"
+    if norm in ("host", "off", "0", "false"):
+        return "host"
+    raise ValueError(f"Unsupported ple_vram {raw!r}; expected one of: default, full, partial, host, off")
+
+
+def _apply_ple_vram_fit_adjustment(
+    res: dict[str, Any],
+    ple_vram: str | None,
+    ple_mb: float | None,
+) -> dict[str, Any]:
+    """Apply PLE VRAM residency sizing when b70_cli.doctor.evaluate_hardware_fit lacks ple_vram support."""
+    if ple_vram is None:
+        if ple_mb is not None and ple_mb > 0.0:
+            res.setdefault("warnings", []).append(
+                f"ple_mb={int(math.ceil(ple_mb))} MiB supplied without ple_vram=full|partial; assuming host/NVMe residency."
+            )
+        return res
+    if ple_vram in ("default", "host"):
+        if ple_mb is not None and ple_mb > 0.0:
+            res.setdefault("warnings", []).append(
+                f"ple_vram={ple_vram}: {int(math.ceil(ple_mb))} MiB PLE table kept on host/NVMe (0 MiB VRAM reserved)."
+            )
+        return res
+
+    warnings: list[str] = list(res.get("warnings") or [])
+    remediation: list[str] = list(res.get("remediation") or [])
+    if ple_mb is None or ple_mb <= 0.0:
+        if ple_vram == "partial":
+            warnings.append(
+                "ple_vram=partial requested; whole PLE heads that fit VRAM headroom stay resident, remaining stay on host/NVMe."
+            )
+        else:
+            warnings.append(
+                "ple_vram=full requested; pass ple_mb to include PLE table size in VRAM/commit sizing."
+            )
+        res["warnings"] = warnings
+        res["remediation"] = remediation
+        return res
+
+    ple_mb_int = int(math.ceil(ple_mb))
+    base_req = int(res.get("required_vram_mb", 0))
+    gpu_vram = int(res.get("gpu_vram_mb", 0))
+    if ple_vram == "full":
+        add_vram = ple_mb_int
+        warnings.append(f"ple_vram=full: +{add_vram} MiB PLE table reserved in VRAM.")
+    else:
+        if gpu_vram > 0:
+            headroom = max(0, gpu_vram - base_req)
+            add_vram = min(ple_mb_int, headroom)
+            if add_vram < ple_mb_int:
+                warnings.append(
+                    f"ple_vram=partial: +{add_vram} of {ple_mb_int} MiB PLE fits in VRAM headroom; "
+                    f"remaining {ple_mb_int - add_vram} MiB stays on host/NVMe."
+                )
+            else:
+                warnings.append(f"ple_vram=partial: full {add_vram} MiB PLE fits in VRAM headroom.")
+        else:
+            add_vram = 0
+            warnings.append(
+                f"ple_vram=partial: GPU VRAM unknown; keeping {ple_mb_int} MiB PLE estimate unreserved on host/NVMe."
+            )
+
+    if add_vram > 0:
+        new_req = base_req + add_vram
+        old_commit = int(res.get("required_commit_mb", 0))
+        vmm_mb = int(res.get("vmm_reserved_va_mb", 0))
+        hpc_mb = int(res.get("hpc_budget_mb", 0))
+        new_commit = int(math.ceil(1.011 * (new_req + vmm_mb) + hpc_mb + 1000.0))
+        res["required_vram_mb"] = new_req
+        res["required_commit_mb"] = new_commit
+
+        fit_rank = {"ok": 0, "warn": 1, "no_fit": 2}
+        fit_val = str(res.get("fit", "ok"))
+
+        def _escalate(target: str) -> None:
+            nonlocal fit_val
+            if fit_rank.get(target, 0) > fit_rank.get(fit_val, 0):
+                fit_val = target
+
+        if gpu_vram > 0 and new_req > gpu_vram and base_req <= gpu_vram:
+            _escalate("no_fit")
+            warnings.append(
+                f"Required VRAM {new_req} MiB (including +{add_vram} MiB PLE) exceeds GPU VRAM {gpu_vram} MiB "
+                f"by {new_req - gpu_vram} MiB."
+            )
+            remediation.append("Use ple_vram=partial or ple_vram=host, or reduce --ctx/--slots.")
+        elif gpu_vram > 0 and new_req > int(gpu_vram * 0.90) and base_req <= int(gpu_vram * 0.90):
+            _escalate("warn")
+            warnings.append(
+                f"Tight VRAM headroom with PLE: {new_req} MiB required of {gpu_vram} MiB detected (>90%)."
+            )
+            remediation.append("Use ple_vram=partial or ple_vram=host if runtime allocations hit OOM.")
+
+        commit_limit_mb = res.get("commit_limit_mb")
+        commit_avail_mb = res.get("commit_avail_mb")
+        if commit_limit_mb is not None and new_commit > commit_limit_mb and old_commit <= commit_limit_mb:
+            _escalate("no_fit")
+            warnings.append(
+                f"Required OS commit {new_commit} MiB (including +{add_vram} MiB PLE) exceeds commit limit "
+                f"{commit_limit_mb} MiB by {new_commit - commit_limit_mb} MiB."
+            )
+            remediation.append(f"Increase OS pagefile/swap so commit limit >= {new_commit} MiB or use ple_vram=host.")
+        elif commit_avail_mb is not None and new_commit > commit_avail_mb and old_commit <= commit_avail_mb:
+            _escalate("warn")
+            warnings.append(
+                f"Required OS commit {new_commit} MiB (including +{add_vram} MiB PLE) exceeds available commit "
+                f"{commit_avail_mb} MiB by {new_commit - commit_avail_mb} MiB."
+            )
+            remediation.append("Close memory-heavy apps, increase OS pagefile/swap, or use ple_vram=host.")
+        res["fit"] = fit_val
+
+    res["warnings"] = warnings
+    res["remediation"] = remediation
+    return res
+
+
+def _evaluate_hardware_fit_http(qs: Mapping[str, list[str]]) -> dict[str, Any]:
+    """Handle GET /v1/fit matching daemon.py query params and schemas/fit-v1.schema.json."""
+    fit_kwargs: dict[str, Any] = {}
+    for param in (
+        "model", "model_gb", "vram_mb", "vmm_reserved_va_mb", "hpc_budget_mb",
+        "slots", "ctx", "kv", "mode", "quality",
+    ):
+        vals = qs.get(param)
+        if vals and vals[0] != "":
+            fit_kwargs[param] = vals[0]
+    if "vram_mb" not in fit_kwargs:
+        vram_mib = qs.get("vram_mib")
+        if vram_mib and vram_mib[0] != "":
+            fit_kwargs["vram_mb"] = vram_mib[0]
+
+    ple_vram_vals = qs.get("ple_vram")
+    ple_vram_norm = _normalize_ple_vram_param(ple_vram_vals[0] if ple_vram_vals else None)
+    ple_mb_vals = qs.get("ple_mb")
+    ple_mb_val = _fit_nonneg_float(ple_mb_vals[0], "ple_mb") if (ple_mb_vals and ple_mb_vals[0] != "") else None
+
+    b70_doctor = _import_b70_doctor_module()
+    host_ram_raw = qs.get("host_ram_mib", [""])[0]
+    commit_limit_raw = qs.get("commit_limit_mib", [""])[0]
+    commit_used_raw = qs.get("commit_used_mib", [""])[0]
+    commit_status: dict[str, int | str | None] | None = None
+    if host_ram_raw != "" or commit_limit_raw != "" or commit_used_raw != "":
+        base = (
+            b70_doctor.read_commit_status_mb()
+            if b70_doctor is not None and callable(getattr(b70_doctor, "read_commit_status_mb", None))
+            else _fit_read_commit_status_fallback()
+        ) or {}
+        commit_status = dict(base)
+        if host_ram_raw != "":
+            commit_status["phys_total_mb"] = int(math.ceil(_fit_nonneg_float(host_ram_raw, "host_ram_mib")))
+        if commit_limit_raw != "":
+            commit_status["commit_limit_mb"] = int(math.ceil(_fit_nonneg_float(commit_limit_raw, "commit_limit_mib")))
+        if commit_used_raw != "":
+            used_mb = int(math.ceil(_fit_nonneg_float(commit_used_raw, "commit_used_mib")))
+            lim_mb = commit_status.get("commit_limit_mb")
+            if isinstance(lim_mb, int):
+                commit_status["commit_avail_mb"] = max(0, lim_mb - used_mb)
+        fit_kwargs["commit_status"] = commit_status
+
+    if b70_doctor is not None:
+        import inspect
+
+        sig_params = inspect.signature(b70_doctor.evaluate_hardware_fit).parameters
+        forwarded_ple = False
+        if ple_vram_norm is not None and "ple_vram" in sig_params:
+            fit_kwargs["ple_vram"] = ple_vram_norm
+            forwarded_ple = True
+        if ple_mb_val is not None and "ple_mb" in sig_params:
+            fit_kwargs["ple_mb"] = ple_mb_val
+        res = b70_doctor.evaluate_hardware_fit(**fit_kwargs)
+        if not forwarded_ple and (ple_vram_norm is not None or ple_mb_val is not None):
+            res = _apply_ple_vram_fit_adjustment(dict(res), ple_vram_norm, ple_mb_val)
+        return res
+
+    # Pure-stdlib fallback matching schemas/fit-v1.schema.json when b70_cli is unavailable.
+    kv_bpe = {
+        "f16": 2.0, "fp16": 2.0, "bf16": 2.0,
+        "q8_0": 1.0625, "q8": 1.0625,
+        "fp4": 0.5625, "q4_0": 0.5625, "q4": 0.5625,
+    }
+    vmm_mb = _fit_nonneg_float(fit_kwargs.get("vmm_reserved_va_mb", 0), "vmm_reserved_va_mb")
+    hpc_mb = _fit_nonneg_float(fit_kwargs.get("hpc_budget_mb", 1024), "hpc_budget_mb")
+    slots_i = _fit_pos_int(fit_kwargs.get("slots", 1), "slots")
+    ctx_i = _fit_pos_int(fit_kwargs.get("ctx", 4096), "ctx")
+    kv_norm = str(fit_kwargs.get("kv", "q8_0") or "q8_0").strip().lower()
+    if kv_norm not in kv_bpe:
+        raise ValueError(f"Unsupported kv dtype {kv_norm!r}; expected one of: {', '.join(sorted(kv_bpe))}")
+    raw_mode = fit_kwargs.get("mode") if fit_kwargs.get("mode") not in (None, "") else fit_kwargs.get("quality")
+    mode_norm = str(raw_mode).strip().lower() if raw_mode not in (None, "") else None
+    if mode_norm is not None and mode_norm not in ("lossless", "balanced", "speed"):
+        raise ValueError(f"Unsupported mode/quality {raw_mode!r}; expected one of: lossless, balanced, speed")
+
+    warnings: list[str] = ["b70_cli.doctor unavailable; using standalone fit-v1 fallback."]
+    remediation: list[str] = []
+    model_str = str(fit_kwargs["model"]).strip() if fit_kwargs.get("model") else None
+    if "vram_mb" in fit_kwargs:
+        req_vram_mb = int(math.ceil(_fit_nonneg_float(fit_kwargs["vram_mb"], "vram_mb")))
+    elif "model_gb" in fit_kwargs:
+        weights_mb = _fit_nonneg_float(fit_kwargs["model_gb"], "model_gb") * 1024.0
+        kv_mb = (ctx_i * slots_i * 65536 * kv_bpe[kv_norm]) / (1024.0 * 1024.0)
+        req_vram_mb = int(math.ceil(weights_mb + kv_mb + 768.0))
+    else:
+        req_vram_mb = 0
+        if model_str:
+            warnings.append("Model weights unavailable in standalone fallback; pass vram_mb or model_gb for sizing.")
+
+    commit = commit_status if commit_status is not None else _fit_read_commit_status_fallback()
+    commit_limit_mb = int(commit["commit_limit_mb"]) if commit and commit.get("commit_limit_mb") is not None else None
+    commit_avail_mb = int(commit["commit_avail_mb"]) if commit and commit.get("commit_avail_mb") is not None else None
+    required_commit_mb = int(math.ceil(1.011 * (req_vram_mb + vmm_mb) + hpc_mb + 1000.0))
+    fit = "ok"
+    if commit_limit_mb is not None and required_commit_mb > commit_limit_mb:
+        fit = "no_fit"
+        deficit = required_commit_mb - commit_limit_mb
+        warnings.append(f"Required OS commit {required_commit_mb} MiB exceeds commit limit {commit_limit_mb} MiB by {deficit} MiB.")
+        remediation.append(f"Increase OS pagefile/swap so commit limit >= {required_commit_mb} MiB.")
+    elif commit_avail_mb is not None and required_commit_mb > commit_avail_mb:
+        fit = "warn"
+        deficit = required_commit_mb - commit_avail_mb
+        warnings.append(f"Required OS commit {required_commit_mb} MiB exceeds available commit {commit_avail_mb} MiB by {deficit} MiB.")
+        remediation.append("Close memory-heavy apps or increase OS pagefile/swap before loading.")
+
+    res = {
+        "object": "hardware_fit",
+        "fit": fit,
+        "gpu_vram_mb": 0,
+        "required_vram_mb": req_vram_mb,
+        "vmm_reserved_va_mb": int(math.ceil(vmm_mb)),
+        "hpc_budget_mb": int(math.ceil(hpc_mb)),
+        "required_commit_mb": required_commit_mb,
+        "commit_limit_mb": commit_limit_mb,
+        "commit_avail_mb": commit_avail_mb,
+        "formula": "ceil(1.011*(vram+vmm_reserved_va)+hpc_budget+1000)",
+        "slots": slots_i,
+        "ctx": ctx_i,
+        "kv": kv_norm,
+        "mode": mode_norm,
+        "model": model_str,
+        "warnings": warnings,
+        "remediation": remediation,
+    }
+    if ple_vram_norm is not None or ple_mb_val is not None:
+        res = _apply_ple_vram_fit_adjustment(res, ple_vram_norm, ple_mb_val)
+    return res
+
+
 def make_http_handler(
     pool: ReplicaPool,
     tok: Any,
@@ -15225,6 +20971,7 @@ def make_http_handler(
     def _ensure_voice_bridge() -> tuple[Any, Any] | None:
         nonlocal ws, bridge
         if ws is None or bridge is None:
+            _ensure_serve_dir_on_sys_path()
             try:
                 ws, bridge = _voice_bridge()
             except ImportError:
@@ -15232,6 +20979,7 @@ def make_http_handler(
         return ws, bridge
     residency = (_residency() if registry is not None or cors_config is not None or allow_private_network
                  or auth_token else None)
+    effective_exempt_paths = tuple(dict.fromkeys((*auth_exempt_paths, "/ui", "/ui/", "/api/hello")))
     admission = AdmissionLimiter(max_in_flight) if max_in_flight else None
     eff_video_model_dir = str(Path(video_model_dir).expanduser().resolve()) if video_model_dir else ""
     eff_video_h3_model_dir = str(Path(video_minimax_h3_model_dir).expanduser().resolve()) if video_minimax_h3_model_dir else ""
@@ -15380,7 +21128,7 @@ def make_http_handler(
         if native:
             thinking = native == "muse-glimmer" or native in NATIVE_THINKING_FAMILIES
         else:
-            thinking = arch in INKLING2_ARCHS or arch == "deepseek41" or (
+            thinking = arch in INKLING2_ARCHS or arch in ("deepseek41", "nemochonk") or (
                 arch in ("qwen35", "qwen35moe", "qwen4exp") and "deepseek" not in model_name.lower())
         # Images are either converted to text on the primary's helper path
         # or registered on the destination engine. A mixed pool must be safe
@@ -15448,6 +21196,12 @@ def make_http_handler(
                                  + (", DELETE" if live_route else ""))
                 allowed = "Content-Type, Authorization"
                 req_acrh = request_headers.get("Access-Control-Request-Headers", "").lower()
+                if req_path == "/props":
+                    allowed = _merge_header_names(allowed, "X-Client-Request-Id, X-Request-Id")
+                else:
+                    for hdr_name in ("X-Client-Request-Id", "X-Request-Id"):
+                        if hdr_name.lower() in req_acrh:
+                            allowed = _merge_header_names(allowed, hdr_name)
                 if (self.command == "POST" or prefix_cache_dir
                         or getattr(self, "path", "").startswith(("/v1/audio/", "/audio/"))
                         or "x-arcane-session" in req_acrh):
@@ -15459,7 +21213,7 @@ def make_http_handler(
                     allowed += ", X-Turn-Id, X-Audio-Language"
                 if voice_server and req_path.startswith(("/v1/audio/", "/audio/")):
                     allowed += ", X-Sample-Rate, X-Response-Format, X-Arcane-Request-Id"  # what _voice_proxy forwards
-                exposed = ("X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
+                exposed = ("X-Request-Id, X-Arcane-Replica, X-Arcane-Session, X-Arcane-Prefix-Restored, "
                            "X-Arcane-Warning, X-Arcane-Lane, X-Arcane-Model, "
                            "X-Arcane-Max-Slice-Nums, X-Arcane-Vision-Rows, X-Arcane-Vision-Cached, "
                            "X-Arcane-Vision-Chunks, X-Arcane-Vision-Encode-Ms, X-Arcane-Vision-Vit-Ms, "
@@ -15516,11 +21270,51 @@ def make_http_handler(
         def _authorized(self) -> bool:
             """Check the pairing token, if one is configured. Sends the 401 itself."""
             if not auth_token or residency.verify_request(self.path, self.command, self.headers, auth_token,
-                                                          auth_exempt_paths):
+                                                          effective_exempt_paths):
                 return True
             self._json(401, {"error": {"code": "unauthorized", "message": "missing or invalid pairing token"}},
                        {"WWW-Authenticate": "Bearer"})
             return False
+
+        def do_HEAD(self) -> None:
+            path = urlsplit(self.path).path
+            if not self._authorized():
+                return
+            if path in ("/api/hello", "/api/version"):
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Arcane-Version", ARCANE_API_VERSION)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if path in ("/ui", "/ui/"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(_BUILTIN_WEB_UI_BYTES)))
+                for hk, hv in _WEB_UI_SECURITY_HEADERS.items():
+                    self.send_header(hk, hv)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            if path == "/health":
+                if registry is not None:
+                    code = 200
+                else:
+                    phealth = pool.health_summary()
+                    ready = phealth.get("ready_replicas")
+                    if ready is None:
+                        ready = int(ReplicaPool._usable(pool.primary))
+                    code = 200 if ready else 503
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.send_header("X-Arcane-Version", ARCANE_API_VERSION)
+                self.send_header("Connection", "close")
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "close")
+            self.end_headers()
 
         def _studio_get(self, path: str) -> None:
             if path == "/v1/models":
@@ -15907,6 +21701,13 @@ def make_http_handler(
                 return self._transcription_stream()
             if not self._authorized():
                 return
+            if path in ("/ui", "/ui/"):
+                self._send_body(200, _BUILTIN_WEB_UI_BYTES, "text/html; charset=utf-8", _WEB_UI_SECURITY_HEADERS)
+                return
+            if path == "/api/hello":
+                self._json(200, {"status": "ok", "version": ARCANE_API_VERSION},
+                           {"X-Arcane-Version": ARCANE_API_VERSION})
+                return
             if path in ("/v1/audio/voices", "/audio/voices"):
                 if voice_server and not tts_helper:
                     return self._voice_proxy("/v1/audio/voices")
@@ -15922,6 +21723,104 @@ def make_http_handler(
                 return
             if path == "/api/version":
                 self._json(200, {"version": ARCANE_API_VERSION})
+                return
+            if path == "/v1/fit":
+                qs = parse_qs(urlsplit(self.path).query)
+                try:
+                    self._json(200, _evaluate_hardware_fit_http(qs))
+                except (FileNotFoundError, KeyError) as exc:
+                    self._json(404, {"error": {"type": "not_found", "message": str(exc)}})
+                except ValueError as exc:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return
+            if path == "/v1/doctor":
+                self._json(200, _evaluate_doctor_http())
+                return
+            if path == "/v1/connect/exporters":
+                qs = parse_qs(urlsplit(self.path).query)
+                srv_addr = getattr(self.server, "server_address", None)
+                bound_port = int(srv_addr[1]) if (isinstance(srv_addr, tuple) and len(srv_addr) >= 2) else 8001
+                eng_ctx = int(getattr(primary_eng, "ctx", 65536) or 65536)
+                try:
+                    payload = _evaluate_connect_exporters_http(
+                        qs,
+                        default_port=bound_port,
+                        default_model=model_name,
+                        default_ctx=eng_ctx,
+                    )
+                    self._json(200, payload)
+                except RuntimeError as exc:
+                    self._json(503, {"error": {"type": "unavailable", "message": str(exc)}})
+                except ValueError as exc:
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return
+            if path == "/v1/p2p/peers":
+                self._json(200, {"schema": "arcane-cap-v1", "enabled": False, "peers": []})
+                return
+            if path == "/props":
+                if registry is not None:
+                    with registry._lock:
+                        entries_list = list(registry.entries.values())
+                    ready_ent = next((e for e in entries_list if e.state == "ready" and e.pool is not None), None)
+                    p_eng = ready_ent.pool.primary.engine if ready_ent is not None else None
+                    m_alias = ready_ent.spec.id if ready_ent is not None else (entries_list[0].spec.id if entries_list else "")
+                    tpl_s = (ready_ent.chat_template or "") if ready_ent is not None else ""
+                    tot_slots = sum(int(getattr(e.pool.primary.engine, "slots", 1))
+                                    for e in entries_list if e.state == "ready" and e.pool is not None)
+                    n_ctx_v = int(getattr(p_eng, "ctx", 0)) if p_eng is not None else 0
+                    vis_ok = bool(vision_helper is not None or (p_eng is not None and _vision_enabled(p_eng)))
+                    aud_ok = bool(audio_helper)
+                else:
+                    phealth_p = pool.health_summary()
+                    ready_p = phealth_p.get("ready_replicas")
+                    if ready_p is None:
+                        ready_p = int(ReplicaPool._usable(pool.primary))
+                    feats_p = client_features(phealth_p, ready_p)["client_capabilities"]
+                    m_alias = model_name
+                    tpl_s = chat_template or ""
+                    tot_slots = int(phealth_p.get("total_slots", getattr(primary_eng, "slots", 1)))
+                    n_ctx_v = int(getattr(primary_eng, "ctx", 0))
+                    vis_ok = bool(feats_p.get("vision", False))
+                    aud_ok = bool(feats_p.get("audio_input", False))
+                self._json(200, {
+                    "default_generation_settings": {
+                        "n_ctx": n_ctx_v,
+                        "params": {"n_predict": -1},
+                    },
+                    "total_slots": tot_slots,
+                    "model_path": m_alias,
+                    "model_alias": m_alias,
+                    "chat_template": tpl_s,
+                    "modalities": {"vision": vis_ok, "audio": aud_ok},
+                    "build_info": f"arcane-{ARCANE_API_VERSION}",
+                })
+                return
+            if path == "/slots":
+                if registry is not None:
+                    entries_slots: list[dict[str, Any]] = []
+                    offset = 0
+                    with registry._lock:
+                        entries_list = list(registry.entries.values())
+                    for ent in entries_list:
+                        if ent.state == "ready" and ent.pool is not None and callable(getattr(ent.pool, "slots_snapshot", None)):
+                            snap = ent.pool.slots_snapshot(model_name=ent.spec.id)
+                            for item in snap:
+                                item["id"] = offset
+                                offset += 1
+                            entries_slots.extend(snap)
+                    self._json(200, entries_slots)
+                    return
+                if callable(getattr(pool, "slots_snapshot", None)):
+                    self._json(200, pool.slots_snapshot(model_name=model_name))
+                else:
+                    n_slots = max(1, int(getattr(primary_eng, "slots", 1)))
+                    self._json(200, [{
+                        "id": s, "id_task": -1, "n_ctx": int(getattr(primary_eng, "ctx", 0)),
+                        "speculative": bool(getattr(primary_eng, "mtp", 0) > 0),
+                        "is_processing": False, "state": 0, "pos": 0, "phase": "idle",
+                        "generated_tokens": 0, "replica": 0, "model": model_name,
+                        "params": {"n_predict": -1},
+                    } for s in range(n_slots)])
                 return
             if registry is not None and path in ("/health", "/v1/models", "/api/tags"):
                 self._studio_get(path)
@@ -15973,6 +21872,7 @@ def make_http_handler(
                     "dflash_spec": primary_eng.dflash_spec,
                     "draft": Path(primary_eng.draft).name if getattr(primary_eng, "draft", "") else None,
                     "vision": Path(primary_eng.vision).name if getattr(primary_eng, "vision", "") else None,
+                    "lora": _format_lora_health(primary_eng),
                     **({"native_audio": Path(primary_eng.audio).name} if getattr(primary_eng, "audio", "") else {}),
                     **({"native_tts": Path(primary_eng.tts).name} if getattr(primary_eng, "tts", "") else {}),
                     **({"native_token2wav": Path(primary_eng.token2wav).name} if getattr(primary_eng, "token2wav", "") else {}),
@@ -16851,10 +22751,15 @@ def make_http_handler(
             ollama = path in ("/api/chat", "/api/show", "/api/generate")
             ollama_generate = path == "/api/generate"
             anthropic = path == "/v1/messages"
+            anthropic_count = path == "/v1/messages/count_tokens"
+            responses = path == "/v1/responses"
             transcription = path in ("/v1/audio/transcriptions", "/audio/transcriptions")
             speech = path in ("/v1/audio/speech", "/audio/speech")
             checkpoint = path == "/v1/sessions/checkpoints"
-            if not (ollama or anthropic or transcription or speech or checkpoint
+            tokenize_ep = path == "/tokenize"
+            apply_template_ep = path == "/apply-template"
+            if not (ollama or anthropic or anthropic_count or responses or transcription or speech or checkpoint
+                    or tokenize_ep or apply_template_ep
                     or path in ("/v1/chat/completions", "/v1/completions")):
                 self._json(404, {"error": {"message": "Unsupported endpoint"}})
                 return
@@ -16864,7 +22769,7 @@ def make_http_handler(
                 return self._voice_proxy("/v1/audio/transcriptions", _VOICE_TRANSCRIPTION_BODY_BYTES)
 
             def error_body(message: str, kind: str = "invalid_request_error") -> dict:
-                if anthropic:
+                if anthropic or anthropic_count:
                     return {"type": "error", "error": {"type": kind, "message": message}}
                 return {"error": message if ollama else {"message": message, "type": kind}}
 
@@ -16874,7 +22779,8 @@ def make_http_handler(
 
             def require_json_schema(engine: Any) -> None:
                 if not getattr(engine, "supports_json_schema", False):
-                    field = "format" if ollama else "output_config.format" if anthropic else "response_format"
+                    field = ("format" if ollama else "output_config.format" if anthropic
+                             else "text.format" if responses else "response_format")
                     raise UnsupportedInput(f"{field} is not supported by this model or engine "
                                            "(JSON constrained decoding requires json_schema=1)")
             try:
@@ -16928,6 +22834,147 @@ def make_http_handler(
                 if checkpoint:
                     self._checkpoint(req)
                     return
+                if tokenize_ep:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Tokenize request exceeds 4 MiB"))
+                        return
+                    content = req.get("content") if "content" in req else req.get("text")
+                    if not isinstance(content, str):
+                        raise ChatRequestError("content must be a string")
+                    add_special = _parse_strict_bool(req.get("add_special", False), "add_special")
+                    parse_special = _parse_strict_bool(req.get("parse_special", True), "parse_special")
+                    with_pieces = _parse_strict_bool(req.get("with_pieces", False), "with_pieces")
+                    tok_use = tok
+                    eng_use = primary_eng
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        if ent_t.pool is None or ent_t.tok is None:
+                            self._json(503, error_body("Requested model is not loaded", "server_error"), route_hdrs)
+                            return
+                        tok_use = ent_t.tok
+                        eng_use = ent_t.pool.primary.engine
+                    if isinstance(tok_use, NativeEngineTokenizer):
+                        ids = tok_use.encode(content, parse_special=(parse_special or add_special), worker=eng_use)
+                    else:
+                        ids = tok_use.encode(content, parse_special=(parse_special or add_special))
+                    if with_pieces:
+                        items = []
+                        for tid in ids:
+                            raw_p = tok_use.piece_bytes(tid) if callable(getattr(tok_use, "piece_bytes", None)) else b""
+                            items.append({"id": int(tid), "piece": raw_p.decode("utf-8", errors="replace")})
+                        self._json(200, {"tokens": items}, route_hdrs)
+                    else:
+                        self._json(200, {"tokens": [int(t) for t in ids]}, route_hdrs)
+                    return
+                if anthropic_count:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Count-tokens request exceeds 4 MiB"))
+                        return
+                    cnt_body = {**req, "max_tokens": req.get("max_tokens") if req.get("max_tokens") is not None else 1}
+                    norm_cnt = _anthropic_chat_request(cnt_body)
+                    cnt_msgs = _strip_empty_assistant_reasoning(norm_cnt.get("messages", []))
+                    _validate_chat_image_count(cnt_msgs)
+                    tok_use = tok
+                    eng_use = primary_eng
+                    arch_use = primary_eng.arch if primary_eng is not None else "llama"
+                    tpl_use = chat_template
+                    dialect_use = active_dialect
+                    mname_use = model_name
+                    framing_use = active_framing
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        if ent_t.pool is None or ent_t.tok is None:
+                            self._json(503, error_body("Requested model is not loaded", "api_error"), route_hdrs)
+                            return
+                        tok_use = ent_t.tok
+                        eng_use = ent_t.pool.primary.engine
+                        mname_use = ent_t.spec.id
+                        arch_use = eng_use.arch or "llama"
+                        tpl_use = ent_t.chat_template or resolve_chat_template(ent_t.spec.model_path, arch_use)[0]
+                        dialect_use = ent_t.active_dialect or (detect_tool_dialect(tpl_use, arch_use)
+                                                               if tool_dialect == "auto" else tool_dialect)
+                    if dialect_use not in ("none", "off"):
+                        tp_cnt = ToolPrompt(dialect_use, tpl_use)
+                        cnt_msgs = tp_cnt.prepare(norm_cnt, cnt_msgs, arch=arch_use,
+                                                  native=bool(getattr(eng_use, "native_text_chat", "")))
+                    else:
+                        _precheck_tools(norm_cnt, cnt_msgs)
+                        tp_cnt = None
+                        if norm_cnt.get("tools"):
+                            tools_txt = json.dumps(norm_cnt["tools"], ensure_ascii=False)
+                            cnt_msgs = [{"role": "system", "content": tools_txt}, *cnt_msgs]
+                    en_think = _resolve_thinking(arch_use, norm_cnt, mname_use)
+                    if getattr(eng_use, "native_text_chat", ""):
+                        cpu_helper = getattr(tok_use, "cpu_helper", None)
+                        chat_opts = {"helper": cpu_helper} if cpu_helper is not None else {}
+                        if eng_use.native_text_chat == "muse-glimmer":
+                            chat_opts["effort"] = _resolve_reasoning_effort(norm_cnt, muse=True)
+                        ids, _ = eng_use.encode_native_text_chat(cnt_msgs, en_think, **chat_opts)
+                    else:
+                        segs, _, _ = format_chat_segments(
+                            arch_use, cnt_msgs, mname_use, enable_thinking=en_think,
+                            reasoning_effort=norm_cnt.get("reasoning_effort"),
+                            preserve_thinking=_resolve_preserve_thinking(norm_cnt),
+                            qwen35_chat_framing=framing_use or "preserve",
+                        )
+                        if tp_cnt is not None:
+                            segs = tp_cnt.segments(segs)
+                        ids = encode_chat_segments(tok_use, segs, worker=eng_use, framing=framing_use)
+                    self._json(200, {"input_tokens": len(ids)}, route_hdrs)
+                    return
+                if apply_template_ep:
+                    if length > 4 * 1024 * 1024:
+                        self._json(413, error_body("Apply-template request exceeds 4 MiB"))
+                        return
+                    tpl_msgs = req.get("messages")
+                    if not isinstance(tpl_msgs, list) or any(not isinstance(m, dict) for m in tpl_msgs):
+                        raise ChatRequestError("messages must be a list of message objects")
+                    add_gen = _parse_strict_bool(req.get("add_generation_prompt", True), "add_generation_prompt")
+                    arch_use = primary_eng.arch if primary_eng is not None else "llama"
+                    tpl_use = chat_template
+                    dialect_use = active_dialect
+                    mname_use = model_name
+                    framing_use = active_framing
+                    if registry is not None:
+                        routed = self._studio_route(path, req, route_hdrs)
+                        if routed is None:
+                            return
+                        ent_t, _ = routed
+                        mname_use = ent_t.spec.id
+                        arch_use = (ent_t.pool.primary.engine.arch if ent_t.pool is not None
+                                    else gguf_architecture(ent_t.spec.model_path)) or "llama"
+                        tpl_use = ent_t.chat_template or resolve_chat_template(ent_t.spec.model_path, arch_use)[0]
+                        dialect_use = ent_t.active_dialect or (detect_tool_dialect(tpl_use, arch_use)
+                                                               if tool_dialect == "auto" else tool_dialect)
+                    tp_helper = ToolPrompt(dialect_use, tpl_use, model_name=mname_use)
+                    prep_msgs = tp_helper.prepare(req, tpl_msgs, arch=arch_use, native=False)
+                    en_think = _resolve_thinking(arch_use, req, mname_use)
+                    segs, _, _ = format_chat_segments(
+                        arch_use, prep_msgs, mname_use, enable_thinking=en_think,
+                        reasoning_effort=req.get("reasoning_effort"),
+                        preserve_thinking=_resolve_preserve_thinking(req),
+                        qwen35_chat_framing=framing_use or "preserve",
+                    )
+                    segs = tp_helper.segments(segs)
+                    rendered = "".join(t for t, _ in segs)
+                    if not add_gen:
+                        rendered = re.sub(
+                            r"(?:<\|im_start\|>assistant\n(?:<think>\s*(?:</think>\s*)?)?"
+                            r"|<\|assistant\|>(?:<think>|</think>)?"
+                            r"|<\|turn>model\n(?:<\|thought>\n)?"
+                            r"|<start_of_turn>model\n"
+                            r"|<\|start_header_id\|>assistant<\|end_header_id\|>\n\n)$",
+                            "",
+                            rendered,
+                        )
+                    self._json(200, {"prompt": rendered}, route_hdrs)
+                    return
                 if registry is not None:  # Before the session ID, so that its errors carry the routing headers.
                     routed = self._studio_route(path, req, route_hdrs)
                     if routed is None:
@@ -16958,15 +23005,28 @@ def make_http_handler(
                                          "capabilities": caps})
                         return
                 body = req
+                responses_meta: dict[str, Any] = {}
                 if ollama:
                     keep_alive = req.get("keep_alive")
                     req = _ollama_generate_request(req) if ollama_generate else _ollama_chat_request(req)
                 elif anthropic:
                     req = _anthropic_chat_request(req)
+                elif responses:
+                    req, responses_meta = _responses_chat_request(req)
                 else:
                     if "n" in req and (type(req["n"]) is not int or req["n"] != 1):
                         raise ChatRequestError("Only n=1 is supported")
                     req["stream"] = _parse_strict_bool(req.get("stream", False), "stream")
+                    want_logprobs, top_logprobs_n = _parse_logprobs_request(
+                        req, is_chat=(path == "/v1/chat/completions")
+                    )
+                if ollama or anthropic or responses:
+                    want_logprobs, top_logprobs_n = False, 0
+                    return_progress = False
+                else:
+                    return_progress = _parse_strict_bool(req.get("return_progress", False), "return_progress")
+                if path != "/v1/completions":
+                    _validate_chat_image_count(req.get("messages"))
                 json_cmd = _parse_structured_output(req, ollama, anthropic)
                 if json_cmd is not None:
                     if registry is None:
@@ -17036,7 +23096,7 @@ def make_http_handler(
             def log_request_failure(exc: Exception) -> str:
                 # Do not log prompts, request headers, token IDs, or raw exception text.
                 trace_id = cid or f"req-{uuid.uuid4().hex[:12]}"
-                api = "ollama" if ollama else "anthropic" if anthropic else "openai"
+                api = "ollama" if ollama else "anthropic" if anthropic else "responses" if responses else "openai"
                 replica_index = replica.index if replica is not None else None
                 elapsed_ms = (time.perf_counter_ns() - clock.request_start) // 1_000_000
                 print(f"[universal_server] ERROR request_failure id={trace_id} api={api} stream={int(stream)} "
@@ -17057,7 +23117,7 @@ def make_http_handler(
                      checkpoint_eot) = studio_binding(entry, replica)
                     if json_cmd is not None:
                         require_json_schema(primary_eng)
-                is_chat = ollama or anthropic or path == "/v1/chat/completions"
+                is_chat = ollama or anthropic or responses or path == "/v1/chat/completions"
                 framing = active_framing if is_chat else None
                 images: dict[str, Any] = {}
                 image_max_slices: dict[str, int] = {}
@@ -17065,10 +23125,12 @@ def make_http_handler(
                     messages = req.get("messages", [])
                     if not isinstance(messages, list) or any(not isinstance(m, dict) for m in messages):
                         raise ChatRequestError("messages must be a list of message objects")
+                    messages = _strip_empty_assistant_reasoning(messages)
+                    _validate_chat_image_count(messages)
                     muse_segments = primary_eng.arch == "muse-glimmer" and _needs_muse_segments(req, messages)
                     # All replicas serve the same model and template. Validate tool
                     # history before counting this request against a replica.
-                    tool_prompt = ToolPrompt(active_dialect, chat_template)
+                    tool_prompt = ToolPrompt(active_dialect, chat_template, model_name=model_name)
                     messages = tool_prompt.prepare(req, messages, arch=primary_eng.arch,
                                                    native=bool(getattr(primary_eng, "native_text_chat", "")))
                     # Audio transcription, image fetch/decode/resize and helper OCR all run here: before any GPU
@@ -17156,6 +23218,9 @@ def make_http_handler(
                 # reasoning delimiter inside a string is ordinary answer content.
                 inkling_chat = is_chat and eng.arch in INKLING2_ARCHS and json_cmd is None
                 muse_chat = is_chat and eng.arch == "muse-glimmer" and json_cmd is None
+                gemma4_chat = is_chat and (eng.arch == "gemma4" or active_dialect == "gemma4") and json_cmd is None
+                nemochonk_chat = is_chat and eng.arch == "nemochonk" and json_cmd is None
+                nc_suppress = False
                 started_in_think = False
                 native_stops: list[int] = []
                 native_chat = getattr(eng, "native_text_chat", "")
@@ -17246,10 +23311,18 @@ def make_http_handler(
                             eng.arch, messages, model_name, enable_thinking=(effort != "off"),
                             reasoning_effort=effort, preserve_thinking=_resolve_preserve_thinking(req),
                         )
+                    elif eng.arch == "nemochonk":
+                        nc_mode, nc_effort, nc_suppress = _resolve_nemochonk_thinking(req, json_cmd)
+                        segs, stop_strs, started_in_think = format_chat_segments(
+                            eng.arch, messages, model_name, enable_thinking=(nc_mode == "open"),
+                            reasoning_effort=nc_effort, mistral_tools=tool_prompt.mistral_tools,
+                            nemochonk_think_mode=nc_mode, nemochonk_json_schema=_nemochonk_json_schema(json_cmd),
+                        )
                     else:
                         enable_thinking = json_cmd is None and _resolve_thinking(eng.arch, req, model_name)
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking,
+                            preserve_thinking=_resolve_preserve_thinking(req),
                             qwen35_chat_framing=qwen35_chat_framing,
                         )
                         if (eng.arch == "qwen3"
@@ -17298,6 +23371,11 @@ def make_http_handler(
                     sampling = validate_sampling(replica)
                 if json_cmd is not None and not getattr(eng, "supports_json_schema", False):
                     raise UnsupportedInput("JSON constrained decoding is not supported by this replica (json_schema=0)")
+                if want_logprobs and not getattr(eng, "supports_logprobs", False):
+                    lp_issue = "logprobs requested but engine does not advertise logprobs=1 (returning logprobs=null)"
+                    if strict_params:
+                        raise UnsupportedInput(lp_issue)
+                    add_warning(lp_issue)
                 extra_hdrs["X-Arcane-Replica"] = str(replica.index)
                 vision_meta_obj, vision_hdrs = _build_http_vision_telemetry(registered_pics)
                 if vision_hdrs:
@@ -17344,16 +23422,19 @@ def make_http_handler(
 
                 marker_ids = inkling_marker_ids(tok, worker=eng) if inkling_chat else {}
                 muse_atem = muse_chat and tool_parser is not None and active_dialect == "muse_atem"
-                if tool_parser is not None or muse_chat:
-                    # Native vocab exports may leave special-token pieces empty. Muse still needs
-                    # recipient markers when tool_choice disables structured calls.
+                if tool_parser is not None or muse_chat or gemma4_chat or nemochonk_chat:
+                    # Native vocab exports may leave special-token pieces empty. Muse, Gemma 4 and NemoChonk
+                    # still need structural markers when tool_choice disables structured calls.
                     markers = list(tool_markers(active_dialect, chat_template)) if tool_parser else []
                     if muse_chat:
                         markers += ["<|start|>", "<|message|>", "<|eom|>"]
-                    if active_dialect == "gemma4":
-                        markers += ['<|"|>', "<|tool_call>", "<tool_call|>", "<|call>", "<call|>"]
+                    if nemochonk_chat:
+                        markers += NEMOCHONK_MARKERS
+                    if active_dialect == "gemma4" or gemma4_chat:
+                        markers += ['<|"|>', "<|tool_call|>", "<|tool_call>", "<tool_call|>",
+                                    "<|call>", "<call|>", "<|channel>", "<channel|>"]
                     elif active_dialect == "mistral_deepseek":
-                        markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>"]
+                        markers += ["<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>", "<｜tool▁sep｜>", _MISTRAL_ARGS]
                     elif active_dialect == "deepseek_dsml":
                         markers.append(_DSML)  # each DSML tag is "<" / "</", this token, then plain text
                     elif active_dialect == "lfm3":
@@ -17368,10 +23449,15 @@ def make_http_handler(
                         if len(ids) == 1 and not tok.piece_bytes(ids[0]):
                             marker_ids[ids[0]] = marker
                 cid = (f"msg_{uuid.uuid4().hex[:24]}" if anthropic
+                       else f"resp_{uuid.uuid4().hex[:24]}" if responses
                        else f"{'chatcmpl' if is_chat else 'cmpl'}-{uuid.uuid4().hex[:12]}")
                 created = int(time.time())
 
                 cached_tokens: int | None = 0
+                write_lock = threading.Lock()
+                last_sse_write = time.monotonic()
+                stream_started = False
+                sse_emit_progress_cb: Callable[[], None] | None = None
 
                 def note_prefill(restored: int | None) -> None:
                     nonlocal cached_tokens, phase
@@ -17380,6 +23466,32 @@ def make_http_handler(
                     cached_tokens = restored if restored is None or restored <= len(prompt_ids) else None
                     if session_id:
                         extra_hdrs["X-Arcane-Prefix-Restored"] = str(cached_tokens or 0)
+                    if sse_emit_progress_cb is not None:
+                        sse_emit_progress_cb()
+
+                def prompt_progress_obj() -> dict[str, Any]:
+                    total_n = len(prompt_ids)
+                    cache_n = int(cached_tokens or 0)
+                    processed_n = max(0, total_n - cache_n)
+                    if clock.prefill_end is not None and clock.gen_start is not None and clock.prefill_end >= clock.gen_start:
+                        time_ms = round((clock.prefill_end - clock.gen_start) / 1_000_000.0, 4)
+                    elif clock.gen_start is not None:
+                        time_ms = round(max(0, time.perf_counter_ns() - clock.gen_start) / 1_000_000.0, 4)
+                    else:
+                        time_ms = 0.0
+                    receipt = observer.receipt if observer is not None else None
+                    if receipt is not None:
+                        fed_words = receipt[0].split()
+                        if len(fed_words) >= 4 and fed_words[:2] == [b"@@FED", str(total_n).encode()]:
+                            w_ns = _worker_ns(fed_words[3])
+                            if w_ns > 0:
+                                time_ms = round(w_ns / 1_000_000.0, 4)
+                    return {
+                        "total": total_n,
+                        "cache": cache_n,
+                        "processed": processed_n,
+                        "time_ms": time_ms,
+                    }
 
                 observer = _PrefillObserver(note_prefill)
                 client = getattr(self, "connection", None)
@@ -17393,6 +23505,22 @@ def make_http_handler(
                     marker = marker_ids.get(tid)
                     return marker.encode("utf-8") if marker is not None else tok.piece_bytes(tid)
 
+                suppress_thinking = nc_suppress if nemochonk_chat else (
+                    (muse_chat or inkling_chat or gemma4_chat) and _thinking_explicitly_disabled(req))
+
+                def new_splitter() -> Any:
+                    if muse_chat:
+                        return MuseStreamSplitter(suppress_thinking=suppress_thinking)
+                    if inkling_chat:
+                        return InklingStreamSplitter(tool_parser is not None, suppress_thinking=suppress_thinking)
+                    if gemma4_chat:
+                        return Gemma4StreamSplitter(suppress_thinking=suppress_thinking)
+                    if nemochonk_chat:
+                        return _make_nemochonk_splitter(started_in_think, suppress_thinking)
+                    return ThinkStreamSplitter(started_in_think, strip_leading_close=(is_chat and json_cmd is None))
+
+                reasoning_tokens = _ReasoningTokenCounter(new_splitter()) if responses else None
+
                 def generate(on_token: Callable[[int], None], emit_bytes: Callable[[bytes], None],
                              on_flush: Callable[[], None] | None = None) -> tuple[int, str]:
                     nonlocal phase
@@ -17405,13 +23533,20 @@ def make_http_handler(
                         if matcher.matched:
                             return
                         consumed += 1
-                        visible = matcher.push(token_piece(tid))
+                        piece = token_piece(tid)
+                        if reasoning_tokens is not None:
+                            reasoning_tokens.add(piece)
+                        visible = matcher.push(piece)
                         if visible:
                             emit_bytes(visible)
                         if matcher.matched and (replica.scheduler is not None or checkpoint_session or native_cancel):
                             cancel_ev.set()
 
-                    deliver = filter_token if matcher.stops else on_token
+                    def count_token(tid: int) -> None:
+                        reasoning_tokens.add(token_piece(tid))
+                        on_token(tid)
+
+                    deliver = filter_token if matcher.stops else on_token if reasoning_tokens is None else count_token
 
                     def timed_token(tid: int) -> None:
                         # A token counts unless an earlier one already completed a stop string.
@@ -17470,6 +23605,20 @@ def make_http_handler(
                         t_out["ttft_ms"] = round((clock.first_token - clock.request_start) / 1_000_000.0, 4)
                     return t_out
 
+                def llama_timings(completed: int) -> dict[str, Any]:
+                    native_prefill = (replica.scheduler is None or json_cmd is not None or bool(images)
+                                      or (sampling is not None
+                                          and not getattr(replica.scheduler, "wide_sampling_enabled", False)))
+                    return _llama_timings_obj(clock, len(prompt_ids), completed, cached_tokens, native_prefill, observer)
+
+                def _resolve_logprobs_payload() -> dict[str, Any] | None:
+                    if not want_logprobs or not getattr(eng, "supports_logprobs", False):
+                        return None
+                    recs = getattr(eng, "last_token_logprobs", None)
+                    if not isinstance(recs, list):
+                        return None
+                    return _format_openai_logprobs(recs, is_chat=is_chat)
+
                 def usage_for(completed: int) -> dict[str, Any]:
                     usage: dict[str, Any] = {
                         "prompt_tokens": len(prompt_ids),
@@ -17482,8 +23631,6 @@ def make_http_handler(
 
                 if stream:
                     # Keep the status open until the first flush. J, S, F or G2 can still reject the request.
-                    stream_started = False
-
                     def start_stream() -> None:
                         nonlocal stream_started
                         if stream_started:
@@ -17499,14 +23646,15 @@ def make_http_handler(
                         self.end_headers()
 
                     utf8_dec = Utf8StreamDecoder()
-                    think_split: Any = (
-                        MuseStreamSplitter() if muse_chat else
-                        InklingStreamSplitter(tool_parser is not None) if inkling_chat else ThinkStreamSplitter(started_in_think)
-                    )
+                    think_split: Any = new_splitter()
                     frame_buf: list[bytes] = []
                     anth = _AnthropicStream(frame_buf.append, cid, model_name, len(prompt_ids)) if anthropic else None
                     if anth is not None:
                         anth.start()
+                    resp_stream = (_ResponsesStream(frame_buf.append, cid, created, model_name, responses_meta)
+                                   if responses else None)
+                    if resp_stream is not None:
+                        resp_stream.start()
                     ollama_calls: list[dict] = []
                     piece_json_tbl = getattr(tok, "piece_json_bytes", None)
                     piece_json_len = len(piece_json_tbl) if piece_json_tbl is not None else 0
@@ -17532,11 +23680,46 @@ def make_http_handler(
                         sse_suf = b',"finish_reason":null}]}\n\n'
 
                     def _flush_frames() -> None:
-                        start_stream()
-                        if frame_buf:
-                            self.wfile.write(b"".join(frame_buf))
+                        nonlocal last_sse_write
+                        with write_lock:
+                            start_stream()
+                            if frame_buf:
+                                self.wfile.write(b"".join(frame_buf))
+                                self.wfile.flush()
+                                frame_buf.clear()
+                                last_sse_write = time.monotonic()
+
+                    def _write_sse_raw(raw_bytes: bytes) -> None:
+                        nonlocal last_sse_write
+                        with write_lock:
+                            if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                                return
+                            start_stream()
+                            self.wfile.write(raw_bytes)
                             self.wfile.flush()
-                            frame_buf.clear()
+                            last_sse_write = time.monotonic()
+
+                    if return_progress and not ollama and anth is None and resp_stream is None:
+                        def _emit_prompt_progress_sse() -> None:
+                            pp_ev = {
+                                "id": cid,
+                                "object": "chat.completion.chunk" if is_chat else "text_completion",
+                                "created": created,
+                                "model": model_name,
+                                "choices": (
+                                    [{"index": 0, "delta": {}, "finish_reason": None}]
+                                    if is_chat
+                                    else [{"index": 0, "text": "", "finish_reason": None}]
+                                ),
+                                "prompt_progress": prompt_progress_obj(),
+                            }
+                            try:
+                                _write_sse_raw(f"data: {json.dumps(pp_ev)}\n\n".encode("utf-8"))
+                            except OSError:
+                                self.close_connection = True
+                                cancel_ev.set()
+
+                        sse_emit_progress_cb = _emit_prompt_progress_sse
 
                     def _emit_tool_delta(delta: dict) -> None:
                         if anth is not None:
@@ -17545,6 +23728,13 @@ def make_http_handler(
                             else:
                                 anth.thinking(delta.get("reasoning_content") or "")
                                 anth.text(delta.get("content") or "")
+                            return
+                        if resp_stream is not None:
+                            if "tool_calls" in delta:
+                                resp_stream.tool_calls(delta["tool_calls"])
+                            else:
+                                resp_stream.thinking(delta.get("reasoning_content") or "")
+                                resp_stream.text(delta.get("content") or "")
                             return
                         if ollama:
                             if "tool_calls" in delta:
@@ -17563,7 +23753,7 @@ def make_http_handler(
                             for delta in tool_parser.feed(txt):
                                 _emit_tool_delta(delta)
                             return
-                        if ollama or anth is not None:
+                        if ollama or anth is not None or resp_stream is not None:
                             if rc or txt:
                                 _emit_tool_delta({"reasoning_content": rc, "content": txt})
                             return
@@ -17601,6 +23791,7 @@ def make_http_handler(
                         if (
                             not ollama
                             and anth is None
+                            and resp_stream is None
                             and think_split.can_emit_plain_piece()
                             and utf8_dec.is_clean()
                             and piece_json_tbl is not None
@@ -17613,7 +23804,44 @@ def make_http_handler(
                         emit_bytes(tok.piece_bytes(tid))
 
                     try:
-                        gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
+                        ping_interval = _sse_ping_interval_s() if (not ollama) else 0.0
+                        stop_ping = threading.Event()
+                        ping_thread: threading.Thread | None = None
+                        if ping_interval > 0.0:
+                            def _sse_ping_loop() -> None:
+                                nonlocal last_sse_write
+                                while not stop_ping.is_set():
+                                    remaining = ping_interval - (time.monotonic() - last_sse_write)
+                                    if remaining > 0.0:
+                                        if stop_ping.wait(remaining):
+                                            return
+                                        continue
+                                    with write_lock:
+                                        if stop_ping.is_set():
+                                            return
+                                        if isinstance(cancel_ev, _StreamCancel) and cancel_ev.disconnected:
+                                            return
+                                        if (time.monotonic() - last_sse_write) < ping_interval:
+                                            continue
+                                        try:
+                                            start_stream()
+                                            self.wfile.write(b": ping\n\n")
+                                            self.wfile.flush()
+                                            last_sse_write = time.monotonic()
+                                        except OSError:
+                                            self.close_connection = True
+                                            cancel_ev.set()
+                                            return
+
+                            ping_thread = threading.Thread(target=_sse_ping_loop, name="sse-ping", daemon=True)
+                            ping_thread.start()
+                        try:
+                            gen_n, finish_reason = generate(on_tok, emit_bytes, _flush_frames)
+                        finally:
+                            stop_ping.set()
+                            if ping_thread is not None:
+                                ping_thread.join(timeout=1.0)
+                            sse_emit_progress_cb = None
                         emit_piece(utf8_dec.flush())
                         rc, txt = think_split.flush()
                         _emit(rc, txt)
@@ -17631,6 +23859,12 @@ def make_http_handler(
                         if anth is not None:
                             anth.write = self.wfile.write
                             anth.finish(finish_reason, gen_n, stream_warning, matcher.stop_sequence)
+                            self.wfile.flush()
+                            return
+                        if resp_stream is not None:
+                            resp_stream.write = self.wfile.write
+                            resp_stream.finish(finish_reason, usage_obj, stream_warning,
+                                               reasoning_tokens=reasoning_tokens.count)
                             self.wfile.flush()
                             return
                         if ollama:
@@ -17653,13 +23887,22 @@ def make_http_handler(
                                 "model": model_name,
                                 "choices": [{"index": 0, "text": "", "finish_reason": finish_reason}],
                             }
+                        if want_logprobs:
+                            end_ev["choices"][0]["logprobs"] = _resolve_logprobs_payload()
+                            if not getattr(eng, "supports_logprobs", False):
+                                lp_warn = "logprobs requested but engine does not advertise logprobs=1 (returning logprobs=null)"
+                                stream_warning = f"{stream_warning}; {lp_warn}" if stream_warning else lp_warn
                         if include_usage:
                             end_ev["usage"] = usage_obj
+                        if return_progress:
+                            end_ev["prompt_progress"] = prompt_progress_obj()
+                        lt = llama_timings(gen_n)
                         if is_chat and vision_meta_obj:
                             end_ev["vision_meta"] = vision_meta_obj
                             vt = vision_timings_obj()
                             if vt:
-                                end_ev["timings"] = vt
+                                lt.update(vt)
+                        end_ev["timings"] = lt
                         if stream_warning:
                             end_ev["x_arcane_warning"] = stream_warning
                         self.wfile.write(f"data: {json.dumps(end_ev)}\n\ndata: [DONE]\n\n".encode("utf-8"))
@@ -17685,6 +23928,9 @@ def make_http_handler(
                             if anth is not None:
                                 anth.write = self.wfile.write
                                 anth.event("error", error if invalid else error_body(str(exc), "api_error"))
+                            elif resp_stream is not None:
+                                resp_stream.write = self.wfile.write
+                                resp_stream.fail(str(exc), "invalid_request_error" if invalid else "server_error")
                             elif ollama:
                                 self.wfile.write((json.dumps({"error": str(exc)}) + "\n").encode())
                             else:
@@ -17711,40 +23957,59 @@ def make_http_handler(
                         msg: dict[str, Any] = {"role": "assistant", "content": full_text}
                         deltas = None
                         if muse_atem:
-                            splitter = MuseStreamSplitter()
+                            splitter = MuseStreamSplitter(suppress_thinking=suppress_thinking)
                             deltas = splitter.tool_deltas(full_text, tool_parser)
                             r_tail, c_tail = splitter.flush()
                             deltas.extend(tool_parser.feed(c_tail))
                             reasoning = "".join(d.get("reasoning_content", "") for d in deltas) + r_tail
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
-                        elif inkling_chat or muse_chat:
+                        elif inkling_chat or muse_chat or gemma4_chat:
                             if muse_chat:
-                                splitter = MuseStreamSplitter()
+                                splitter = MuseStreamSplitter(suppress_thinking=suppress_thinking)
                                 reasoning, content = splitter.push(full_text)
                                 r_tail, c_tail = splitter.flush()
                                 reasoning += r_tail
                                 content += c_tail
+                            elif gemma4_chat:
+                                reasoning, content = split_gemma4_output(
+                                    full_text, suppress_thinking=suppress_thinking
+                                )
                             else:
-                                reasoning, content = split_inkling_output(full_text, tool_parser is not None)
+                                reasoning, content = split_inkling_output(
+                                    full_text, tool_parser is not None, suppress_thinking=suppress_thinking
+                                )
                             msg["content"] = content
                             if reasoning:
                                 msg["reasoning_content"] = reasoning
+                        elif nemochonk_chat:
+                            # The streaming splitter, so both response modes split identically.
+                            splitter = new_splitter()
+                            reasoning, content = splitter.push(full_text)
+                            r_tail, c_tail = splitter.flush()
+                            msg["content"] = content + c_tail
+                            if reasoning + r_tail:
+                                msg["reasoning_content"] = reasoning + r_tail
                         elif started_in_think:
                             idx = full_text.find("</think>")
                             if idx != -1:
-                                msg["reasoning_content"] = full_text[:idx]
+                                rc_part = full_text[:idx]
+                                if rc_part:
+                                    msg["reasoning_content"] = rc_part
                                 msg["content"] = full_text[idx + len("</think>"):].lstrip("\n")
                             else:
-                                msg["reasoning_content"] = full_text
+                                if full_text:
+                                    msg["reasoning_content"] = full_text
                                 msg["content"] = ""
+                        elif json_cmd is None:
+                            msg["content"] = _strip_leading_close_think(full_text)
                         if tool_parser is not None:
                             if deltas is None:
                                 deltas = tool_parser.feed(msg["content"])
                             deltas.extend(tool_parser.finish(finish_reason))
                             calls = [call if ollama else {k: v for k, v in call.items() if k != "index"}
                                      for delta in deltas for call in delta.get("tool_calls", [])]
-                            if calls or muse_atem:
+                            if calls or muse_atem or inkling_chat:
                                 prose = "".join(delta.get("content", "") for delta in deltas)
                                 msg["content"] = None if calls and not prose.strip() else prose
                             if calls:
@@ -17765,37 +24030,56 @@ def make_http_handler(
                                                                matcher.stop_sequence),
                                        extra_headers=extra_hdrs)
                             return
+                        if responses:
+                            self._json(200, _responses_message(cid, created, model_name, msg, finish_reason,
+                                                               usage_obj, responses_meta,
+                                                               reasoning_tokens=reasoning_tokens.count),
+                                       extra_headers=extra_hdrs)
+                            return
+                        chat_choice: dict[str, Any] = {
+                            "index": 0,
+                            "message": msg,
+                            "finish_reason": finish_reason,
+                        }
+                        if want_logprobs:
+                            chat_choice["logprobs"] = _resolve_logprobs_payload()
                         chat_resp: dict[str, Any] = {
                             "id": cid,
                             "object": "chat.completion",
                             "created": created,
                             "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "message": msg,
-                                "finish_reason": finish_reason,
-                            }],
+                            "choices": [chat_choice],
                             "usage": usage_obj,
+                            "timings": llama_timings(gen_n),
                         }
                         if vision_meta_obj:
                             chat_resp["vision_meta"] = vision_meta_obj
                             vt = vision_timings_obj()
                             if vt:
-                                chat_resp["timings"] = vt
+                                chat_resp["timings"].update(vt)
+                        if return_progress:
+                            chat_resp["prompt_progress"] = prompt_progress_obj()
                         self._json(200, chat_resp, extra_headers=extra_hdrs)
                     else:
-                        self._json(200, {
+                        comp_choice: dict[str, Any] = {
+                            "index": 0,
+                            "text": full_text,
+                            "finish_reason": finish_reason,
+                        }
+                        if want_logprobs:
+                            comp_choice["logprobs"] = _resolve_logprobs_payload()
+                        comp_resp: dict[str, Any] = {
                             "id": cid,
                             "object": "text_completion",
                             "created": created,
                             "model": model_name,
-                            "choices": [{
-                                "index": 0,
-                                "text": full_text,
-                                "finish_reason": finish_reason,
-                            }],
+                            "choices": [comp_choice],
                             "usage": usage_obj,
-                        }, extra_headers=extra_hdrs)
+                            "timings": llama_timings(gen_n),
+                        }
+                        if return_progress:
+                            comp_resp["prompt_progress"] = prompt_progress_obj()
+                        self._json(200, comp_resp, extra_headers=extra_hdrs)
             except ChatRequestError as exc:
                 error = error_body(str(exc))
                 if isinstance(exc, UnsupportedInput) and not (ollama or anthropic):
@@ -17906,6 +24190,7 @@ _SINGLE_MODEL_FLAGS = (
     "speed_delta", "decode_wire", "p2p", "embed_host", "moe_host_gb", "xeh", "prefill_borrow", "mtp", "lookup",
     "mtp_adaptive", "mtp_tau", "mtp_tau_cum", "slots", "dflash", "dflash_spec", "draft", "vision",
     "prefix_cache_dir", "prefix_cache_max_bytes", "vision_helper", "video_model_dir", "video_minimax_h3_model_dir",
+    "lora",
 )
 
 
@@ -18117,6 +24402,8 @@ def _serve_studio(ap: argparse.ArgumentParser, args: argparse.Namespace, studio:
         names = ", ".join(f"{e.spec.id}={e.state}" for e in registry.entries.values())
         print(f"[universal_server] Ready: studio ({names}) on http://{args.host}:{listener.server_address[1]}",
               file=sys.stderr, flush=True)
+        print(f"[universal_server] Web UI: http://{_display_host_for_url(args.host)}:{listener.server_address[1]}/ui",
+              file=sys.stderr, flush=True)
         srv = listener
         if not stop.is_set():
             try:
@@ -18234,22 +24521,27 @@ def main(argv: list[str] | None = None) -> int:
     if args.slots < 1 or args.slots > max_slots:
         ap.error(f"--slots must be 1..{max_slots} (got {args.slots})")
     try:
+        card_groups = parse_replica_card_groups(
+            card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
+        )
+        max_cards_per_replica = max((len([c for c in g.split(",") if c.strip()]) for g in card_groups), default=1)
         validate_dflash_args(args.dflash, args.dflash_spec, args.mtp, args.slots, args.mtp_weights)
-        validate_inkling_args(args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
-                              spec_max=MUSE_DFLASH_SPEC_MAX if model_arch == "muse-glimmer" else 7)
+        validate_inkling_args(
+            args.draft, args.vision, args.dflash, args.dflash_spec, args.mtp, args.slots,
+            spec_max=draft_spec_max(model_arch), arch=model_arch, cards_per_replica=max_cards_per_replica,
+        )
+        validate_nemochonk_args(model_arch, args.draft, args.dflash, args.dflash_spec, args.mtp)
         if model_arch:
             validate_draft_arch(args.draft, model_arch)
         if model_arch == "lfm2moe" and args.draft and args.vision:
             raise ValueError("LFM2.5 MoE (lfm2moe) --draft cannot be combined with --vision")
         validate_lookup_args(args.lookup, args.slots, args.dflash, args.draft, args.mtp)
+        validate_lora_args(args.lora)
         _validate_prefix_cache(args.prefix_cache_dir, args.prefix_cache_max_bytes)
         if args.tts_helper is not None:
             kind, target = parse_tts_helper_spec(args.tts_helper)
             if kind == "tts" and not Path(target[1]).is_file():
                 raise ValueError("--tts-helper tts requires tts_helper_server.py beside universal_server.py")
-        card_groups = parse_replica_card_groups(
-            card=args.card, cards=args.cards, replicas=args.replicas, replica_cards=args.replica_cards,
-        )
         validate_minicpmo_omni_args(
             args.audio, args.tts, args.token2wav,
             arch=model_arch,
@@ -18371,6 +24663,7 @@ def main(argv: list[str] | None = None) -> int:
             audio=args.audio,
             tts=args.tts,
             token2wav=args.token2wav,
+            lora=args.lora,
             lookup=args.lookup,
             startup_cancel=stop,
             prefix_cache_dir=args.prefix_cache_dir,
@@ -18480,6 +24773,13 @@ def main(argv: list[str] | None = None) -> int:
             f"({eng.arch}, mode={eng.mode}, kv={eng.kv}, wire={eng.wire}, mtp={mtp_lbl}, slots={eng.slots} [{cb_lbl}], "
             f"replicas={len(pool.replicas)} [{';'.join(card_groups)}], tok={tok_mode}) "
             f"on http://{args.host}:{args.port}",
+            file=sys.stderr,
+            flush=True,
+        )
+        addr = getattr(listener, "server_address", None)
+        ui_port = addr[1] if isinstance(addr, (tuple, list)) and len(addr) >= 2 else args.port
+        print(
+            f"[universal_server] Web UI: http://{_display_host_for_url(args.host)}:{ui_port}/ui",
             file=sys.stderr,
             flush=True,
         )

@@ -1,0 +1,993 @@
+{
+  "track": "G1",
+  "base_commit": "e877668627",
+  "host": "ai5090",
+  "os": "Windows 11 x86_64",
+  "devices": {
+    "device_0": "Intel(R) Graphics (iGPU, unused)",
+    "device_1": "Intel(R) Arc(TM) Pro B70 Graphics (driver 32.0.101.9261, 31.16 GiB, SG16 untouched)",
+    "device_2": "AMD Radeon RX 9060 XT gfx1200 (OpenCL PAL,LC, 15.92 GiB dedicated, max_alloc 13.53 GiB, active Radeon server PID 11556 untouched)"
+  },
+  "vram_safety": {
+    "llama_server_pid": 11556,
+    "llama_server_alive": true,
+    "initial_dedicated_used_mib": 14726.55,
+    "initial_dedicated_free_mib": 1577.45,
+    "initial_shared_used_mib": 1094.27,
+    "post_8b_28_8_dedicated_used_mib": 13742.05,
+    "post_8b_28_8_shared_used_mib": 2078.77,
+    "wddm_demotion_note": "During 8b_28_8_m5 (~1.38 GiB alloc), WDDM shifted 984.5 MiB of PID 11556 from dedicated to shared system memory (sum stayed 15,820.82 MiB); PID 11556 remained untouched and alive throughout. All subsequent runs were capped <= 1.2 GiB on RX 9060 XT.",
+    "live_30b_40_8_to_16_32_skipped": true
+  },
+  "split_sweep_qwen3_30b_a3b": [
+    {
+      "label": "48/0 (solo B70)",
+      "layout": "B70[0,48)+lm",
+      "amd_weights_mib": 0.0,
+      "prefill_ms": 65.538,
+      "prefill_stage0_ms": 62.453,
+      "prefill_boundary_ms": 0,
+      "prefill_stage1_ms": 0,
+      "stage0_ms_median": 36.0668,
+      "boundary_ms_median": 0,
+      "stage1_ms_median": 0,
+      "lm_head_ms_median": 2.5658,
+      "decode_ms_per_tok_median": 38.694,
+      "decode_tok_s": 25.844,
+      "pass": true,
+      "vs_solo_b70": 1.0
+    },
+    {
+      "label": "47/1 + AMD lm",
+      "layout": "B70[0,47)+AMD[47,48)+lm",
+      "amd_weights_mib": 628.33,
+      "prefill_ms": 66.341,
+      "prefill_stage0_ms": 60.784,
+      "prefill_boundary_ms": 0.721,
+      "prefill_stage1_ms": 2.457,
+      "stage0_ms_median": 35.3689,
+      "boundary_ms_median": 0.1336,
+      "stage1_ms_median": 1.004,
+      "lm_head_ms_median": 1.9638,
+      "decode_ms_per_tok_median": 38.6006,
+      "decode_tok_s": 25.906,
+      "pass": true,
+      "vs_solo_b70": 1.0024
+    },
+    {
+      "label": "46/2 + AMD lm",
+      "layout": "B70[0,46)+AMD[46,48)+lm",
+      "amd_weights_mib": 1013.23,
+      "prefill_ms": 71.47,
+      "prefill_stage0_ms": 58.964,
+      "prefill_boundary_ms": 3.116,
+      "prefill_stage1_ms": 7.053,
+      "stage0_ms_median": 34.5806,
+      "boundary_ms_median": 0.1312,
+      "stage1_ms_median": 1.5374,
+      "lm_head_ms_median": 1.9864,
+      "decode_ms_per_tok_median": 38.2556,
+      "decode_tok_s": 26.14,
+      "pass": true,
+      "vs_solo_b70": 1.0115
+    },
+    {
+      "label": "45/3 + AMD lm",
+      "layout": "B70[0,45)+AMD[45,48)+lm",
+      "amd_weights_mib": 1398.13,
+      "prefill_ms": 69.412,
+      "prefill_stage0_ms": 57.499,
+      "prefill_boundary_ms": 2.703,
+      "prefill_stage1_ms": 6.997,
+      "stage0_ms_median": 33.829,
+      "boundary_ms_median": 0.1262,
+      "stage1_ms_median": 1.9539,
+      "lm_head_ms_median": 1.1112,
+      "decode_ms_per_tok_median": 37.3486,
+      "decode_tok_s": 26.775,
+      "pass": true,
+      "vs_solo_b70": 1.036
+    },
+    {
+      "label": "AMD[0,2)+B70[2,48)+lm",
+      "layout": "AMD[0,2)+B70[2,48)+lm",
+      "amd_weights_mib": 769.8,
+      "prefill_ms": 71.479,
+      "prefill_stage0_ms": 5.912,
+      "prefill_boundary_ms": 1.247,
+      "prefill_stage1_ms": 58.797,
+      "stage0_ms_median": 1.561,
+      "boundary_ms_median": 0.2537,
+      "stage1_ms_median": 34.5178,
+      "lm_head_ms_median": 2.5893,
+      "decode_ms_per_tok_median": 39.0457,
+      "decode_tok_s": 25.611,
+      "pass": true,
+      "vs_solo_b70": 0.991
+    },
+    {
+      "label": "AMD[0,3)+B70[3,48)+lm",
+      "layout": "AMD[0,3)+B70[3,48)+lm",
+      "amd_weights_mib": 1154.7,
+      "prefill_ms": 71.239,
+      "prefill_stage0_ms": 7.287,
+      "prefill_boundary_ms": 0.99,
+      "prefill_stage1_ms": 57.54,
+      "stage0_ms_median": 2.0103,
+      "boundary_ms_median": 0.2209,
+      "stage1_ms_median": 33.7633,
+      "lm_head_ms_median": 2.5571,
+      "decode_ms_per_tok_median": 38.6952,
+      "decode_tok_s": 25.843,
+      "pass": true,
+      "vs_solo_b70": 1.0
+    }
+  ],
+  "marginal_rates_qwen3_30b_a3b": {
+    "b70_ms_per_layer": 0.7459,
+    "amd_tail_ms_per_layer": 0.4749,
+    "amd_head_ms_per_layer": 0.4493,
+    "b70_fixed_ms": 0.262,
+    "amd_fixed_s1_ms": 0.5291,
+    "amd_lm_head_ms_median": 1.9751,
+    "boundary_ms_median": 0.1312
+  },
+  "analytical_projection_qwen3_30b_a3b_idle_rx9060xt": [
+    {
+      "split": "40/8",
+      "b70_layers": 40,
+      "amd_layers": 8,
+      "amd_weights_gib": 3.24,
+      "fits_rx9060xt_15_92gib_idle": true,
+      "fits_single_13_53gib_arena": true,
+      "est_stage0_b70_ms": 30.1,
+      "est_boundary_ms": 0.131,
+      "est_stage1_amd_ms": 4.33,
+      "est_amd_lm_head_ms": 1.98,
+      "est_serial_decode_ms": 36.53,
+      "est_serial_tok_s": 27.37,
+      "est_serial_vs_solo_b70": 1.059,
+      "est_theoretical_max_batch_pp_ms": 30.1,
+      "measured_live": false,
+      "skip_reason": "Active llama-server PID 11556 occupies ~14.38 GiB of 15.92 GiB dedicated VRAM on RX 9060 XT (only ~1.54 GiB free initially)."
+    },
+    {
+      "split": "32/16",
+      "b70_layers": 32,
+      "amd_layers": 16,
+      "amd_weights_gib": 6.25,
+      "fits_rx9060xt_15_92gib_idle": true,
+      "fits_single_13_53gib_arena": true,
+      "est_stage0_b70_ms": 24.13,
+      "est_boundary_ms": 0.131,
+      "est_stage1_amd_ms": 8.13,
+      "est_amd_lm_head_ms": 1.98,
+      "est_serial_decode_ms": 34.37,
+      "est_serial_tok_s": 29.1,
+      "est_serial_vs_solo_b70": 1.126,
+      "est_theoretical_max_batch_pp_ms": 24.13,
+      "measured_live": false,
+      "skip_reason": "Active llama-server PID 11556 occupies ~14.38 GiB of 15.92 GiB dedicated VRAM on RX 9060 XT (only ~1.54 GiB free initially)."
+    },
+    {
+      "split": "24/24",
+      "b70_layers": 24,
+      "amd_layers": 24,
+      "amd_weights_gib": 9.26,
+      "fits_rx9060xt_15_92gib_idle": true,
+      "fits_single_13_53gib_arena": true,
+      "est_stage0_b70_ms": 18.16,
+      "est_boundary_ms": 0.131,
+      "est_stage1_amd_ms": 11.93,
+      "est_amd_lm_head_ms": 1.98,
+      "est_serial_decode_ms": 32.2,
+      "est_serial_tok_s": 31.06,
+      "est_serial_vs_solo_b70": 1.202,
+      "est_theoretical_max_batch_pp_ms": 18.16,
+      "measured_live": false,
+      "skip_reason": "Active llama-server PID 11556 occupies ~14.38 GiB of 15.92 GiB dedicated VRAM on RX 9060 XT (only ~1.54 GiB free initially)."
+    },
+    {
+      "split": "16/32",
+      "b70_layers": 16,
+      "amd_layers": 32,
+      "amd_weights_gib": 12.27,
+      "fits_rx9060xt_15_92gib_idle": true,
+      "fits_single_13_53gib_arena": true,
+      "est_stage0_b70_ms": 12.2,
+      "est_boundary_ms": 0.131,
+      "est_stage1_amd_ms": 15.73,
+      "est_amd_lm_head_ms": 1.98,
+      "est_serial_decode_ms": 30.03,
+      "est_serial_tok_s": 33.3,
+      "est_serial_vs_solo_b70": 1.288,
+      "est_theoretical_max_batch_pp_ms": 17.7,
+      "measured_live": false,
+      "skip_reason": "Active llama-server PID 11556 occupies ~14.38 GiB of 15.92 GiB dedicated VRAM on RX 9060 XT (only ~1.54 GiB free initially)."
+    },
+    {
+      "split": "12/36",
+      "b70_layers": 12,
+      "amd_layers": 36,
+      "amd_weights_gib": 13.77,
+      "fits_rx9060xt_15_92gib_idle": true,
+      "fits_single_13_53gib_arena": false,
+      "est_stage0_b70_ms": 9.21,
+      "est_boundary_ms": 0.131,
+      "est_stage1_amd_ms": 17.63,
+      "est_amd_lm_head_ms": 1.98,
+      "est_serial_decode_ms": 28.95,
+      "est_serial_tok_s": 34.55,
+      "est_serial_vs_solo_b70": 1.337,
+      "est_theoretical_max_batch_pp_ms": 19.6,
+      "measured_live": false,
+      "skip_reason": "Active llama-server PID 11556 occupies ~14.38 GiB of 15.92 GiB dedicated VRAM on RX 9060 XT (only ~1.54 GiB free initially)."
+    },
+    {
+      "split": "8/40",
+      "b70_layers": 8,
+      "amd_layers": 40,
+      "amd_weights_gib": 15.27,
+      "fits_rx9060xt_15_92gib_idle": true,
+      "fits_single_13_53gib_arena": false,
+      "est_stage0_b70_ms": 6.23,
+      "est_boundary_ms": 0.131,
+      "est_stage1_amd_ms": 19.53,
+      "est_amd_lm_head_ms": 1.98,
+      "est_serial_decode_ms": 27.86,
+      "est_serial_tok_s": 35.89,
+      "est_serial_vs_solo_b70": 1.389,
+      "est_theoretical_max_batch_pp_ms": 21.5,
+      "measured_live": false,
+      "skip_reason": "Active llama-server PID 11556 occupies ~14.38 GiB of 15.92 GiB dedicated VRAM on RX 9060 XT (only ~1.54 GiB free initially)."
+    }
+  ],
+  "split_sweep_qwen3_8b": [
+    {
+      "label": "36/0 (solo B70)",
+      "layout": "B70[0,36)+lm",
+      "amd_weights_mib": 0.0,
+      "prefill_ms": 99.934,
+      "prefill_stage0_ms": 93.751,
+      "prefill_stage1_ms": 0,
+      "stage0_ms_median": 22.4045,
+      "boundary_ms_median": 0,
+      "stage1_ms_median": 0,
+      "lm_head_ms_median": 5.2802,
+      "decode_ms_per_tok_median": 27.6245,
+      "decode_tok_s": 36.2,
+      "pass": true,
+      "vs_solo_b70": 1.0
+    },
+    {
+      "label": "35/1 + AMD lm",
+      "layout": "B70[0,35)+AMD[35,36)+lm",
+      "amd_weights_mib": 603.79,
+      "prefill_ms": 105.498,
+      "prefill_stage0_ms": 91.507,
+      "prefill_stage1_ms": 8.053,
+      "stage0_ms_median": 22.0205,
+      "boundary_ms_median": 0.114,
+      "stage1_ms_median": 1.6553,
+      "lm_head_ms_median": 2.0229,
+      "decode_ms_per_tok_median": 26.3612,
+      "decode_tok_s": 37.935,
+      "pass": true,
+      "vs_solo_b70": 1.0479
+    },
+    {
+      "label": "34/2 + AMD lm",
+      "layout": "B70[0,34)+AMD[34,36)+lm",
+      "amd_weights_mib": 707.33,
+      "prefill_ms": 103.55,
+      "prefill_stage0_ms": 88.076,
+      "prefill_stage1_ms": 9.532,
+      "stage0_ms_median": 21.2234,
+      "boundary_ms_median": 0.1433,
+      "stage1_ms_median": 2.2338,
+      "lm_head_ms_median": 1.9438,
+      "decode_ms_per_tok_median": 26.0588,
+      "decode_tok_s": 38.375,
+      "pass": true,
+      "vs_solo_b70": 1.0601
+    },
+    {
+      "label": "32/4 + AMD lm",
+      "layout": "B70[0,32)+AMD[32,36)+lm",
+      "amd_weights_mib": 914.39,
+      "prefill_ms": 104.497,
+      "prefill_stage0_ms": 81.452,
+      "prefill_stage1_ms": 16.468,
+      "stage0_ms_median": 19.7803,
+      "boundary_ms_median": 0.1397,
+      "stage1_ms_median": 3.2588,
+      "lm_head_ms_median": 1.9367,
+      "decode_ms_per_tok_median": 25.333,
+      "decode_tok_s": 39.474,
+      "pass": true,
+      "vs_solo_b70": 1.0905
+    },
+    {
+      "label": "30/6 + AMD lm",
+      "layout": "B70[0,30)+AMD[30,36)+lm",
+      "amd_weights_mib": 1121.45,
+      "prefill_ms": 101.349,
+      "prefill_stage0_ms": 75.127,
+      "prefill_stage1_ms": 20.201,
+      "stage0_ms_median": 18.2442,
+      "boundary_ms_median": 0.0975,
+      "stage1_ms_median": 4.6791,
+      "lm_head_ms_median": 1.9191,
+      "decode_ms_per_tok_median": 25.0721,
+      "decode_tok_s": 39.885,
+      "pass": true,
+      "vs_solo_b70": 1.1018
+    },
+    {
+      "label": "28/8 + AMD lm",
+      "layout": "B70[0,28)+AMD[28,36)+lm",
+      "amd_weights_mib": 1328.52,
+      "prefill_ms": 101.15,
+      "prefill_stage0_ms": 70.85,
+      "prefill_stage1_ms": 24.192,
+      "stage0_ms_median": 17.143,
+      "boundary_ms_median": 0.1129,
+      "stage1_ms_median": 5.6543,
+      "lm_head_ms_median": 1.893,
+      "decode_ms_per_tok_median": 25.097,
+      "decode_tok_s": 39.845,
+      "pass": true,
+      "vs_solo_b70": 1.1007
+    },
+    {
+      "label": "AMD[0,8)+B70[8,36)+lm",
+      "layout": "AMD[0,8)+B70[8,36)+lm",
+      "amd_weights_mib": 841.66,
+      "prefill_ms": 104.907,
+      "prefill_stage0_ms": 23.555,
+      "prefill_stage1_ms": 72.113,
+      "stage0_ms_median": 5.7827,
+      "boundary_ms_median": 0.347,
+      "stage1_ms_median": 17.4833,
+      "lm_head_ms_median": 5.3194,
+      "decode_ms_per_tok_median": 28.9408,
+      "decode_tok_s": 34.553,
+      "pass": true,
+      "vs_solo_b70": 0.9545
+    },
+    {
+      "label": "AMD[0,10)+B70[10,36)+lm",
+      "layout": "AMD[0,10)+B70[10,36)+lm",
+      "amd_weights_mib": 1048.73,
+      "prefill_ms": 105.697,
+      "prefill_stage0_ms": 28.378,
+      "prefill_stage1_ms": 66.993,
+      "stage0_ms_median": 6.6136,
+      "boundary_ms_median": 0.293,
+      "stage1_ms_median": 15.9746,
+      "lm_head_ms_median": 5.2157,
+      "decode_ms_per_tok_median": 28.464,
+      "decode_tok_s": 35.132,
+      "pass": true,
+      "vs_solo_b70": 0.9705
+    }
+  ],
+  "marginal_rates_qwen3_8b": {
+    "b70_ms_per_layer": 0.6577,
+    "amd_tail_ms_per_layer": 0.5713,
+    "amd_head_ms_per_layer": 0.4154
+  },
+  "b70_solo_prefill_qwen3_30b_a3b": {
+    "M=5": {
+      "prefill_ms": 65.538,
+      "stage0_ms": 62.453,
+      "ms_per_layer": 1.301,
+      "decode_ms_median": 38.694
+    },
+    "M=16": {
+      "prefill_ms": 137.298,
+      "stage0_ms": 134.282,
+      "ms_per_layer": 2.798,
+      "decode_ms_median": 39.4268
+    },
+    "M=32": {
+      "prefill_ms": 242.704,
+      "stage0_ms": 239.418,
+      "ms_per_layer": 4.988,
+      "decode_ms_median": 40.3379
+    },
+    "M=64": {
+      "prefill_ms": 451.948,
+      "stage0_ms": 448.958,
+      "ms_per_layer": 9.353,
+      "decode_ms_median": 42.2807
+    }
+  },
+  "moe_prefill_interleaved_n3": [
+    {
+      "config": "47_1",
+      "layout": "47/1 B70[0,47)+AMD[47,48)+lm",
+      "prompt_tokens": 5,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 5.174,
+      "amd_prefill_base_range_ms": [
+        4.997,
+        5.509
+      ],
+      "amd_prefill_opt_ms_median": 5.89,
+      "amd_prefill_opt_range_ms": [
+        5.51,
+        138.499
+      ],
+      "amd_prefill_speedup": 0.878,
+      "total_prefill_base_ms_median": 72.001,
+      "total_prefill_opt_ms_median": 73.474,
+      "decode_base_ms_median": 38.4862,
+      "decode_opt_ms_median": 38.4311
+    },
+    {
+      "config": "47_1",
+      "layout": "47/1 B70[0,47)+AMD[47,48)+lm",
+      "prompt_tokens": 16,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 8.406,
+      "amd_prefill_base_range_ms": [
+        8.25,
+        8.9
+      ],
+      "amd_prefill_opt_ms_median": 6.485,
+      "amd_prefill_opt_range_ms": [
+        5.599,
+        6.713
+      ],
+      "amd_prefill_speedup": 1.296,
+      "total_prefill_base_ms_median": 145.016,
+      "total_prefill_opt_ms_median": 143.513,
+      "decode_base_ms_median": 39.1815,
+      "decode_opt_ms_median": 39.26
+    },
+    {
+      "config": "47_1",
+      "layout": "47/1 B70[0,47)+AMD[47,48)+lm",
+      "prompt_tokens": 32,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 11.569,
+      "amd_prefill_base_range_ms": [
+        10.613,
+        12.181
+      ],
+      "amd_prefill_opt_ms_median": 8.341,
+      "amd_prefill_opt_range_ms": [
+        5.977,
+        8.521
+      ],
+      "amd_prefill_speedup": 1.387,
+      "total_prefill_base_ms_median": 250.727,
+      "total_prefill_opt_ms_median": 247.842,
+      "decode_base_ms_median": 40.1676,
+      "decode_opt_ms_median": 40.2576
+    },
+    {
+      "config": "47_1",
+      "layout": "47/1 B70[0,47)+AMD[47,48)+lm",
+      "prompt_tokens": 64,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 13.389,
+      "amd_prefill_base_range_ms": [
+        12.846,
+        14.997
+      ],
+      "amd_prefill_opt_ms_median": 8.412,
+      "amd_prefill_opt_range_ms": [
+        8.266,
+        8.637
+      ],
+      "amd_prefill_speedup": 1.592,
+      "total_prefill_base_ms_median": 458.857,
+      "total_prefill_opt_ms_median": 453.938,
+      "decode_base_ms_median": 42.1346,
+      "decode_opt_ms_median": 42.398
+    },
+    {
+      "config": "46_2",
+      "layout": "46/2 B70[0,46)+AMD[46,48)+lm",
+      "prompt_tokens": 5,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 7.471,
+      "amd_prefill_base_range_ms": [
+        7.221,
+        7.606
+      ],
+      "amd_prefill_opt_ms_median": 7.619,
+      "amd_prefill_opt_range_ms": [
+        7.551,
+        7.83
+      ],
+      "amd_prefill_speedup": 0.981,
+      "total_prefill_base_ms_median": 72.677,
+      "total_prefill_opt_ms_median": 72.954,
+      "decode_base_ms_median": 38.0896,
+      "decode_opt_ms_median": 37.9459
+    },
+    {
+      "config": "46_2",
+      "layout": "46/2 B70[0,46)+AMD[46,48)+lm",
+      "prompt_tokens": 16,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 11.183,
+      "amd_prefill_base_range_ms": [
+        10.817,
+        11.742
+      ],
+      "amd_prefill_opt_ms_median": 7.45,
+      "amd_prefill_opt_range_ms": [
+        7.408,
+        9.585
+      ],
+      "amd_prefill_speedup": 1.501,
+      "total_prefill_base_ms_median": 144.476,
+      "total_prefill_opt_ms_median": 141.324,
+      "decode_base_ms_median": 38.9158,
+      "decode_opt_ms_median": 39.095
+    },
+    {
+      "config": "46_2",
+      "layout": "46/2 B70[0,46)+AMD[46,48)+lm",
+      "prompt_tokens": 32,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 15.798,
+      "amd_prefill_base_range_ms": [
+        15.302,
+        16.25
+      ],
+      "amd_prefill_opt_ms_median": 9.49,
+      "amd_prefill_opt_range_ms": [
+        9.428,
+        11.596
+      ],
+      "amd_prefill_speedup": 1.665,
+      "total_prefill_base_ms_median": 249.118,
+      "total_prefill_opt_ms_median": 243.048,
+      "decode_base_ms_median": 40.5974,
+      "decode_opt_ms_median": 39.9659
+    },
+    {
+      "config": "46_2",
+      "layout": "46/2 B70[0,46)+AMD[46,48)+lm",
+      "prompt_tokens": 64,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 20.651,
+      "amd_prefill_base_range_ms": [
+        20.322,
+        21.174
+      ],
+      "amd_prefill_opt_ms_median": 12.284,
+      "amd_prefill_opt_range_ms": [
+        11.911,
+        14.624
+      ],
+      "amd_prefill_speedup": 1.681,
+      "total_prefill_base_ms_median": 455.416,
+      "total_prefill_opt_ms_median": 446.449,
+      "decode_base_ms_median": 41.9515,
+      "decode_opt_ms_median": 41.7359
+    },
+    {
+      "config": "amd2_46",
+      "layout": "AMD[0,2)+B70[2,48)+lm",
+      "prompt_tokens": 5,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 5.927,
+      "amd_prefill_base_range_ms": [
+        5.746,
+        6.632
+      ],
+      "amd_prefill_opt_ms_median": 6.245,
+      "amd_prefill_opt_range_ms": [
+        5.989,
+        6.249
+      ],
+      "amd_prefill_speedup": 0.949,
+      "total_prefill_base_ms_median": 72.037,
+      "total_prefill_opt_ms_median": 72.119,
+      "decode_base_ms_median": 39.1026,
+      "decode_opt_ms_median": 39.1212
+    },
+    {
+      "config": "amd2_46",
+      "layout": "AMD[0,2)+B70[2,48)+lm",
+      "prompt_tokens": 16,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 8.891,
+      "amd_prefill_base_range_ms": [
+        8.578,
+        12.126
+      ],
+      "amd_prefill_opt_ms_median": 6.991,
+      "amd_prefill_opt_range_ms": [
+        6.669,
+        7.5
+      ],
+      "amd_prefill_speedup": 1.272,
+      "total_prefill_base_ms_median": 144.332,
+      "total_prefill_opt_ms_median": 143.018,
+      "decode_base_ms_median": 39.896,
+      "decode_opt_ms_median": 39.9921
+    },
+    {
+      "config": "amd2_46",
+      "layout": "AMD[0,2)+B70[2,48)+lm",
+      "prompt_tokens": 32,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 12.966,
+      "amd_prefill_base_range_ms": [
+        12.371,
+        15.43
+      ],
+      "amd_prefill_opt_ms_median": 10.462,
+      "amd_prefill_opt_range_ms": [
+        8.597,
+        10.838
+      ],
+      "amd_prefill_speedup": 1.239,
+      "total_prefill_base_ms_median": 248.233,
+      "total_prefill_opt_ms_median": 246.497,
+      "decode_base_ms_median": 40.9316,
+      "decode_opt_ms_median": 40.8683
+    },
+    {
+      "config": "amd2_46",
+      "layout": "AMD[0,2)+B70[2,48)+lm",
+      "prompt_tokens": 64,
+      "reps": 3,
+      "amd_prefill_base_ms_median": 20.831,
+      "amd_prefill_base_range_ms": [
+        20.703,
+        23.528
+      ],
+      "amd_prefill_opt_ms_median": 11.821,
+      "amd_prefill_opt_range_ms": [
+        11.492,
+        12.341
+      ],
+      "amd_prefill_speedup": 1.762,
+      "total_prefill_base_ms_median": 458.23,
+      "total_prefill_opt_ms_median": 450.329,
+      "decode_base_ms_median": 43.0434,
+      "decode_opt_ms_median": 43.0815
+    }
+  ],
+  "kernel_profiling_gfx1200": {
+    "source": "CL_QUEUE_PROFILING_ENABLE scratch profiling DLLs (base vs Step C final), 2 layers on AMD gfx1200",
+    "expert_reuse_46_2": {
+      "M=5": {
+        "P": 40,
+        "L46_uniq_E": 26,
+        "L46_avg_reuse": 1.54,
+        "L46_max_cnt": 4,
+        "L47_uniq_E": 27,
+        "L47_avg_reuse": 1.48,
+        "L47_max_cnt": 3
+      },
+      "M=16": {
+        "P": 128,
+        "L46_uniq_E": 40,
+        "L46_avg_reuse": 3.2,
+        "L46_max_cnt": 15,
+        "L47_uniq_E": 40,
+        "L47_avg_reuse": 3.2,
+        "L47_max_cnt": 9
+      },
+      "M=32": {
+        "P": 256,
+        "L46_uniq_E": 43,
+        "L46_avg_reuse": 5.95,
+        "L46_max_cnt": 31,
+        "L47_uniq_E": 41,
+        "L47_avg_reuse": 6.24,
+        "L47_max_cnt": 18
+      },
+      "M=64": {
+        "P": 512,
+        "L46_uniq_E": 52,
+        "L46_avg_reuse": 9.85,
+        "L46_max_cnt": 61,
+        "L47_uniq_E": 49,
+        "L47_avg_reuse": 10.45,
+        "L47_max_cnt": 41
+      }
+    },
+    "gpu_tracked_us_46_2": {
+      "M=64": {
+        "base": {
+          "qkv": 4041.3,
+          "wo": 2430.4,
+          "gqa": 501.2,
+          "rlog": 104.2,
+          "grp": 0.0,
+          "gu_swiglu": 7015.9,
+          "down": 4182.3,
+          "red": 0.0,
+          "total": 18275.3
+        },
+        "stepA": {
+          "qkv": 3904.2,
+          "wo": 2309.3,
+          "gqa": 511.0,
+          "rlog": 108.1,
+          "grp": 1.2,
+          "gu_swiglu": 3663.6,
+          "down": 4320.8,
+          "red": 24.0,
+          "total": 14842.3
+        },
+        "stepB": {
+          "qkv": 1720.2,
+          "wo": 1001.7,
+          "gqa": 504.8,
+          "rlog": 106.9,
+          "grp": 1.2,
+          "gu_swiglu": 3039.0,
+          "down": 2391.8,
+          "red": 23.8,
+          "total": 8789.4
+        },
+        "stepC": {
+          "qkv": 1526.8,
+          "wo": 756.4,
+          "gqa": 526.4,
+          "rlog": 121.2,
+          "grp": 1.2,
+          "gu_swiglu": 2652.7,
+          "down": 2613.6,
+          "red": 24.2,
+          "total": 8222.5
+        }
+      },
+      "M=32": {
+        "base": {
+          "qkv": 2811.9,
+          "wo": 1866.5,
+          "gqa": 263.3,
+          "rlog": 60.0,
+          "grp": 0.0,
+          "gu_swiglu": 6165.6,
+          "down": 2441.0,
+          "red": 0.0,
+          "total": 13608.4
+        },
+        "stepC": {
+          "qkv": 1276.8,
+          "wo": 623.7,
+          "gqa": 253.4,
+          "rlog": 63.4,
+          "grp": 13.2,
+          "gu_swiglu": 2195.9,
+          "down": 2179.6,
+          "red": 14.9,
+          "total": 6620.7
+        }
+      }
+    },
+    "gpu_tracked_us_amd2_46": {
+      "M=32": {
+        "base": 10508.8,
+        "stepC": 4917.3,
+        "speedup": 2.137
+      },
+      "M=64": {
+        "base": 20082.5,
+        "stepC": 10902.0,
+        "speedup": 1.842
+      }
+    }
+  },
+  "kernel_workgroup_audit_gfx1200": [
+    {
+      "kernel": "ikc_real_moe_gu_swiglu_q4_k",
+      "max_wg": 256,
+      "local_bytes": 1024,
+      "private_bytes": 0
+    },
+    {
+      "kernel": "ikc_real_moe_down_all_q6_k",
+      "max_wg": 256,
+      "local_bytes": 1024,
+      "private_bytes": 0
+    },
+    {
+      "kernel": "ikc_real_moe_group_experts",
+      "max_wg": 256,
+      "local_bytes": 2048,
+      "private_bytes": 0
+    },
+    {
+      "kernel": "ikc_real_moe_gu_swiglu_q4_k_batched",
+      "max_wg": 256,
+      "local_bytes": 8320,
+      "private_bytes": 0
+    },
+    {
+      "kernel": "ikc_real_moe_down_q4_k_batched",
+      "max_wg": 256,
+      "local_bytes": 4224,
+      "private_bytes": 0
+    },
+    {
+      "kernel": "ikc_real_moe_down_q6_k_batched",
+      "max_wg": 256,
+      "local_bytes": 8320,
+      "private_bytes": 0
+    },
+    {
+      "kernel": "ikc_real_moe_down_ordered_reduce",
+      "max_wg": 256,
+      "local_bytes": 0,
+      "private_bytes": 0
+    },
+    {
+      "kernel": "ikc_real_gemm_q4_k_m8",
+      "max_wg": 256,
+      "local_bytes": 4096,
+      "private_bytes": 0
+    },
+    {
+      "kernel": "ikc_real_gemm_q6_k_m8",
+      "max_wg": 256,
+      "local_bytes": 8192,
+      "private_bytes": 0
+    }
+  ],
+  "parity_vs_single_stage_b70": [
+    {
+      "label": "Qwen3-30B-A3B 47/1 M=5 s=24",
+      "matched_tokens": 24,
+      "total_tokens": 24,
+      "exact_token_match": true,
+      "rel_L2": 1.25819773e-06,
+      "max_abs": 1.525878906e-05,
+      "max_rel_L2": 5.595612775e-06,
+      "lm_head_host_matches": 24,
+      "lm_head_host_total": 24,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    {
+      "label": "Qwen3-30B-A3B 46/2 M=5 s=24",
+      "matched_tokens": 24,
+      "total_tokens": 24,
+      "exact_token_match": true,
+      "rel_L2": 1.466270924e-05,
+      "max_abs": 0.0001831054688,
+      "max_rel_L2": 4.158875215e-05,
+      "lm_head_host_matches": 24,
+      "lm_head_host_total": 24,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    {
+      "label": "Qwen3-30B-A3B 46/2 M=5 s=32",
+      "matched_tokens": 32,
+      "total_tokens": 32,
+      "exact_token_match": true,
+      "rel_L2": 1.466270924e-05,
+      "max_abs": 0.0001831054688,
+      "max_rel_L2": 4.158875215e-05,
+      "lm_head_host_matches": 32,
+      "lm_head_host_total": 32,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    {
+      "label": "Qwen3-30B-A3B 46/2 M=32 s=32",
+      "matched_tokens": 32,
+      "total_tokens": 32,
+      "exact_token_match": true,
+      "rel_L2": 7.303700494e-06,
+      "max_abs": 0.0002288818359,
+      "max_rel_L2": 4.060457642e-05,
+      "lm_head_host_matches": 32,
+      "lm_head_host_total": 32,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    {
+      "label": "Qwen3-30B-A3B 46/2 M=64 s=32",
+      "matched_tokens": 32,
+      "total_tokens": 32,
+      "exact_token_match": true,
+      "rel_L2": 8.111443389e-05,
+      "max_abs": 0.00117957592,
+      "max_rel_L2": 0.0002134545789,
+      "lm_head_host_matches": 32,
+      "lm_head_host_total": 32,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    {
+      "label": "Qwen3-30B-A3B AMD[0,2) M=5 s=24",
+      "matched_tokens": 4,
+      "total_tokens": 24,
+      "exact_token_match": false,
+      "rel_L2": 0.0005036338989,
+      "max_abs": 0.01208019257,
+      "max_rel_L2": 1.154458876,
+      "lm_head_host_matches": 24,
+      "lm_head_host_total": 24,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": false
+    },
+    {
+      "label": "Qwen3-8B 34/2 M=5 s=24",
+      "matched_tokens": 24,
+      "total_tokens": 24,
+      "exact_token_match": true,
+      "rel_L2": 8.409426832e-06,
+      "max_abs": 0.0002708435059,
+      "max_rel_L2": 2.80570404e-05,
+      "lm_head_host_matches": 24,
+      "lm_head_host_total": 24,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    {
+      "label": "Qwen3-8B 30/6 M=5 s=24",
+      "matched_tokens": 24,
+      "total_tokens": 24,
+      "exact_token_match": true,
+      "rel_L2": 2.427831663e-05,
+      "max_abs": 0.0009155273438,
+      "max_rel_L2": 0.0002279423394,
+      "lm_head_host_matches": 24,
+      "lm_head_host_total": 24,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    {
+      "label": "qwen2.5-0.5b 20/4 M=5 s=24",
+      "matched_tokens": 24,
+      "total_tokens": 24,
+      "exact_token_match": true,
+      "rel_L2": 5.579442088e-07,
+      "max_abs": 2.670288086e-05,
+      "max_rel_L2": 0.0002861035035,
+      "lm_head_host_matches": 24,
+      "lm_head_host_total": 24,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    }
+  ],
+  "builds": {
+    "win11_msvc": "cl /O2 /fp:precise /LD /std:c11 /W3 exit 0 (0 new warnings; 3 pre-existing C4244)",
+    "wsl_gcc": "gcc -std=c99 -O2 -Wall -Wextra -Werror -ffp-contract=off -fPIC -shared exit 0 (0 warnings/errors)"
+  },
+  "modified_repo_files": [
+    "arcane/plugins/hybrid/ikc_opencl_plugin.c",
+    "results/hybrid-win11-wave-g-split-and-moe-prefill.json",
+    "results/hybrid-win11-wave-g-split-and-moe-prefill.md"
+  ],
+  "notes": [
+    "ikc_real_moe_down_q4_k_batched compiled cleanly (build=0, private=0) but was not executed live because Qwen3-30B-A3B uses Q6_K for ffn_down_exps.",
+    "Qwen3-8B 30/6 M=5 AMD prefill improved 20.20 -> 14.94 ms (1.35x) via ikc_real_gemm_q4_k_m8 / ikc_real_gemm_q6_k_m8 with 24/24 exact token match (rel_L2=2.428e-5).",
+    "AMD[0,2)+B70[2,48)+lm M=5 flips a near-tied logit after ' Paris.' across Step C (4/24, rel_L2=5.036e-4, lm_head_host=24/24), matching baseline F2 behavior (4/24, rel_L2=4.946e-4). Step A alone matched 24/24 (rel_L2=4.893e-4)."
+  ],
+  "hygiene": {
+    "pii_check": "CLEAN",
+    "llama_server_running": true,
+    "llama_server_pid": 11556,
+    "orphans": 0,
+    "c_drive_free_gib": 21.16,
+    "final_amd_dedicated_used_mib": 14710.55,
+    "final_amd_shared_used_mib": 1110.27,
+    "final_amd_dedicated_free_mib": 1593.45
+  }
+}

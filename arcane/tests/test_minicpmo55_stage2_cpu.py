@@ -61,6 +61,12 @@ CHECK = r"""
 # ---- A1: the real check from the constructor ---------------------------------------------------------------------
 SHAPE = CHECK + r"""
 struct TensorInfo { uint32_t n_dims; uint64_t ne[4]; };
+inline bool q35_match_dims(const TensorInfo& t, uint32_t want) noexcept {
+    if (t.n_dims < want || t.n_dims > 4) return false;
+    for (uint32_t d = want; d < t.n_dims; ++d)
+        if (t.ne[d] != 1) return false;
+    return true;
+}
 struct { int n_embd = 1024, vocab_size = 151748; } cfg;
 void check(const TensorInfo* out_w_ti) {
 @CHECK@
@@ -72,13 +78,16 @@ std::string error(TensorInfo t) {
 int main() {
     check(nullptr);   // tied head: token_embd.weight is used instead
     CHECK(error({2, {1024, 151748, 1, 1}}).empty());
+    CHECK(error({3, {1024, 151748, 1, 1}}).empty());                  // trailing singleton allowed (Ajax-9B)
+    CHECK(error({4, {1024, 151748, 1, 1}}).empty());                  // trailing singletons allowed (Ajax-9B)
     const auto swapped = error({2, {151748, 1024, 1, 1}});
     for (const char* part : {"output.weight", "n_dims=2", "ne=[151748, 1024]", "n_embd=1024", "vocab_size=151748"})
         CHECK(swapped.find(part) != swapped.npos);
     CHECK(!error({2, {1024, 151936, 1, 1}}).empty());                 // padded vocabulary
     CHECK(!error({2, {1024, 151747, 1, 1}}).empty());                 // short vocabulary: an out-of-bounds read
     CHECK(!error({2, {2048, 151748, 1, 1}}).empty());
-    CHECK(!error({3, {1024, 151748, 1, 1}}).empty());
+    CHECK(!error({3, {1024, 151748, 2, 1}}).empty());                 // non-singleton trailing dim rejected
+    CHECK(!error({4, {1024, 151748, 1, 2}}).empty());                 // non-singleton trailing dim rejected
     CHECK(!error({1, {1024, 1, 1, 1}}).empty());
     CHECK(!error({2, {1024 + (uint64_t{1} << 32), 151748, 1, 1}}).empty());   // no truncation to int
 }
@@ -466,6 +475,7 @@ struct Graph {
     template <class... A> bool can_reuse_xmx_split(A&&...) const { return false; }
     template <class... A> void launch_dense_gemm(sycl::queue& q, A&&...) { q.work(); }
     template <class... A> void launch_prism_gemm(sycl::queue& q, RankState&, A&&...) { q.work(); }
+    template <class... A> void add_lora(A&&...) const noexcept {}
 @GDN@
 @ROUTED@
     std::vector<int32_t> trunk(int M, bool dc_gdn) {

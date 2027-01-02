@@ -1,0 +1,257 @@
+{
+  "phase": "Hybrid 4c",
+  "dispatch_id": "ctTY3JkvvjECgRfk",
+  "host": "steve-TURIND8-2L2T",
+  "gpu": "Intel(R) Arc(TM) Pro B70 Graphics (32530182144 B OpenCL 3.0 NEO, 34242297856 B Level-Zero, pci_bdf=0000:03:00.0)",
+  "secondary_gpu_staged": "NVIDIA TITAN RTX (24 GiB, 0000:e1:00.0, nvidia-dkms-580 580.196.11 staged in initrd for next reboot; no reboot performed)",
+  "base_commit": "c16aec877fd3df1d2e94e71b94bbfcbc3b09928b",
+  "qual_target_commit": "1537421400",
+  "models_stamp": "opus=paused kimi=phase4c astra=phase4c carbon=phase4c",
+  "models_used": {
+    "opus": "paused",
+    "kimi": "phase4c",
+    "astra": "phase4c",
+    "carbon": "phase4c"
+  },
+  "scope": "Phase 4C: (4C-1) tools/arcane_p2p_bridge.py Phase 2 (arcane-cap-v1, 2-lane arcane-ctrl + arcane-bin 32B CRC32C header, prefix-sticky HRW router + zero-retry-after-first-token latch, honest relay/privacy warnings + --accept-tier2-privacy-warning, 78 loopback tests) hardened through dual v1-v12 audits; (4C-2) zero-compile live 1x B70 qualification of commit 1537421400; (4C-3) Q2_0=42 full-tensor HF scan and live 1x B70 lossless mtp=2 runs of Agent-Venus-35BA3B and Agnes-3.1-Flash with temp GGUF deletion.",
+  "dmesg_fault_delta": null,
+  "journalctl_xe_fault_delta": 0,
+  "temp_ggufs_deleted": true,
+  "track_4c1_p2p_phase2": {
+    "files": [
+      {
+        "path": "tools/arcane_p2p_bridge.py",
+        "sha256": "f37c790abb81f62875da707523be559fbf5dac0b6f79d87eec7af26c8bcc3fa2"
+      },
+      {
+        "path": "tests/test_arcane_p2p_bridge.py",
+        "sha256": "c402989da0059ef68ddbbcfbb4a942570f8f0b84fa0d78ecfba0954b43a17e09"
+      }
+    ],
+    "unit_tests": {
+      "suite": "tests.test_arcane_p2p_bridge",
+      "tests_per_run": 78,
+      "consecutive_runs": 3,
+      "run_times_s": [11.092, 11.097, 11.098],
+      "all_rc_zero": true,
+      "pass": true
+    },
+    "capabilities": [
+      "arcane-cap-v1 capability schema with canonical peer conflict rejection and fresh Tier-2 gate",
+      "2-lane TCP framing (arcane-ctrl JSON + arcane-bin 32B header with CRC32C and strict contiguous seq)",
+      "prefix-sticky HRW routing (BLAKE2b, idle-first, SHA-256 prefix key without raw prompt text)",
+      "zero-retry-after-first-token FirstTokenLatch with locked validation, atomic ChunkReassembler rejection/purge tracking, direct envelope alias preservation, and non-retryable send-timeout ERR_DEADLINE",
+      "non-suppressible PRIVACY_WARNING and RELAY_WARNING with --accept-tier2-privacy-warning fail-closed opt-in"
+    ],
+    "audits": {
+      "carbon_pro_v5": "VERDICT: PASS - 0 P0, 0 P1",
+      "carbon_pro_v8": "VERDICT: PASS - 0 P0, 0 P1",
+      "carbon_pro_v9": "VERDICT: FAIL - 0 P0, 1 P1, 2 P2 (ChunkReassembler reject counter + non-string kind)",
+      "codex_astra_v9": "VERDICT: FAIL - 0 P0, 2 P1, 3 P2 (ChunkReassembler reject counter + non-string kind)",
+      "carbon_pro_v10": "VERDICT: PASS - 0 P0, 0 P1 (2 P2 test-isolation notes)",
+      "codex_astra_v10": "VERDICT: FAIL - 0 P0, 2 P1 (direct envelope wrapper aliases + locked _valid_frame race)",
+      "carbon_pro_v11": "VERDICT: PASS - 0 P0, 0 P1 (5 P2 hygiene notes)",
+      "codex_astra_v11": "VERDICT: FAIL - 0 P0, 1 P1 (SubprocessNinjaP2PTransport dm TimeoutExpired mapped to retryable ERR_TRANSPORT)",
+      "carbon_pro_v12": "VERDICT: PASS - 0 P0, 0 P1 (3 P2 notes)",
+      "codex_astra_v12": "VERDICT: PASS - 0 P0, 0 P1 (1 P2 test-scheduling note)"
+    },
+    "final_verdict": "VERDICT: PASS - 0 P0, 0 P1",
+    "deferred_p2s": [
+      "test_v12_dm_timeout_never_replays_while_spawn_error_fails_over: gate mocked read in timeout mode with a threading.Event released after handle_local_request returns to eliminate theoretical scheduling race with poll_loop",
+      "SubprocessNinjaP2PTransport._run: audit non-zero exit codes from ninja-p2p dm against CLI exit-code semantics (pre-existing default ERR_TRANSPORT)",
+      "ProxyBridge._execute_via_peer: call latch.latch() on response-wait timeout (pre-existing symmetry; ERR_DEADLINE is already non-retryable)",
+      "ProxyBridge.online_peer_summary: snapshot self._ewma under self._peers_lock to avoid concurrent eviction emitting 0.0 instead of None",
+      "TwoLaneTCPServer._send_conn: check active_pool membership after conn.closed check",
+      "iter_envelope_items: note external wrapper dicts with synthetic outer req_id alongside nested payload.result would yield outer item (benign for native ninja-p2p envelopes)"
+    ],
+    "pass": true
+  },
+  "track_4c2_qual_1537421400": {
+    "target_commit": "1537421400",
+    "ikc_selftest": {
+      "checks": 89,
+      "fails": 0,
+      "host_only": 0,
+      "no_fma": 0,
+      "rc": 0,
+      "pass": true
+    },
+    "ikc_demo": {
+      "status": "pass",
+      "sarif_version": "2.1.0",
+      "svg_bytes": 783,
+      "badge_message": "pass",
+      "caught": {
+        "corrupted_packing": true,
+        "fma_drift": true,
+        "spill": true,
+        "invalid_timing": true
+      },
+      "pass": true
+    },
+    "unit_suites": {
+      "test_api_conformance_2027": {
+        "ran": 13,
+        "ok": true,
+        "elapsed_s": 7.66
+      },
+      "test_ikc_v2_sdk_and_sarif": {
+        "ran": 5,
+        "ok": true,
+        "elapsed_s": 2.771
+      },
+      "cli_test_b70_daemon_auth": {
+        "ran": 4,
+        "ok": true,
+        "elapsed_s": 0.074
+      },
+      "cli_test_ui_security_and_lora_cli": {
+        "ran": 11,
+        "ok": true,
+        "elapsed_s": 0.811
+      }
+    },
+    "py_encoder_ban_clean": true,
+    "live_b70_server": {
+      "health_status": 200,
+      "ui_status": 200,
+      "ui_bytes": 17481,
+      "ui_external_urls": [],
+      "tool_choice": {
+        "none": {
+          "status": 200,
+          "len": 668
+        },
+        "auto": {
+          "status": 200,
+          "len": 588
+        },
+        "required": {
+          "status": 200,
+          "len": 664
+        },
+        "named_function": {
+          "status": 200,
+          "len": 662
+        }
+      },
+      "tool_choice_4_of_4_pass": true,
+      "gt16_images_status": 400,
+      "gt16_images_count": 17,
+      "sigterm_rc": 0,
+      "pass": true
+    },
+    "pass": true
+  },
+  "track_4c3_venus_and_agnes": {
+    "q20_header_scan": {
+      "repos_scanned": [
+        "bartowski/Agent-Venus-35BA3B-GGUF",
+        "Preyazz/Agnes-3.1-Flash-GGUF"
+      ],
+      "quants_scanned": 10,
+      "venus_tensors_per_quant": 912,
+      "agnes_tensors_per_quant": 1086,
+      "arch": "qwen4exp",
+      "q2_0_id42_hits": 0,
+      "pq2_0_id142_hits": 0,
+      "ptq1_0_id143_hits": 0,
+      "pass": true
+    },
+    "compatibility_finding": {
+      "source_ref": "qwen4_graph.hpp:3149",
+      "issue": "Engine requires ffn_gate_exps and ffn_up_exps to share identical quant type and shape; bartowski mixed-quant Agent-Venus-35BA3B files (IQ1_M, IQ2_S, Q2_K, IQ3_XXS) mix gate/up types on several layers, whereas uniform Agent-Venus-35BA3B-IQ2_XS and all 5 Agnes-3.1-Flash quants have mism_layers=0.",
+      "failed_probe": {
+        "model": "Agent-Venus-35BA3B-IQ2_S.gguf",
+        "repo": "bartowski/Agent-Venus-35BA3B-GGUF",
+        "sha256": "a7e9d4b66dc67dc5703c5780964b8286d3b364ce84ab88a6f8116a5e789d7666",
+        "returncode": 1,
+        "elapsed_s": 1.402,
+        "stderr": "FATAL: Mismatched ffn_gate_exps / ffn_up_exps type or shape on layer 0"
+      }
+    },
+    "live_models": [
+      {
+        "model": "Agent-Venus-35BA3B-IQ2_XS.gguf",
+        "repo": "bartowski/Agent-Venus-35BA3B-GGUF",
+        "sha256": "fc25b66618919181076c0b3ee91b4f67b5e3036110eb283ed6488b3975269c25",
+        "size_bytes": 23586058400,
+        "arch": "qwen4exp",
+        "mism_layers": 0,
+        "mode": "lossless",
+        "kv": "f16",
+        "mtp": 2,
+        "ctx": 2048,
+        "slots": 1,
+        "vram_gib": 12.55,
+        "load_s": 7.07,
+        "elapsed_s": 7.61,
+        "prefill_tokens": 13,
+        "prefill_ms": 58.31,
+        "prefill_tok_s": 223.0,
+        "decode_tokens": 9,
+        "decode_ms": 72.31,
+        "decode_tok_s": 110.64,
+        "mtp_steps": 4,
+        "mtp_tok_per_step": 2.0,
+        "mtp_accept": "4/8 (50.0%)",
+        "output_excerpt": "The capital of France is Paris.",
+        "returncode": 0,
+        "temp_gguf_deleted": true,
+        "pass": true
+      },
+      {
+        "model": "Agnes-3.1-Flash-IQ2_S.gguf",
+        "repo": "Preyazz/Agnes-3.1-Flash-GGUF",
+        "sha256": "5f9541735b44a1befd7c1b0428eb730f9ee2f09289339ba9348e5db9e6bbcf7d",
+        "size_bytes": 26673311072,
+        "arch": "qwen4exp",
+        "mism_layers": 0,
+        "mode": "lossless",
+        "kv": "f16",
+        "mtp": 2,
+        "ctx": 2048,
+        "slots": 1,
+        "vram_gib": 15.38,
+        "load_s": 10.54,
+        "elapsed_s": 11.215,
+        "prefill_tokens": 13,
+        "prefill_ms": 40.64,
+        "prefill_tok_s": 319.9,
+        "decode_tokens": 32,
+        "decode_ms": 205.34,
+        "decode_tok_s": 150.97,
+        "mtp_steps": 12,
+        "mtp_tok_per_step": 2.58,
+        "mtp_accept": "19/24 (79.2%)",
+        "output_excerpt": "The capital of France is Paris. Paris is located in the north-central part of the country and serves as the nation's political, economic, and cultural center",
+        "returncode": 0,
+        "temp_gguf_deleted": true,
+        "pass": true
+      }
+    ],
+    "temp_ggufs_deleted": true,
+    "pass": true
+  },
+  "evidence_sha256": {
+    "agnes_31_flash_b70.json": "579893b861b4641b2175839eb1b9245d0a98fa719bacaff1bce7cb27fddd34f5",
+    "agnes_31_flash_b70.log": "32417e7ac0b4f6c9985b603f59f9aeb2841bf6ebd94469dddae2a30adddb719f",
+    "arcane.tests.test_api_conformance_2027.log": "1240721adf6cdd11c6b9c8f93c0f97b4b5aae80c2b22a9bd66d353a1af1eee35",
+    "arcane.tests.test_ikc_v2_sdk_and_sarif.log": "5376cb6d14337d998fd1232247de0a3d99674ce376c52640bad4aba33c3470da",
+    "cli_test_b70_daemon_auth.log": "41855a6380634e4d5ef6e6b8a4b4afa9f891b191414433c9328dff783b38b91c",
+    "cli_test_ui_security_and_lora_cli.log": "bbeedafea2ebeed3af91185e7bcc708a1b0bd692abf6f30783f07f0ebbea61b3",
+    "ikc_demo_badge.json": "0ba5cd006a788478aadfa42d260fb391b28750fb6e48642833bb979eb96eeae9",
+    "ikc_demo.log": "d643148bdada5867a6aa54b41657cc24d1a8cbc201063ce1a0f30fdab1340fcd",
+    "ikc_demo.sarif": "e5afede567eaec4251940f827590042a32c9f5e4d1982f5243a755ed91b9d675",
+    "ikc_demo.svg": "1620be1fe65bbd09de432645bf28c7c32c97e902feafe5da0edfcdb629bf5216",
+    "ikc_selftest": "d20eb04943d2e63cff8dde76804b1513a29b233b6b7157e00b9c3b971c259878",
+    "ikc_selftest.log": "cb4a2d01f2b846f7f830e3428e9be13df4b21ff4c95c6cfbaacb864ecf290e9d",
+    "q20_header_scan.json": "06c83c372cd06025d0a0c101e840f44265a462a61bff397cffdb573943b8ec25",
+    "qual_15374214_b70.json": "b1441e8ef4b39d72e3ce37a449c6c80dfa6f19dd42dfebf90a5e581eaf23a918",
+    "venus_35b_b70.json": "8c1646187cfd55313ac65720829a2cf63bb7ac1217e240e52e127f4bd9e9c3d7",
+    "venus_35b_b70.log": "8ff71da1a0294567c389d029cba1b38dcea9148ce5c38788410af0d988f4a929",
+    "venus_35b_iq2xs_b70.json": "559e992ea2485dfa24a9614eb33b5da7ba0df67a1e0ca3f529d1e740a0f8656a",
+    "venus_35b_iq2xs_b70.log": "53f7e520d99d577c81ae6fd17a788f0f3a50c0245f9f5bf6a61e90d100ea1495"
+  },
+  "pass": true
+}

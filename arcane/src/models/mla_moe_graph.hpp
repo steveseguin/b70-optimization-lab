@@ -199,9 +199,7 @@ public:
             std::abs(mscale - cfg.mla_rope_mscale) > 2 * std::numeric_limits<float>::epsilon() * std::abs(mscale))
             throw std::invalid_argument("MLA: inconsistent GGUF YaRN RoPE magnitude");
 
-#if defined(__linux__)
-        setenv("ZES_ENABLE_SYSMAN", "1", 0);  // query live free memory, including allocations by other processes
-#endif
+        b70::set_env_if_unset("ZES_ENABLE_SYSMAN", "1");  // query live free memory, including allocations by other processes
         const auto gpus = enumerate_intel_gpus();
         devs.reserve(tp);
         for (int card : cards) {
@@ -394,6 +392,7 @@ public:
             layouts_valid = true;
         }
         quality_mode_ = next;
+        hc.last_prompt_snapshot_len = 0;
         if (speed_topk >= 0) speed_topk_ = speed_topk;
         return true;
     }
@@ -841,7 +840,13 @@ public:
     }
     void finish_request() override {
         prof_.report();
-        if (hc.active(wide_slots)) (void)hc_glue::save_snapshot(*this, -1);
+        if (hc.active(wide_slots)) {
+            const size_t prot = hc.last_prompt_snapshot_len;
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (hc_glue::save_snapshot(*this, /*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(cur_pos, finish_keep_ms, prot);
+        }
     }
     int hc_wide_slots() const { return wide_slots; }
     int hc_max_ctx() const { return max_ctx; }

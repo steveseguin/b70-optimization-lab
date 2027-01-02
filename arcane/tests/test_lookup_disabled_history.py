@@ -92,7 +92,11 @@ void check() {
 LFM3_VISION_STUB = """
     struct {{ int vocab_size = 64; }} cfg;
     bool vision_ = false, seq_had_picture_ = false;
+    size_t last_cut_len_ = 0;
     int32_t forward_chunk(const int32_t*, int, bool) {{ throw std::logic_error("unexpected picture prefill"); }}
+    int32_t lfm3_prefill(const int32_t* tokens, size_t n, int max_chunk) {{
+        return hc_glue::prefill(*this, tokens, n, max_chunk, chunk_limit);
+    }}
     {append}
 """
 

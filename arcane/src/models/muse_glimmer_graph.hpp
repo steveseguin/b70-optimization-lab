@@ -1549,12 +1549,13 @@ class MuseGlimmerGraph final : public ModelGraph {
             return why = "cannot read " + wanted, "";
         }
         std::vector<fs::path> at;
-#if defined(__linux__)
-        if (const fs::path exe = fs::read_symlink("/proc/self/exe", ec); !ec && exe.has_parent_path()) {
-            at.push_back(exe.parent_path() / "../share/muse-vocab-freq.txt");
-            at.push_back(exe.parent_path() / "../../arcane/share/muse-vocab-freq.txt");
+        if (const std::string exe_s = b70::executable_path(); !exe_s.empty()) {
+            const fs::path exe(exe_s);
+            if (exe.has_parent_path()) {
+                at.push_back(exe.parent_path() / "../share/muse-vocab-freq.txt");
+                at.push_back(exe.parent_path() / "../../arcane/share/muse-vocab-freq.txt");
+            }
         }
-#endif
         at.push_back("arcane/share/muse-vocab-freq.txt");
         for (const auto& p : at)
             if (fs::is_regular_file(p, ec)) return p.lexically_normal().string();
@@ -1726,6 +1727,7 @@ class MuseGlimmerGraph final : public ModelGraph {
     const bool hc_stats_ = env_flag("B70_HOST_CACHE_STATS", false);
     std::vector<int32_t> hc_hist_;
     PrefillCacheStats hc_last_{};
+    size_t hc_last_prompt_snapshot_len_ = 0;   // saved or restored prompt entry that finish_request() must not evict. 0: none
 #ifndef B70_XE_LPG
     // Wave-P1B, several slots only, one element per slot. The snapshots are those of one slot, so WR can load one into any other.
     PrefixLcpTracker prefix_lcp_;                      // prompts seen by WR. Survives reset(), as hc_cache_ does
@@ -1762,6 +1764,7 @@ class MuseGlimmerGraph final : public ModelGraph {
         }
         hc_cache_.configure(ec.enabled, ec.max_bytes, ec.min_tokens);
         if (!hc_cache_.enabled()) {
+            hc_last_prompt_snapshot_len_ = 0;
             hc_hist_.clear();
             hc_sidecar_.clear();
         }
@@ -2117,7 +2120,9 @@ class MuseGlimmerGraph final : public ModelGraph {
             throw std::logic_error("Muse HC: restore target size drift");
     }
 
-    bool save_host_snapshot(int32_t next_tok) {
+    // protected_prefix_len > 0 names a saved prefix of this sequence that eviction for this save must not remove.
+    bool save_host_snapshot(int32_t next_tok, size_t protected_prefix_len = 0, bool* already_present = nullptr) {
+        if (already_present) *already_present = false;
         if (!supports_host_prefill() || !hc_hist_ok_ || pos_ <= 0 || pos_ > ctx_ ||
             size_t(pos_) < hc_cache_.min_tokens() || hc_hist_.size() != size_t(pos_))
             return false;
@@ -2159,7 +2164,14 @@ class MuseGlimmerGraph final : public ModelGraph {
                              double(total) / double(size_t(1) << 30),
                              budget >> 20, suggest_mb);
             }
-            if (!hc_cache_.prepare_slot(key, hc_hist_.data(), hc_hist_.size(), total, next_tok)) return false;
+            const size_t ov_before = hc_cache_.skips_oversize();
+            const size_t pr_before = hc_cache_.skips_protected();
+            if (!hc_cache_.prepare_slot(key, hc_hist_.data(), hc_hist_.size(), total, next_tok, protected_prefix_len)) {
+                if (already_present && total > 0 &&
+                    hc_cache_.skips_oversize() == ov_before && hc_cache_.skips_protected() == pr_before)
+                    *already_present = true;
+                return false;
+            }
             entry.key = key;
             entry.tokens = hc_hist_;
             entry.next_tok = next_tok;
@@ -2186,7 +2198,7 @@ class MuseGlimmerGraph final : public ModelGraph {
             }
         }
         try {
-            return insert_hc_snapshot(std::move(entry));
+            return insert_hc_snapshot(std::move(entry), protected_prefix_len);
         } catch (const std::bad_alloc&) {
             return false;
         }
@@ -2973,9 +2985,7 @@ public:
         }
         if (!draft)
             set_runtime_option("prompt_lookup", slots_ > 1 ? 0 : std::clamp(env_int("B70_PROMPT_LOOKUP", 0), 0, kVerifyChunkMax - 1));
-#if defined(__linux__)
-        setenv("ZES_ENABLE_SYSMAN", "1", 0);
-#endif
+        b70::set_env_if_unset("ZES_ENABLE_SYSMAN", "1");
         const auto gpus = enumerate_intel_gpus();
         std::array<int, 4> qs{}, ffs{}, outs{};
         devs_.reserve(tp_);
@@ -3450,6 +3460,16 @@ public:
         hc_last_ = {};
         set_last_prefill_cancelled(false);
         if (n == 0) return -1;
+        const bool fresh = (pos_ == 0);
+        if (fresh) hc_last_prompt_snapshot_len_ = 0;
+        const size_t prev_prompt_len = hc_last_prompt_snapshot_len_;
+        // Committed on a normal return only: after a cancel or an exception there is no prompt entry to protect.
+        struct PromptProtectGuard {
+            size_t& len;
+            size_t commit_len = 0;
+            bool committed = false;
+            ~PromptProtectGuard() { len = committed ? commit_len : 0; }
+        } prompt_guard{hc_last_prompt_snapshot_len_};
         if (!tokens) throw std::invalid_argument("Muse: null prompt tokens");
         check_append(n);
         for (size_t i = 0; i < n; ++i) {
@@ -3490,9 +3510,19 @@ public:
                 hc_last_.restore_ms = (now_s() - t0) * 1e3;
                 restored = hit->tokens.size();
                 prefill_.prepare(pos_, int(n - restored));
-                if (restored == n) next_tok = hit->next_tok;
+                if (restored == n) {
+                    if (cancel_requested()) {
+                        set_last_prefill_cancelled(true);
+                        prefill_.reset();
+                        hc_last_.restored = restored;
+                        hc_last_.evaluated = 0;
+                        return -1;
+                    }
+                    next_tok = hit->next_tok;
+                }
             }
         }
+        prompt_guard.commit_len = fresh ? restored : prev_prompt_len;
         if (restored < n) {
             const int eff_chunk = std::clamp(max_chunk, 1, prefill_rows());
             size_t off = restored;
@@ -3513,11 +3543,16 @@ public:
             }
             if (supports_host_prefill()) {
                 const double t0 = now_s();
-                if (save_host_snapshot(sampling ? -1 : next_tok)) hc_last_.keep_ms = (now_s() - t0) * 1e3;
+                // No protection here: the longer prompt of the next turn may replace the one of this turn.
+                bool already_present = false;
+                const bool saved = save_host_snapshot(sampling ? -1 : next_tok, /*protected_prefix_len=*/0, &already_present);
+                if (saved) hc_last_.keep_ms = (now_s() - t0) * 1e3;
+                if (saved || already_present) prompt_guard.commit_len = size_t(pos_);
             }
         }
         hc_last_.restored = restored;
         hc_last_.evaluated = n - restored;
+        prompt_guard.committed = !cancel_requested();
         return next_tok;
     }
 
@@ -3584,11 +3619,13 @@ public:
             if (next_ep <= vision_epoch_) {   // wrap-only clear prevents aliasing old epoch-1 entries
                 hc_cache_.clear();
                 hc_sidecar_.clear();
+                hc_last_prompt_snapshot_len_ = 0;
             }
             vision_epoch_ = next_ep;
             if (muse::hc_plan::first_picture_token(hc_hist_) < hc_hist_.size()) {
                 hc_hist_.clear();
                 hc_hist_ok_ = false;
+                hc_last_prompt_snapshot_len_ = 0;
             }
             reply = std::move(message);
             return;
@@ -3659,12 +3696,15 @@ public:
     void finish_request() override { finish_request_impl(/*allow_save=*/!last_req_cancelled_); }
     void finish_request_impl(bool allow_save) {
         double finish_keep_ms = 0.0;
+        const size_t prot_len =
+            (allow_save && supports_host_prefill() && hc_hist_ok_ && pos_ > 0) ? hc_last_prompt_snapshot_len_ : 0;
         if (allow_save && supports_host_prefill() && hc_hist_ok_ && pos_ > 0) {
             const double t0 = now_s();
             try {
-                if (save_host_snapshot(/*next_tok=*/-1)) finish_keep_ms = (now_s() - t0) * 1e3;
+                if (save_host_snapshot(/*next_tok=*/-1, prot_len)) finish_keep_ms = (now_s() - t0) * 1e3;
             } catch (...) {
                 hc_hist_ok_ = false;
+                hc_last_prompt_snapshot_len_ = 0;
                 throw;
             }
         }
@@ -3672,10 +3712,11 @@ public:
             std::fprintf(stderr,
                          "[Muse-HC] req_done: pos=%d restored=%zu eval=%zu restore_ms=%.2f keep_ms=%.2f "
                          "finish_keep_ms=%.2f entries=%zu used_bytes=%zu max_bytes=%zu hits=%zu misses=%zu "
-                         "evictions=%zu skips_oversize=%zu\n",
+                         "evictions=%zu skips_oversize=%zu skips_protected=%zu prot_len=%zu\n",
                          pos_, hc_last_.restored, hc_last_.evaluated, hc_last_.restore_ms, hc_last_.keep_ms,
                          finish_keep_ms, hc_cache_.entry_count(), hc_cache_.used_bytes(), hc_cache_.max_bytes(),
-                         hc_cache_.hits(), hc_cache_.misses(), hc_cache_.evictions(), hc_cache_.skips_oversize());
+                         hc_cache_.hits(), hc_cache_.misses(), hc_cache_.evictions(), hc_cache_.skips_oversize(),
+                         hc_cache_.skips_protected(), prot_len);
         }
         prefill_.reset();
         if (spec_stats_ && assistant_ && stats_.steps) {
@@ -3722,6 +3763,7 @@ public:
         if (iq_strip_active() != iq_strip_logged_active_) log_iq_strip();
 #endif
         sync_assistant_quality();
+        hc_last_prompt_snapshot_len_ = 0;
         return true;
     }
     bool set_runtime_option(const std::string& key, int val) override {
@@ -3764,6 +3806,7 @@ public:
         hc_hist_.clear();
         hc_hist_ok_ = true;
         hc_last_ = {};
+        hc_last_prompt_snapshot_len_ = 0;
 #ifndef B70_XE_LPG
         if (slots_ > 1)
             for (int s = 0; s < slots_; ++s) {

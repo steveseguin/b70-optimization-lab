@@ -15,6 +15,7 @@
 #endif
 #include "xe2_ops.hpp"
 #include "hc_glue.hpp"
+#include "lfm3_host_cache_policy.hpp"
 #if defined(B70_HAS_L0_BCS_INTEROP)
 #include "xe2_vmm_kv.hpp"
 #endif
@@ -25,6 +26,7 @@
 #include "lfm3_vmm_zero_opt.hpp"
 #include "lfm3_vmm_keep_227.hpp"
 #include "lfm3_q8p_moe.hpp"
+#include "lfm3_xmx_lossless.hpp"
 #ifndef B70_XE_LPG
 #include "lfm3_attn_hd64.hpp"   // ESIMD, as above
 #endif
@@ -553,6 +555,7 @@ public:
         is_lfm3 = cfg.arch == "lfm3";
         has_swa_pattern_ = gguf.meta_ia.count(cfg.arch + ".attention.sliding_window_pattern") != 0;
         validate_geometry(gguf);
+        think_tail_tokens_ = lfm3_hc::scan_gguf_think_tail_tokens(gguf.file.data, gguf.file.size, cfg.vocab_size);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         // Shared GQA iterates int positions in strides of 16, including its final increment.
         if (max_ctx > std::numeric_limits<int>::max() - 15)
@@ -799,6 +802,7 @@ public:
         lookup_.clear();
         lookup_hist_.clear();
         hc.on_reset();
+        last_cut_len_ = 0;
 #if defined(B70_HAS_L0_BCS_INTEROP)
         const bool recovery = !vmm_healthy_;
         // Invalidate before even submitting the clears: memset itself can throw.
@@ -863,6 +867,7 @@ public:
             (q8_kv && mode == int(QualityMode::Lossless)) ||
             (tied_emb_q8p_ && mode == int(QualityMode::Lossless))) return false;
         quality_mode_ = static_cast<QualityMode>(mode);
+        hc.last_prompt_snapshot_len = 0;
         print_q8p_banner();
         return true;
     }
@@ -905,6 +910,7 @@ public:
                 // neither restores nor saves a host prefix snapshot; it runs plain chunks.
                 seq_had_picture_ = true;
                 hc.invalidate();
+                last_cut_len_ = 0;
                 hc.last = {};
                 const size_t chunk_size = size_t(std::clamp(max_chunk, 1, MAX_PREFILL_CHUNK));
                 int32_t next_tok = -1;
@@ -917,7 +923,7 @@ public:
                 return next_tok;
             }
         }
-        return hc_glue::prefill(*this, tokens, n, max_chunk, MAX_PREFILL_CHUNK);
+        return lfm3_prefill(tokens, n, max_chunk);
     }
     void finish_request() override {
         prof_report();
@@ -927,7 +933,13 @@ public:
 #if defined(B70_HAS_L0_BCS_INTEROP)
         lfm3_vmm_keep::HealthGuard health(vmm_healthy_);
 #endif
-        if (!seq_had_picture_ && hc.active(1)) (void)hc_glue::save_snapshot(*this, /*next_tok=*/-1);
+        if (!seq_had_picture_ && hc.active(1)) {
+            const size_t prot = last_cut_len_ ? last_cut_len_ : hc.last_prompt_snapshot_len;
+            double finish_keep_ms = 0.0;
+            const double t0 = now_s();
+            if (lfm3_save_snapshot(/*next_tok=*/-1, prot)) finish_keep_ms = (now_s() - t0) * 1e3;
+            hc.report_finish(current_pos(), finish_keep_ms, prot);
+        }
     }
 
     // ---- Wave-16P: LFM2-VL pictures (--vision <mmproj.gguf>, clip.projector_type lfm2 / lfm2v) ----
@@ -996,6 +1008,7 @@ public:
         dspark_stats_on_ = stats;
         hc.cache.configure(false, 0);   // see set_serve_mode
         hc.on_reset();
+        last_cut_len_ = 0;
         std::fprintf(stderr, "[LFM3] DSpark drafter %s on card %d: k=%d p_min=%.3f draft_mib=%.1f target_kv=%s "
                      "host_cache=off\n", path.c_str(), dev->card_idx, dspark_k_, double(dspark_pmin_),
                      double(dspark_->vram_bytes()) / double(1u << 20), q8_kv ? "q8_0" : "f16");
@@ -1082,19 +1095,20 @@ public:
     int hc_max_ctx() const noexcept { return max_ctx; }
     HostCacheKey hc_key() const noexcept {
         HostCacheKey key = hc_glue::make_key(q8_kv);
-        // lfm2moe: lossless (exact FP32) and balanced expert paths give different states; dense graphs are unaffected.
-        if (leading_dense < cfg.n_layers) key.quality_mode = int(quality_mode_);
+        // Issue #794: the mode picks the prefill kernels of every graph, dense or MoE, whatever its head_dim.
+        key.quality_mode = int(quality_mode_);
         // decode_wire_req is not used by this graph otherwise. Planar experts sum prompt chunks in another order than
         // launch_moe_ffn, DPAS rounds the activations, and a planar tied lm_head sums in another order than the raw one.
         uint32_t planar = 0;
+        if (lossless_xmx3p_env_) planar |= 1u << 24;                           // B70_LFM3_LOSSLESS_XMX3P
+        if (kernel_plan::gemv_runtime_plan().xmx_prefill) planar |= 1u << 25;   // B70_XMX_PREFILL
         if (tied_emb_q8p_) planar |= 1u << 27;
         if (repacked_experts_ > 0) planar |= 1u << 28;
         if (q8p_moe_dpas()) planar |= 1u << 29;
 #ifndef B70_XE_LPG
-        // With head_dim 64 the states of a dense graph depend on the mode too: FA2 and split-K attention round differently
-        // from the exact kernel. The bit says that they are allowed. B70_LFM3_ATTN_HD64_FA2, B70_FA_XMX, B70_GQA_SPLITK and
-        // the split override are not in the key: they are read once, and the cache does not outlive the process.
-        if (cfg.head_dim == lfm3::attn_hd64::kHd) key.quality_mode = int(quality_mode_);
+        // FA2 and split-K attention (head_dim 64) round differently from the exact kernel. The bit says that they are
+        // allowed. B70_LFM3_ATTN_HD64_FA2, B70_FA_XMX, B70_GQA_SPLITK and the split override are not in the key: they are
+        // read once, and the cache does not outlive the process.
         if (attn_hd64_fast_allowed(verify_mode_on())) planar |= 1u << 26;
 #endif
         key.decode_wire_req = static_cast<int32_t>(static_cast<uint32_t>(key.decode_wire_req) | planar);
@@ -1172,6 +1186,27 @@ public:
         if (vmm_kv) bytes += vmm_kv->total_physical_allocated_bytes();
 #endif
         return bytes;
+    }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t rank = 0) const override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (rank != 0 || !vmm_kv || vmm_slots <= 0) return 0;
+        const size_t rows = static_cast<size_t>(std::max(1, std::min(max_ctx, 256)));
+        const size_t page = vmm_kv->page_size();
+        if (vmm_row_bytes > 0 && rows > std::numeric_limits<size_t>::max() / vmm_row_bytes)
+            return std::numeric_limits<size_t>::max();
+        const size_t raw = rows * vmm_row_bytes;
+        const size_t plane = page > 0
+            ? (raw > std::numeric_limits<size_t>::max() - (page - 1)
+                   ? std::numeric_limits<size_t>::max()
+                   : ((raw + page - 1) / page) * page)
+            : raw;
+        const size_t n = static_cast<size_t>(vmm_slots);
+        if (plane > std::numeric_limits<size_t>::max() / n) return std::numeric_limits<size_t>::max();
+        return plane * n;
+#else
+        (void)rank;
+        return 0;
+#endif
     }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
@@ -1276,15 +1311,225 @@ public:
     }
 
 private:
-    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment.
-    static void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y,
-                            int N, int K, int M) {
-        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::nullopt,
-                           kernel_plan::gemv_runtime_plan(), drafter_mode_on());
+    // Hides ::b70::launch_gemm in this class, so that every launch gets a plan read at that moment. Issue #794: Lossless
+    // never takes the rounding 1- and 2-plane XMX kernels. By default Lossless stays on exact SerialFp32 GEMV; opt-in
+    // B70_LFM3_LOSSLESS_XMX3P=1 enables the 3-plane BF16 split for Q8_0/Q8_0_P prefill (M >= 8, !drafter).
+    // plan.verify already combines outer_verify || verifying || M == 1 via forward_rows()' VerifyScope.
+    void launch_gemm(sycl::queue& q, uint32_t wtype, const uint8_t* W, const float* X, float* Y, int N, int K, int M) {
+        namespace xl = lfm3::xmx_lossless;
+        auto plan = kernel_plan::gemv_runtime_plan();
+        const bool drafter = drafter_mode_on();
+        const auto route = xl::select_nonmoe_route(quality_mode_ == QualityMode::Lossless, plan.verify, false,
+                                                   plan.xmx_prefill, wtype, M, N, K, drafter, lossless_xmx3p_env_);
+        if (route == xl::NonMoeRoute::BalancedXmx) {
+            ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::nullopt, plan, drafter);
+            return;
+        }
+#if !defined(B70_XE_LPG)
+        if (route == xl::NonMoeRoute::LosslessXmx3p && &q == &dev->q && ensure_xmx3p_scratch(M, K) &&
+            xl::try_launch_lossless_xmx3p(q, wtype, W, X, Y, N, K, M, xmx3p_scratch_, xmx3p_scratch_bytes_))
+            return;
+#endif
+        plan.xmx_prefill = false;
+        ::b70::launch_gemm(q, wtype, W, X, Y, N, K, M, nullptr, false, false, false, std::optional<bool>(false), plan,
+                           drafter);
     }
+
+#if !defined(B70_XE_LPG)
+    // Scratch of the 3-plane kernels, allocated by their first launch: Balanced and B70_XMX_PREFILL=0 never pay for it.
+    // False (the caller runs FP32) if it does not fit; growth is then not tried again.
+    bool ensure_xmx3p_scratch(int M, int K) {
+        namespace xl = lfm3::xmx_lossless;
+        const size_t need = xl::lossless_xmx3p_scratch_bytes(M, K);
+        if (need == 0) return false;
+        if (need <= xmx3p_scratch_bytes_) return true;
+        if (xmx3p_alloc_failed_) return false;
+        const size_t bytes = xl::lossless_xmx3p_scratch_bytes(std::max(M, MAX_PREFILL_CHUNK), std::max({K, cfg.n_embd, cfg.n_ff, 2048}));
+        if (bytes < need) return false;
+        uint8_t* grown = nullptr;
+        try {
+            grown = dev->alloc_dev_aligned<uint8_t>(64, bytes);   // counted in total_vram_bytes, freed with dev
+        } catch (const std::exception& e) {
+            xmx3p_alloc_failed_ = true;
+            std::fprintf(stderr, "[LFM3] lossless XMX scratch unavailable (%s); using FP32 kernels\n", e.what());
+            return false;
+        }
+        if (xmx3p_scratch_) {
+            dev->q.wait();   // earlier launches may still read the old buffer
+            if (auto it = std::find(dev->allocs.begin(), dev->allocs.end(), static_cast<void*>(xmx3p_scratch_));
+                it != dev->allocs.end())
+                dev->allocs.erase(it);
+            sycl::free(xmx3p_scratch_, dev->ctx);
+            dev->total_vram_bytes -= xmx3p_scratch_bytes_;
+        }
+        xmx3p_scratch_ = grown;
+        xmx3p_scratch_bytes_ = bytes;
+        return true;
+    }
+#endif
 
     static bool is_stop(int32_t token, const std::vector<int32_t>* stops) {
         return stops && std::find(stops->begin(), stops->end(), token) != stops->end();
+    }
+
+    // hc_glue::save_snapshot for this one-rank graph. The saved entry holding the first protected_prefix_len tokens is
+    // never evicted to make room: the new snapshot is skipped instead when the budget cannot hold both.
+    bool lfm3_save_snapshot(int32_t next_tok, size_t protected_prefix_len = 0, bool* already_present = nullptr) {
+        if (already_present) *already_present = false;
+        if (last_req_cancelled()) return false;   // finish_request() of a cancelled request
+        if (!hc.active(1) || !hc.hist_ok) return false;
+        const int pos = current_pos();
+        if (pos <= 0 || pos > max_ctx || static_cast<size_t>(pos) < hc.cache.min_tokens()) return false;
+        if (hc.hist.size() != static_cast<size_t>(pos)) return false;
+        const HostCacheKey key = hc_key();
+        size_t total = 0;
+        HostCacheEntry entry;
+        try {
+            total = hc_visit(0, pos, [](void*, size_t, size_t, bool) noexcept {});
+            const size_t ov_before = hc.cache.skips_oversize();
+            const size_t pr_before = hc.cache.skips_protected();
+            if (!hc.cache.prepare_slot(key, hc.hist.data(), hc.hist.size(), total, next_tok, protected_prefix_len)) {
+                if (already_present && total > 0 &&
+                    hc.cache.skips_oversize() == ov_before && hc.cache.skips_protected() == pr_before)
+                    *already_present = true;
+                return false;
+            }
+            entry.key = key;
+            entry.tokens = hc.hist;
+            entry.next_tok = next_tok;
+            entry.rank_blobs.resize(1);
+            entry.rank_blobs[0].resize(total);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        with_host_cache_copy_batch(hc_queue(0), [&] {
+            uint8_t* base = entry.rank_blobs[0].data();
+            const size_t got = hc_visit(0, pos, [&](void* dev_ptr, size_t off, size_t bytes, bool vmm) {
+                hc_copy(0, /*to_dev=*/false, dev_ptr, base + off, bytes, vmm);
+            });
+            if (got != total) throw std::logic_error("host cache: snapshot size drift");
+        });
+        try {
+            return hc.cache.insert(std::move(entry), protected_prefix_len);
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+    }
+
+    // hc_glue::prefill plus one snapshot at the cut before the think tail, which the next turn's prompt still contains.
+    int32_t lfm3_prefill(const int32_t* tokens, size_t n, int max_chunk) {
+        hc.last = {};
+        set_last_prefill_cancelled(false);
+        last_cut_len_ = 0;
+        // Clear both lengths on any cancel or thrown exception so finish_request() never protects a stale cut or prompt.
+        struct CutGuard {
+            size_t& cut;
+            size_t& prompt;
+            size_t prompt_len = 0;
+            bool commit = false;
+            ~CutGuard() {
+                if (!commit) cut = 0;
+                prompt = commit ? prompt_len : 0;
+            }
+        } cut_guard{last_cut_len_, hc.last_prompt_snapshot_len};
+        if (!tokens || n == 0) return -1;
+        const int cur = current_pos();
+        if (cur == 0) hc.last_prompt_snapshot_len = 0;
+        const size_t prev_prompt_len = hc.last_prompt_snapshot_len;
+        if (n > static_cast<size_t>(std::max(0, max_ctx - cur)))
+            throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
+        const int eff_chunk = std::max(1, std::min(max_chunk, MAX_PREFILL_CHUNK));
+        // Verify residency before protecting derived_cut so an evicted cut falls back to last_prompt_snapshot_len.
+        const size_t derived_cut = (hc.active(1) && cur == 0)
+                                       ? lfm3_hc::derive_think_cut(tokens, n, think_tail_tokens_, hc.cache.min_tokens())
+                                       : 0;
+        last_cut_len_ = 0;
+        size_t restored = 0;
+        int32_t next_tok = -1;
+        // A cached greedy next_tok cannot stand in for a sampled or constrained pick: recompute the last row.
+        const bool sampling = sampling_active() || json_active();
+        const size_t lookup_n = sampling ? n - 1 : n;
+        if (hc.active(1) && cur == 0 && lookup_n > 0) {
+            if (const HostCacheEntry* hit = hc.cache.find_longest_prefix(hc_key(), tokens, lookup_n, /*touch=*/true,
+                                                                         /*allow_exact_without_next=*/sampling)) {
+                const double t0 = now_s();
+                try {
+                    hc_glue::restore_snapshot(*this, *hit);
+                } catch (...) {
+                    try { reset(); } catch (...) {}
+                    throw;
+                }
+                hc.last.restore_ms = (now_s() - t0) * 1e3;
+                restored = hit->tokens.size();
+                if (restored == n) {
+                    if (cancel_requested()) {
+                        set_last_prefill_cancelled(true);
+                        hc.last.restored = restored;
+                        hc.last.evaluated = 0;
+                        return -1;
+                    }
+                    next_tok = hit->next_tok;
+                }
+            }
+        }
+        if (derived_cut > 0) {
+            if (restored == derived_cut) {
+                last_cut_len_ = derived_cut;
+            } else if (restored > derived_cut) {
+                const HostCacheEntry* cut_hit = hc.cache.find_longest_prefix(
+                    hc_key(), tokens, derived_cut, /*touch=*/true, /*allow_exact_without_next=*/true);
+                if (cut_hit && cut_hit->tokens.size() == derived_cut) last_cut_len_ = derived_cut;
+            }
+        }
+        cut_guard.prompt_len = (cur == 0) ? restored : prev_prompt_len;
+        if (restored < n) {
+            struct FutureGuard {
+                Lfm3Graph& g;
+                ~FutureGuard() { g.set_prefill_future_tokens(0); }
+            } guard{*this};
+            const size_t cut = (derived_cut > restored) ? derived_cut : 0;   // 0 too when restored from the cut itself
+            size_t off = restored;
+            bool cancelled = false;
+            while (off < n && !(cancelled = cancel_requested())) {
+                const size_t step = lfm3_hc::next_prefill_chunk_len(off, n, static_cast<size_t>(eff_chunk), cut);
+                const bool is_last = (off + step == n);
+                const size_t rem = n - (off + step);
+                set_prefill_future_tokens(rem > static_cast<size_t>(std::numeric_limits<int>::max())
+                                              ? std::numeric_limits<int>::max() : static_cast<int>(rem));
+                next_tok = forward_chunk(tokens + off, static_cast<int>(step), is_last);
+                off += step;
+                if (cut > 0 && off == cut && hc.active(1) && !cancel_requested() &&
+                    static_cast<size_t>(current_pos()) == cut) {
+                    const double t0 = now_s();
+                    bool cut_already = false;
+                    const bool cut_saved = lfm3_save_snapshot(/*next_tok=*/-1, /*protected_prefix_len=*/0, &cut_already);
+                    if (cut_saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                    if (cut_saved || cut_already) {
+                        last_cut_len_ = derived_cut;
+                        cut_guard.prompt_len = derived_cut;
+                    }
+                }
+            }
+            if (cancelled || cancel_requested()) {   // the second poll: an X during the last chunk
+                // Rows [0, current_pos()) stay live on the device. No snapshot: its D2H copy would delay the reply.
+                set_last_prefill_cancelled(true);
+                hc.last.restored = restored;
+                hc.last.evaluated = off - restored;
+                return -1;
+            }
+            // A sampled or constrained pick is never stored (next_tok = -1), as in hc_glue::prefill.
+            if (hc.active(1) && static_cast<size_t>(current_pos()) == static_cast<size_t>(cur) + n) {
+                const double t0 = now_s();
+                bool already_present = false;
+                const bool saved = lfm3_save_snapshot(sampling ? -1 : next_tok, last_cut_len_, &already_present);
+                if (saved) hc.last.keep_ms += (now_s() - t0) * 1e3;
+                if (saved || already_present) cut_guard.prompt_len = static_cast<size_t>(current_pos());
+            }
+        }
+        hc.last.restored = restored;
+        hc.last.evaluated = n - restored;
+        if (!cancel_requested()) cut_guard.commit = true;
+        return next_tok;
     }
 
     // PromptLookup history never holds picture ids (>= vocab), so a draft can never propose one.
@@ -1375,9 +1620,10 @@ private:
 #endif
         ensure_vmm_kv(cur_pos + M);
         if (q8p_banner_state_ < 0) print_q8p_banner();   // nobody has set a mode
-        // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch.
+        // Ordinary multi-row prompt chunks retain their prefill GEMM dispatch. Verify rows run the kernels of serial decode
+        // in every mode (Issue #794: Balanced took XMX at M = 8).
         const bool outer_verify = verify_mode_on();   // of the caller; the scope turns it on for every single row as well
-        VerifyScope scope(outer_verify || (verifying && quality_mode_ == QualityMode::Lossless) || M == 1);
+        VerifyScope scope(outer_verify || verifying || M == 1);
         const bool inline_tokens = verifying || (inline_logits_embedding && logits_rows && M <= kVerifyChunkMax);
         run_layers(tokens, M, inline_tokens, int(verifying) | int(outer_verify) << 1);
         if (!logits_rows) return;
@@ -2112,6 +2358,7 @@ private:
     // The global switches win: B70_Q8_PLANAR=0 stops both repacks, B70_MOE_XMX=0 or B70_XMX_PREFILL=0 only the DPAS experts.
 #ifdef B70_XE_LPG
     const bool q8p_moe_env_ = false, q8p_moe_dpas_env_ = false, q8p_emb_env_ = false;   // ESIMD
+    const bool lossless_xmx3p_env_ = false;
 #else
     const bool q8p_moe_env_ = env_flag("B70_LFM3_Q8P_MOE", true) && env_flag("B70_Q8_PLANAR", true);
     // Default on: balanced and speed run prefill chunks of M >= 8 through DPAS, which rounds the activations to 16 bits. Never in
@@ -2121,11 +2368,18 @@ private:
         env_flag("B70_LFM3_Q8P_MOE_DPAS", true) && env_flag("B70_MOE_XMX", true) && env_flag("B70_XMX_PREFILL", true);
     // Default off: the planar kernels change the last bits of a tied lm_head's logits.
     const bool q8p_emb_env_ = env_flag("B70_LFM3_Q8P_EMB", false) && env_flag("B70_Q8_PLANAR", true);
+    // Default off (Issue #794 Option A): Lossless stays strictly on canonical SerialFp32 GEMV unless explicitly opted in.
+    const bool lossless_xmx3p_env_ = env_flag("B70_LFM3_LOSSLESS_XMX3P", false);
 #endif
     int repacked_experts_ = 0;   // matrices: 3 per expert and layer
     bool tied_emb_q8p_ = false;
     uint8_t* q8p_moe_scratch_ = nullptr;
     size_t q8p_moe_scratch_bytes_ = 0;
+#if !defined(B70_XE_LPG)
+    uint8_t* xmx3p_scratch_ = nullptr;   // ensure_xmx3p_scratch()
+    size_t xmx3p_scratch_bytes_ = 0;
+    bool xmx3p_alloc_failed_ = false;
+#endif
     int q8p_banner_state_ = -1;   // dpas of the last banner
     bool q8p_moe_dpas() const noexcept {
         return repacked_experts_ > 0 && q8p_moe_dpas_env_ && quality_mode_ != QualityMode::Lossless &&
@@ -2308,6 +2562,10 @@ private:
     int32_t next_picture_id_ = kPictureId0;
     uint64_t picture_clock_ = 0;
     bool seq_had_picture_ = false;
+
+    // ---- Issue #817: snapshot before the think tail of the generation prompt (lfm3_host_cache_policy.hpp) ----
+    lfm3_hc::ThinkTailTokens think_tail_tokens_{};
+    size_t last_cut_len_ = 0;   // the cut of the current request, protected from its own later saves; 0: none
 
     const Pic* find_picture(int32_t id) const noexcept {
         if (id < kPictureId0 || picture_index_.empty()) return nullptr;

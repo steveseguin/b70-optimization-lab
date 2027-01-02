@@ -68,6 +68,12 @@ def host_source():
     ink_pd_end = src.index("            return 0;\n        }", ink_pd) + len("            return 0;\n        }")
     ink_dispatch = src[ink_arch_start:ink_pd_end] + "\n    return 2;\n    }\n"
     lookup_check = src[src.index("const bool lfm ="):src.index("\n#ifndef B70_XE_LPG\n    if (is_inkling2_arch")]
+    # The slot rule of --vision (without the file checks before it) and the tensor-parallel rule of Gemma 4.
+    vision_start = src.index("        // Gemma 4 on one card: pictures go to slot 0")
+    vision_check = ("    if (!vision_path.empty()) {\n"
+                    + src[vision_start:src.index("    if (!cache_load.empty() || !cache_save.empty()) {", vision_start)])
+    tp_start = src.index('    if (detected_arch == "gemma4" && cards.size() > 1) {')
+    slot_checks = vision_check + src[tp_start:src.index("    int speed_topk_cfg =", tp_start)]
     # Match the top-level policy. The nested Xe-LPG vision check leaves unmatched #endifs here.
     muse_start = src.index('\n    if (detected_arch == "muse-glimmer") {') + 1
     muse_check = src[muse_start:src.index("    // Wave-13B: Gemma-4 tensor parallel", muse_start)]
@@ -85,7 +91,7 @@ def host_source():
             if (i) pci_cards_joined += ",";
             pci_cards_joined += resolved_pci_bdfs[i];
         }
-        """ + speed_defaults + "\n" + lookup_check + "\n" + muse_check + "\n" + dsv41_check + "\n" + r"""    if (print_dispatch && is_inkling2_arch(detected_arch)) {
+        """ + speed_defaults + "\n" + lookup_check + "\n" + slot_checks + "\n" + muse_check + "\n" + dsv41_check + "\n" + r"""    if (print_dispatch && is_inkling2_arch(detected_arch)) {
     """ + ink_dispatch + "}\n" + dispatch_check + r"""
     }
     if (cli_tokens.empty()) return 0;
@@ -150,6 +156,32 @@ class EngineCliTest(unittest.TestCase):
                               env=env or {}, capture_output=True, text=True, timeout=5)
         self.assertEqual(proc.returncode, code, proc.stderr)
         return proc
+
+    def test_version(self):
+        for flag in ("-V", "--version"):
+            for binary in (self.exe, self.dynamic_exe):
+                proc = self.cli(flag, binary=binary)
+                self.assertRegex(proc.stdout, r"\AArcane v\d[\w.-]*\n\Z")
+                self.assertEqual(proc.stderr, "")
+
+    def test_drafter_and_vision_slots(self):
+        """P0-3: what --draft and --vision accept with --slots > 1."""
+        def run(arch, *args, code=0):
+            return self.cli(*args, "--print-dispatch", code=code, env={"TEST_DETECTED_ARCH": arch})
+        draft, vision = ("--draft", "d.gguf"), ("--vision", "/etc/hosts")
+        for flags in (draft, vision, (*draft, *vision)):
+            self.assertIn(" slots=12 ", run("gemma4", *flags, "--slots", "12").stdout)
+            run("gemma4", *flags, "--slots", "12", "--wide-bench", "4", code=2)
+            run("gemma4", *flags, "--wide-bench", "4", code=2)
+            run("gemma4", *flags, "--slots", "2", "--cards", "0,1", code=2)
+        for arch in ("qwen35", "qwen35moe"):
+            q = run(arch, *draft, "--slots", "4")
+            self.assertIn("--slots 4 is clamped to 1", q.stderr)
+            self.assertIn(" slots=1 ", q.stdout)
+            self.assertNotIn("clamped", run(arch, *draft).stderr)
+            self.assertIn("does not support --wide-bench", run(arch, *draft, "--wide-bench", "2", code=2).stderr)
+            self.assertIn("multi-card --slots > 1", run(arch, *draft, "--slots", "4", "--cards", "0,1", code=2).stderr)
+            self.assertIn("--vision runs one sequence", run(arch, *vision, "--slots", "2", code=2).stderr)
 
     def test_gemma4_default_mtp_depth(self):
         p4 = self.cli("--draft", "d.gguf", "--print-dispatch", env={"TEST_DETECTED_ARCH": "gemma4"})
@@ -340,7 +372,7 @@ class EngineCliTest(unittest.TestCase):
             "--speed-topk": "6", "--speed-delta": "0.5", "--decode-wire": "f32", "--p2p": "off",
             "--mtp": "2", "--lookup": "1", "--mtp-adaptive": None, "--mtp-tau": "0.9",
             "--mtp-tau-cum": "0.8", "--slots": "2", "--dflash": "draft", "--spec": "3",
-            "--draft": "d.gguf", "--vision": "v.gguf",
+            "--draft": "d.gguf", "--vision": "v.gguf", "--lora": "l.gguf:0.5",
             "--prefix-cache-dir": "cache", "--prefix-cache-max-bytes": "536870912",
             "--embed-host": None, "--no-embed-host": None, "--moe-host-gb": "auto",
             "--xeh": "auto", "--prefill-borrow": None, "--no-prefill-borrow": None,

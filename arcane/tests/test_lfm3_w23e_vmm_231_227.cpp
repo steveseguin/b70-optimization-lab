@@ -105,6 +105,7 @@ struct Graph : Base {
     int vmm_slots, vmm_committed_pos = 0, max_ctx = 32768, cur_pos = 0;
     size_t vmm_row_bytes;
     bool vmm_healthy_ = true, seq_had_picture_ = true;
+    size_t last_cut_len_ = 7;
     float conv = 1;
     struct Layer { float* conv_state; };
     std::vector<Layer> layers{{&conv}, {nullptr}};
@@ -150,12 +151,13 @@ static void reset_case(const std::vector<int>& layout, bool batch, bool keep, in
     for (int i = 0; i < g.vmm_slots; ++i) g.pool.ensure_committed(i, layout[i] * page, false);
     auto remaining = s.slots;
     g.cur_pos = g.vmm_committed_pos = 13;
+    g.last_cut_len_ = 7;
     q.fail_wait = fail_wait;
     s.api.fail_after = fail_after;
     const bool fail = fail_wait > 0 || fail_after >= 0;
     if (fail) expect_throw([&] { g.reset(); });
     else g.reset();
-    assert(g.vmm_healthy_ == !fail && !g.cur_pos && !g.seq_had_picture_);
+    assert(g.vmm_healthy_ == !fail && !g.cur_pos && !g.seq_had_picture_ && g.last_cut_len_ == 0);
     assert(g.lookup_.empty() && g.lookup_hist_.empty() && !g.hc.history && !g.conv && q.clears == 1);
 
     // Compare every retained and returned handle, including the failing page.

@@ -12,6 +12,7 @@
 #include "xebit4_tp_mode.hpp"
 
 #include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
+#include <limits>
 
 namespace b70 {
 
@@ -27,7 +28,153 @@ void clear_env_var(const char* key) noexcept {
 #endif
 }
 
+constexpr size_t kCappedKvVmmPageBytes = size_t{2} << 20;   // VmmKvPool 2 MiB granule
+constexpr size_t kCappedKvMinVmmBytes = size_t{8} << 20;    // conservative floor for uncommitted VMM KV (>= 4 pages)
+
+size_t capped_kv_page_round_2mib(size_t bytes) noexcept {
+    if (bytes > std::numeric_limits<size_t>::max() - (kCappedKvVmmPageBytes - 1))
+        return std::numeric_limits<size_t>::max();
+    return (bytes + (kCappedKvVmmPageBytes - 1)) & ~(kCappedKvVmmPageBytes - 1);
+}
+
+bool capped_kv_is_vmm_lazy(const ModelConfig& cfg, bool q8_kv, size_t num_cards) noexcept {
+    if (cfg.arch == "gemma4" || cfg.arch == "deepseek41" || cfg.arch == "muse-glimmer" ||
+        cfg.arch == "qwen4" || cfg.arch == "qwen3next" || cfg.arch == "lfm2" ||
+        cfg.arch == "lfm2moe" || cfg.arch == "lfm3" || cfg.arch == "inkling2") return true;
+    return (cfg.arch == "qwen35" || is_qwen35_alias_arch(cfg.arch)) && !q8_kv &&
+           num_cards <= 2 && cfg.n_embd == 5120;
+}
+
+size_t capped_kv_heads_per_rank(size_t kvh, size_t num_cards) noexcept {
+    return std::max<size_t>(1, kvh / std::max<size_t>(1, num_cards));
+}
+
+// Minimum KV bytes still to be committed on one rank AFTER graph construction. Eager static-KV graphs already
+// committed their KV during construction (returns 1: only *headroom > 0 is required, never subtracting kv256 twice).
+// VMM-lazy graphs commit physical pages lazily on demand, so budget page-rounded (2 MiB granule) 256-token KV for the
+// VMM-paged layers per rank with a conservative >= 8 MiB floor.
+size_t capped_kv_min_uncommitted_per_rank(const ModelConfig& cfg, bool q8_kv, long double bytes_per_elem,
+                                          size_t num_cards) noexcept {
+    if (!capped_kv_is_vmm_lazy(cfg, q8_kv, num_cards)) return size_t{1};
+    if (cfg.arch == "deepseek41" || cfg.arch == "muse-glimmer")
+        return std::max<size_t>(kCappedKvMinVmmBytes, capped_kv_page_round_2mib(2 * kCappedKvVmmPageBytes));
+
+    const size_t global_hd = static_cast<size_t>(cfg.head_dim > 0 ? cfg.head_dim : 128);
+    const size_t default_kvh = static_cast<size_t>(std::max(1, cfg.n_kv_heads));
+    long double raw = 0.0L;
+    if (cfg.arch == "gemma4") {
+        const size_t n_layers = static_cast<size_t>(std::max(1, cfg.n_layers));
+        const int shared = std::max(0, std::min(static_cast<int>(n_layers), cfg.shared_kv_layers));
+        const size_t owners = n_layers - static_cast<size_t>(shared);
+        for (size_t l = 0; l < owners; ++l) {
+            const bool swa = l < cfg.layer_is_swa.size() ? cfg.layer_is_swa[l] : false;
+            if (swa) continue;   // SWA owners on the native ring are static; global layers are VMM-paged
+            size_t kvh = default_kvh;
+            if (l < cfg.layer_kv_heads.size() && cfg.layer_kv_heads[l] > 0)
+                kvh = static_cast<size_t>(cfg.layer_kv_heads[l]);
+            const long double plane_raw = static_cast<long double>(capped_kv_heads_per_rank(kvh, num_cards)) *
+                                          global_hd * bytes_per_elem * 256.0L;
+            const size_t plane_bytes = plane_raw >= static_cast<long double>(std::numeric_limits<size_t>::max())
+                                           ? std::numeric_limits<size_t>::max()
+                                           : capped_kv_page_round_2mib(static_cast<size_t>(plane_raw));
+            const size_t pair_bytes = plane_bytes > std::numeric_limits<size_t>::max() / 2
+                                          ? std::numeric_limits<size_t>::max()
+                                          : plane_bytes * 2;
+            const size_t cur = raw >= static_cast<long double>(std::numeric_limits<size_t>::max())
+                                   ? std::numeric_limits<size_t>::max()
+                                   : static_cast<size_t>(raw);
+            raw = pair_bytes > std::numeric_limits<size_t>::max() - cur
+                      ? static_cast<long double>(std::numeric_limits<size_t>::max())
+                      : static_cast<long double>(cur + pair_bytes);
+        }
+    } else {
+        // qwen35 27B FP16 VMM: non-recurrent full-attention trunk layers (head-sharded across TP ranks).
+        // Round EACH K and V plane separately to the 2 MiB VMM page granule (e.g. 16 layers = 32 planes = 64 MiB).
+        const size_t n_trunk = cfg.n_trunk_layers() > 0
+                                   ? static_cast<size_t>(cfg.n_trunk_layers())
+                                   : static_cast<size_t>(std::max(1, cfg.n_layers));
+        const size_t interval = static_cast<size_t>(std::max(1, cfg.full_attn_interval));
+        for (size_t l = 0; l < n_trunk; ++l) {
+            bool rec = (l + 1) % interval != 0;
+            if (l < cfg.layer_is_recurrent.size()) rec = cfg.layer_is_recurrent[l];
+            if (rec) continue;
+            const long double plane_raw = static_cast<long double>(capped_kv_heads_per_rank(default_kvh, num_cards)) *
+                                          global_hd * bytes_per_elem * 256.0L;
+            const size_t plane_bytes = plane_raw >= static_cast<long double>(std::numeric_limits<size_t>::max())
+                                           ? std::numeric_limits<size_t>::max()
+                                           : capped_kv_page_round_2mib(static_cast<size_t>(plane_raw));
+            const size_t pair_bytes = plane_bytes > std::numeric_limits<size_t>::max() / 2
+                                          ? std::numeric_limits<size_t>::max()
+                                          : plane_bytes * 2;
+            const size_t cur = raw >= static_cast<long double>(std::numeric_limits<size_t>::max())
+                                   ? std::numeric_limits<size_t>::max()
+                                   : static_cast<size_t>(raw);
+            raw = pair_bytes > std::numeric_limits<size_t>::max() - cur
+                      ? static_cast<long double>(std::numeric_limits<size_t>::max())
+                      : static_cast<long double>(cur + pair_bytes);
+        }
+    }
+    if (raw >= static_cast<long double>(std::numeric_limits<size_t>::max()))
+        return std::numeric_limits<size_t>::max();
+    return std::max<size_t>(kCappedKvMinVmmBytes, static_cast<size_t>(raw));
+}
+
 } // namespace
+
+// Load-time guard for simulated smaller cards (B70_VRAM_CAP_MIB). Compiled into this TU in normal, dynamic-pack
+// and Xe-LPG builds alike; never returns a device handle to the host-only CLI TU.
+bool check_capped_vram_min_kv(const ModelConfig& cfg, const std::vector<int>& cards, bool q8_kv, bool fp4_kv,
+                              const std::vector<size_t>& graph_min_uncommitted_kv_per_rank) {
+    const char* raw = std::getenv("B70_VRAM_CAP_MIB");
+    if (!raw || !*raw) return true;   // normal non-capped loads are untouched
+    try {
+        const auto caps_mib = parse_vram_cap_mib(raw, cards.size(), "B70_VRAM_CAP_MIB");
+        const auto gpus = enumerate_intel_gpus();
+        const long double bytes_per_elem = fp4_kv ? 0.5625L : (q8_kv ? 1.0625L : 2.0L);
+        const bool fallback_vmm_lazy = capped_kv_is_vmm_lazy(cfg, q8_kv, cards.size());
+        const size_t fallback_min_kv_bytes = capped_kv_min_uncommitted_per_rank(cfg, q8_kv, bytes_per_elem, cards.size());
+        const size_t reserve = DeviceContext::reserve_bytes();
+        for (size_t r = 0; r < caps_mib.size() && r < cards.size(); ++r) {
+            const int c = cards[r];
+            if (c < 0 || c >= static_cast<int>(gpus.size())) continue;
+            const sycl::device& dev = gpus[static_cast<size_t>(c)];
+            const size_t hw_total = dev.get_info<sycl::info::device::global_mem_size>();
+            const size_t cap_bytes = compute_vram_cap_bytes(caps_mib[r], hw_total);
+            if (cap_bytes == 0) continue;   // cap >= hardware VRAM is not an active cap on this rank
+            if (!dev.has(sycl::aspect::ext_intel_free_memory)) {
+                std::fprintf(stderr,
+                             "[b70_engine] FATAL: card %d has an active B70_VRAM_CAP_MIB cap (%u MiB) but does not "
+                             "report ext_intel_free_memory; refusing @@READY (cannot verify capped free VRAM above "
+                             "the engine reserve).\n",
+                             c, static_cast<unsigned>(caps_mib[r]));
+                return false;
+            }
+            const bool have_graph_exact = r < graph_min_uncommitted_kv_per_rank.size() &&
+                                          graph_min_uncommitted_kv_per_rank[r] != std::numeric_limits<size_t>::max();
+            const size_t min_kv_bytes = have_graph_exact ? graph_min_uncommitted_kv_per_rank[r] : fallback_min_kv_bytes;
+            const bool vmm_lazy = have_graph_exact ? (min_kv_bytes > 0) : fallback_vmm_lazy;
+            const size_t hw_free = dev.get_info<sycl::ext::intel::info::device::free_memory>();
+            const auto headroom = capped_vram_kv_headroom_bytes(hw_total, hw_free, caps_mib[r], reserve);
+            if (!headroom) continue;
+            const bool fits = vmm_lazy ? (*headroom >= min_kv_bytes) : (*headroom > 0);
+            if (!fits) {
+                const size_t vram_limit = compute_vram_limit(compute_total_mem(hw_total, cap_bytes), reserve);
+                std::fprintf(stderr,
+                             "[b70_engine] FATAL: B70_VRAM_CAP_MIB=%s leaves only %.2f MiB free above the engine "
+                             "VRAM reserve on card %d (capped vram_limit=%.2f MiB), cannot fit minimum viable KV "
+                             "(%.2f MiB%s); increase B70_VRAM_CAP_MIB or reduce model/context size.\n",
+                             raw, double(*headroom) / (1024.0 * 1024.0), c,
+                             double(vram_limit) / (1024.0 * 1024.0), double(min_kv_bytes) / (1024.0 * 1024.0),
+                             vmm_lazy ? " uncommitted for 256 tokens" : "");
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[b70_engine] FATAL: B70_VRAM_CAP_MIB load-time VRAM check failed: %s\n", e.what());
+        return false;
+    }
+}
 
 std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots) {

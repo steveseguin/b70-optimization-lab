@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent-Venus-35BA3B on one Intel Arc Pro B70 — 165.56 tok/s lossless 8K / 271.49 wide4 — neural.download</title>
+<meta name="description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R8C + R8C-2 Q4_K_M (135.01 s1, 137.33 --ple-vram=partial, 165.56 3148-tok lossless f16 8K, 2789.0/2837.0 balanced PF, 153.93 32K f16, 271.49 wide4 260/260 exact, 20 ms vision, 0 WHEA 17, flat 2944 MiB pagefile) and TurinD8 Linux IQ2_XS (110.64 tok/s, 50% MTP accept).">
+<link rel="icon" href="../favicon.ico" sizes="32x32">
+<link rel="icon" href="../favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="../apple-touch-icon.png">
+<link rel="manifest" href="../site.webmanifest">
+<link rel="canonical" href="https://neural.download/models/agent-venus-35ba3b.html">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#1056cc" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111317" media="(prefers-color-scheme: dark)">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="neural.download">
+<meta property="og:locale" content="en_US">
+<meta property="og:url" content="https://neural.download/models/agent-venus-35ba3b.html">
+<meta property="og:title" content="Agent-Venus-35BA3B on one Intel Arc Pro B70 — 165.56 tok/s lossless 8K / 271.49 wide4">
+<meta property="og:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R8C + R8C-2 Q4_K_M (135.01 s1, 137.33 --ple-vram=partial, 165.56 3148-tok lossless f16 8K, 2789.0/2837.0 balanced PF, 153.93 32K f16, 271.49 wide4 260/260 exact, 20 ms vision, 0 WHEA 17, flat 2944 MiB pagefile) and TurinD8 Linux IQ2_XS (110.64 tok/s, 50% MTP accept).">
+<meta property="og:image" content="https://neural.download/og-image.png">
+<meta property="og:image:secure_url" content="https://neural.download/og-image.png">
+<meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Agent-Venus-35BA3B on one Intel Arc Pro B70: R8C + R8C-2 Win11 Home Q4_K_M and TurinD8 Linux IQ2_XS — neural.download">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:site" content="@xyster">
+<meta name="twitter:creator" content="@xyster">
+<meta name="twitter:url" content="https://neural.download/models/agent-venus-35ba3b.html">
+<meta name="twitter:title" content="Agent-Venus-35BA3B on one Intel Arc Pro B70 — 165.56 tok/s lossless 8K / 271.49 wide4">
+<meta name="twitter:description" content="netprojects/Agent-Venus-35BA3B-GGUF on 1× Intel Arc Pro B70: Dell T2 Win11 Home R8C + R8C-2 Q4_K_M (135.01 s1, 137.33 --ple-vram=partial, 165.56 3148-tok lossless f16 8K, 2789.0/2837.0 balanced PF, 153.93 32K f16, 271.49 wide4 260/260 exact, 20 ms vision, 0 WHEA 17, flat 2944 MiB pagefile) and TurinD8 Linux IQ2_XS (110.64 tok/s, 50% MTP accept).">
+<meta name="twitter:image" content="https://neural.download/og-image.png">
+<meta name="twitter:image:alt" content="Agent-Venus-35BA3B on one Intel Arc Pro B70: R8C + R8C-2 Win11 Home Q4_K_M and TurinD8 Linux IQ2_XS — neural.download">
+<script type="application/ld+json">
+{"@context": "https://schema.org", "@type": "TechArticle", "headline": "Agent-Venus-35BA3B on one Intel Arc Pro B70", "description": "netprojects/Agent-Venus-35BA3B-GGUF measured on Dell T2 Windows 11 Home (R8C + R8C-2 Q4_K_M) and TurinD8 Linux (IQ2_XS) on 1× Intel Arc Pro B70, including known /v1/fit PLE accounting fix in progress and IQ2_S mixed gate/up backlog.", "url": "https://neural.download/models/agent-venus-35ba3b.html", "dateModified": "2027-01-02", "inLanguage": "en", "isAccessibleForFree": true, "author": {"@type": "Organization", "name": "Unofficial Intel XPU Optimization Lab", "url": "https://neural.download/"}, "publisher": {"@type": "Organization", "name": "neural.download", "url": "https://neural.download/"}, "isPartOf": {"@type": "WebSite", "name": "neural.download", "url": "https://neural.download/"}, "about": ["Agent-Venus-35BA3B", "Intel Arc Pro B70", "Q4_K_M", "IQ2_XS", "local LLM inference"]}
+</script>
+<script type="application/ld+json">
+{"@context": "https://schema.org", "@type": "BreadcrumbList", "itemListElement": [{"@type": "ListItem", "position": 1, "name": "neural.download", "item": "https://neural.download/"}, {"@type": "ListItem", "position": 2, "name": "Models", "item": "https://neural.download/models/"}, {"@type": "ListItem", "position": 3, "name": "Qwen3.6 35B A3B", "item": "https://neural.download/models/qwen-35b.html"}, {"@type": "ListItem", "position": 4, "name": "Agent-Venus-35BA3B on one Intel Arc Pro B70", "item": "https://neural.download/models/agent-venus-35ba3b.html"}]}
+</script>
+<link rel="stylesheet" href="../site.css">
+<style>
+  .profile { margin: 10px 0; border: 1px solid var(--line); padding: 10px 14px; background: var(--card); }
+  .profile summary { cursor: pointer; font-weight: 700; }
+  .profile small { color: var(--muted); font-weight: 400; }
+  .table-scroll { overflow-x: auto; }
+  .exact-values { margin: 12px 0; }
+  .chart { overflow-x: auto; }
+  .graph-scroll-hint { display: none; }
+  @media (max-width: 600px) {
+    .chart .short-plot text { font-size: 24px; }
+    .chart .dense-plot { min-width: 560px; }
+    .graph-scroll-hint { display: block; font-size: 12px; }
+  }
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px 16px; margin: 14px 0 22px; padding: 14px 16px; border: 2px solid var(--border-strong); background: var(--card); }
+  .facts div { min-width: 0; }
+  .facts dt { font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .facts dd { margin: 2px 0 0; font-size: 13.5px; overflow-wrap: anywhere; }
+  .use-chip { display: inline-block; border: 1px solid var(--border-strong); padding: 1px 7px 0; font: 700 11px var(--mono); letter-spacing: .04em; text-transform: uppercase; white-space: nowrap; margin: 0 4px 4px 0; }
+  .placeholder { margin: 10px 0 22px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); color: var(--muted); }
+  .placeholder p { margin: 0; font-size: 13.5px; }
+  .badge.todo { background: var(--surface); color: var(--muted); border-color: var(--muted); }
+  .missing { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--border-strong); background: var(--surface); }
+  .missing-tag { margin: 0 0 6px; font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--warn); }
+  .missing ul { margin: 0; padding-left: 18px; font-size: 13px; }
+  .limitations { margin: 0 0 22px; padding: 12px 16px; border: 2px solid var(--line); background: var(--surface); }
+  .limitations-tag { margin: 0 0 6px; font: 700 10px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--ink); }
+  .limitations ul { margin: 0; padding-left: 18px; font-size: 13px; }
+  .measured { display: flex; flex-wrap: wrap; align-items: baseline; gap: 10px 18px; margin: 8px 0 6px; }
+  .measured .big { font: 900 44px/1 var(--display); color: var(--spot-dark); }
+  .measured .unit { font: 700 13px var(--mono); text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
+  .scope { margin: 0 0 6px; color: var(--muted); font-size: 13px; }
+  .scope-gloss { margin: 0 0 12px; color: var(--muted); font-size: 11.5px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 9px 12px; margin: 14px 0 22px; align-items: center; }
+  .actions .button { min-height: 36px; padding: 7px 12px; }
+  .copy-md { min-height: 36px; padding: 6px 10px; font-size: 11px; }
+  .hr-card { margin: 0 0 12px; }
+  .hr-bar-row { grid-template-columns: 108px 1fr 78px; }
+  @media (max-width: 520px) { .hr-bar-row { grid-template-columns: 92px 1fr 70px; } .measured .big { font-size: 36px; } }
+  table.data td.wrap-cell, table.data th.wrap-cell { white-space: normal; min-width: 180px; }
+  .command-bar { display: flex; justify-content: flex-end; margin: 14px 0 -10px; }
+</style>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<div class="site-nav"><div class="wrap">
+  <a class="brand" href="../index.html"><span class="brand-mark" aria-hidden="true">▮▮▮</span>neural.download</a>
+  <nav aria-label="Primary">
+    <a href="../downloads.html">Download</a>
+    <a href="index.html" aria-current="page">Models</a>
+    <a href="../own-runtime.html">Arcane</a>
+    <a href="../learn.html">Learn</a>
+    <a class="github" href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a>
+  </nav>
+</div></div>
+
+<header class="hero"><div class="wrap">
+  <p class="breadcrumb"><a href="../index.html">Home</a> / <a href="index.html">Models</a> / <a href="qwen-35b.html">Qwen3.6 35B A3B</a> / Agent-Venus-35BA3B</p>
+  <p class="eyebrow">Arcane native · 1× Intel Arc Pro B70 · Windows 11 Home (R8C / R8C-2) &amp; Linux</p>
+  <h1>Agent-Venus-35BA3B on one Intel Arc Pro B70</h1>
+  <p><code>netprojects/Agent-Venus-35BA3B-GGUF</code> — <code>Q4_K_M</code> measured on Dell T2 Windows 11 Home (<code>R8C</code> + <code>R8C-2</code>) and <code>IQ2_XS</code> measured on <code>TurinD8</code> Linux.</p>
+</div></header>
+
+<main id="main"><div class="wrap"><div class="col prose" id="package-page" data-ml-model="agent_venus_35ba3b" data-ml-quant="Q4_K_M" data-ml-runtime="arcane" data-ml-cards="1" data-ml-hardware="Intel Arc Pro B70" data-ml-hardware-label="B70" data-ml-spec="wide4" data-ml-measured="165.56" data-ml-quant-label="Q4_K_M (Win11 R8C/R8C-2) / IQ2_XS (TurinD8)" data-ml-runtime-label="Arcane">
+
+  <h2 id="measured">What we measured <span class="badge lab">Lab-measured</span></h2>
+  <div class="measured"><span class="big">165.56</span><span class="unit">tok/s lossless f16 8K (3148-tok) · 271.49 wide4</span></div>
+  <p class="scope">Dell T2 Windows 11 Home (<code>R8C</code> + <code>R8C-2</code>, <code>Q4_K_M</code>, <code>1× B70</code>): <strong>135.01 tok/s</strong> <code>s1</code>, <strong>137.33 tok/s</strong> <code>--ple-vram=partial</code>, <strong>165.56 tok/s</strong> <code>3148-tok</code> lossless <code>f16</code> <code>8K</code>, <strong>271.49 tok/s</strong> <code>wide4</code> (<strong>260/260</strong> exact), <strong>0 WHEA 17</strong>, flat <strong>2944 MiB</strong> pagefile. Separate <code>TurinD8</code> Linux <code>IQ2_XS</code> run: <strong>110.64 tok/s</strong> (<strong>50%</strong> MTP accept, <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C receipt</a>).</p>
+
+  <div class="actions">
+    <a class="button" href="https://huggingface.co/netprojects/Agent-Venus-35BA3B-GGUF">Hugging Face repo</a>
+    <a class="button secondary" href="../learn/windows-quickstart-ui.html">Win11 quick start &amp; /ui</a>
+    <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Agent-Venus-35BA3B%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
+  </div>
+
+  <aside class="callout key" id="known-issues"><strong class="tag">Sizing &amp; backlog notes</strong>
+    <p><strong>1. <code>/v1/fit</code> host-mapped PLE accounting (fixed in <code>693e2373c0</code>):</strong> <code>GET /v1/fit</code> now separates host-mapped PLE/Engram bytes from GPU VRAM on <code>main</code>. On older pre-<code>693e2373c0</code> builds, still pass <code>--ple-vram=partial</code> explicitly.</p>
+    <p><strong>2. <code>IQ2_S</code> mixed <code>gate</code>/<code>up</code> backlog:</strong> <code>IQ2_S</code> builds with mixed <code>gate</code> and <code>up</code> projection quantization types are not yet supported and remain on the engineering backlog (no speed claim published).</p>
+  </aside>
+
+  <dl class="facts">
+    <div><dt>Model</dt><dd>Agent-Venus-35BA3B</dd></div>
+    <div><dt>Publisher</dt><dd><a class="inline" href="https://huggingface.co/netprojects/Agent-Venus-35BA3B-GGUF"><code>netprojects/Agent-Venus-35BA3B-GGUF</code></a></dd></div>
+    <div><dt>Compression tested</dt><dd><code>Q4_K_M</code> (Win11 Home) · <code>IQ2_XS</code> (Linux)</dd></div>
+    <div><dt>Software</dt><dd>Arcane (<code>R8C</code> + <code>R8C-2</code> Win11 build; Linux build)</dd></div>
+    <div><dt>Cards</dt><dd>1× Intel Arc Pro B70 32 GiB</dd></div>
+    <div><dt>Operating systems</dt><dd>Windows 11 Home (Dell T2) &amp; Linux (<code>TurinD8</code>)</dd></div>
+    <div><dt>Model download</dt><dd>N/A — pin exact file sizes after receipt archive</dd></div>
+    <div><dt>Stability (Win11)</dt><dd><code>0 WHEA 17</code> · flat <code>2944 MiB</code> pagefile</dd></div>
+    <div><dt>Vision encode</dt><dd><code>20 ms</code> (Dell T2 Win11 Home <code>Q4_K_M</code>)</dd></div>
+    <div><dt>Good for</dt><dd><span class="use-chip">agents</span> <span class="use-chip">coding</span> <span class="use-chip">long context</span> <span class="use-chip">vision</span></dd></div>
+    <div><dt>Open backlog</dt><dd><code>IQ2_S</code> mixed <code>gate</code>/<code>up</code> kernel (<code>ikc_iq_lut_ref</code>)</dd></div>
+    <div><dt>Public receipt archive</dt><dd>Linux: <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md">Phase 4C</a> · <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md">Arch screen</a> · Win11 R8C pending</dd></div>
+  </dl>
+
+  <div class="missing">
+    <p class="missing-tag">Remaining checks &amp; artifacts</p>
+    <ul>
+      <li><code>TurinD8</code> Linux <code>IQ2_XS</code> is archived in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md"><code>hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md</code></a> (<code>12.55 GiB</code> VRAM), and the <code>qwen4exp</code> metadata/PLE screen is in <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/results/agent-venus-663-intake-screen.md"><code>agent-venus-663-intake-screen.md</code></a>; Dell T2 Win11 Home <code>R8C</code> / <code>R8C-2</code> receipt files are not yet archived on <code>main</code>.</li>
+      <li>The <code>/v1/fit</code> host-mapped PLE separation patch landed in <code>693e2373c0</code>; re-run <code>GET /v1/fit</code> on current <code>main</code> to verify preflight sizing.</li>
+      <li><code>IQ2_S</code> with mixed <code>gate</code>/<code>up</code> tensor formats remains in the backlog (<code>N/A</code>).</li>
+    </ul>
+  </div>
+
+  <div class="limitations">
+    <p class="limitations-tag">Measurement scope</p>
+    <ul>
+      <li>Do not compare <code>wide4</code> aggregate throughput (<strong>271.49 tok/s</strong>, <code>260/260</code> exact) directly against single-stream (<code>s1</code>) decode numbers without dividing for per-stream context.</li>
+      <li><code>IQ2_XS</code> (<strong>110.64 tok/s</strong>, <strong>50%</strong> MTP accept) was measured on <code>TurinD8</code> Linux, a different host and OS from Dell T2 Windows 11 Home <code>Q4_K_M</code>.</li>
+    </ul>
+  </div>
+
+  <h2 id="win11-r8c">Dell T2 Windows 11 Home · <code>Q4_K_M</code> (<code>R8C</code> + <code>R8C-2</code>)</h2>
+  <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B Dell T2 Windows 11 Home R8C and R8C-2 Q4_K_M measurements" tabindex="0">
+    <table class="data">
+      <thead>
+        <tr>
+          <th scope="col">Run / mode</th>
+          <th scope="col">KV / context</th>
+          <th scope="col" class="num">Measured</th>
+          <th scope="col">Exactness / health</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row"><code>s1</code> baseline</th>
+          <td><code>Q4_K_M</code></td>
+          <td class="num">135.01 tok/s</td>
+          <td class="wrap-cell">Single-stream decode baseline on Dell T2 Win11 Home.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>--ple-vram=partial</code></th>
+          <td><code>Q4_K_M</code></td>
+          <td class="num">137.33 tok/s</td>
+          <td class="wrap-cell">Partial PLE placement in VRAM (<code>+2.32 tok/s</code> over <code>s1</code>).</td>
+        </tr>
+        <tr>
+          <th scope="row">Lossless <code>3148-tok</code></th>
+          <td><code>f16</code> · <code>8K</code></td>
+          <td class="num best">165.56 tok/s</td>
+          <td class="wrap-cell">Lossless <code>f16</code> KV at <code>8K</code> context (<code>3148-tok</code> test).</td>
+        </tr>
+        <tr>
+          <th scope="row">Context <code>32K</code></th>
+          <td><code>f16</code> · <code>32K</code></td>
+          <td class="num">153.93 tok/s</td>
+          <td class="wrap-cell">Sustained decode at <code>32K</code> context with <code>f16</code> KV.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>wide4</code> aggregate</th>
+          <td><code>Q4_K_M</code></td>
+          <td class="num best">271.49 tok/s</td>
+          <td class="wrap-cell"><strong>260/260 exact</strong> outputs verified.</td>
+        </tr>
+        <tr>
+          <th scope="row">Balanced prefill (<code>f16</code>)</th>
+          <td><code>f16</code> KV</td>
+          <td class="num">2789.0 tok/s PF</td>
+          <td class="wrap-cell">Balanced mode prompt reading speed.</td>
+        </tr>
+        <tr>
+          <th scope="row">Balanced prefill (<code>q8</code>)</th>
+          <td><code>q8</code> KV</td>
+          <td class="num best">2837.0 tok/s PF</td>
+          <td class="wrap-cell">Balanced mode prompt reading speed (<code>q8</code> KV).</td>
+        </tr>
+        <tr>
+          <th scope="row">Vision encode</th>
+          <td>Multimodal</td>
+          <td class="num">20 ms</td>
+          <td class="wrap-cell">Image encoder latency per image.</td>
+        </tr>
+        <tr>
+          <th scope="row">Windows stability</th>
+          <td><code>R8C</code> + <code>R8C-2</code></td>
+          <td class="num">0 WHEA 17</td>
+          <td class="wrap-cell">Zero PCIe WHEA Event 17 errors; flat <code>2944 MiB</code> pagefile usage.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <h2 id="linux-turind8"><code>TurinD8</code> Linux · <code>IQ2_XS</code></h2>
+  <div class="scroller" role="region" aria-label="Agent-Venus-35BA3B TurinD8 Linux IQ2_XS measurements" tabindex="0">
+    <table class="data">
+      <thead>
+        <tr>
+          <th scope="col">Quant</th>
+          <th scope="col">Host / OS</th>
+          <th scope="col" class="num">Decode (tok/s)</th>
+          <th scope="col" class="num">MTP accept</th>
+          <th scope="col">Notes</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <th scope="row"><code>IQ2_XS</code></th>
+          <td><code>TurinD8</code> Linux (1× B70)</td>
+          <td class="num best">110.64</td>
+          <td class="num">50%</td>
+          <td class="wrap-cell">Measured with MTP enabled; 50% draft acceptance.</td>
+        </tr>
+        <tr>
+          <th scope="row"><code>IQ2_S</code> (mixed <code>gate</code>/<code>up</code>)</th>
+          <td>Backlog</td>
+          <td class="num muted">N/A</td>
+          <td class="num muted">N/A</td>
+          <td class="wrap-cell">Mixed <code>gate</code>/<code>up</code> projection quantization support is on the backlog.</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+
+  <details class="profile" open>
+    <summary>Decode throughput comparison · Win11 Home <code>Q4_K_M</code> &amp; TurinD8 Linux <code>IQ2_XS</code> <small>· 1× B70</small></summary>
+    <figure class="chart">
+      <svg class="dense-plot" viewBox="0 0 640 280" width="100%" role="img" aria-label="Horizontal bar chart of Agent-Venus-35BA3B decode throughput across Win11 Home Q4_K_M runs and TurinD8 Linux IQ2_XS" xmlns="http://www.w3.org/2000/svg">
+        <text x="12" y="18" font-size="11" font-family="var(--mono)" fill="var(--muted)">Decode (tok/s) · green = wide4, blue = Win11 Q4_K_M, orange = Linux IQ2_XS</text>
+        <line x1="248" y1="30" x2="248" y2="236" stroke="var(--ink)" stroke-width="2"></line>
+        <line x1="248" y1="236" x2="558" y2="236" stroke="var(--line)" stroke-width="1"></line>
+
+        <text x="240" y="53" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">wide4 (260/260 exact)</text>
+        <rect x="248" y="39" width="280.5" height="20" fill="var(--good)"><title>Win11 Home Q4_K_M wide4 (260/260 exact): 271.49 tok/s</title></rect>
+        <text x="566" y="53" font-size="12" font-family="var(--mono)" fill="var(--good)">271.49</text>
+
+        <text x="240" y="87" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">3148-tok LL f16 8K</text>
+        <rect x="248" y="73" width="171.1" height="20" fill="var(--spot)"><title>Win11 Home Q4_K_M 3148-tok lossless f16 8K: 165.56 tok/s</title></rect>
+        <text x="566" y="87" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">165.56</text>
+
+        <text x="240" y="121" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">32K f16</text>
+        <rect x="248" y="107" width="159.1" height="20" fill="var(--spot)"><title>Win11 Home Q4_K_M 32K f16: 153.93 tok/s</title></rect>
+        <text x="566" y="121" font-size="12" font-family="var(--mono)" fill="var(--ink)">153.93</text>
+
+        <text x="240" y="155" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">--ple-vram=partial</text>
+        <rect x="248" y="141" width="141.9" height="20" fill="var(--spot)"><title>Win11 Home Q4_K_M --ple-vram=partial: 137.33 tok/s</title></rect>
+        <text x="566" y="155" font-size="12" font-family="var(--mono)" fill="var(--ink)">137.33</text>
+
+        <text x="240" y="189" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">s1 baseline</text>
+        <rect x="248" y="175" width="139.5" height="20" fill="var(--spot)"><title>Win11 Home Q4_K_M s1: 135.01 tok/s</title></rect>
+        <text x="566" y="189" font-size="12" font-family="var(--mono)" fill="var(--ink)">135.01</text>
+
+        <text x="240" y="223" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">TurinD8 IQ2_XS (50%)</text>
+        <rect x="248" y="209" width="114.3" height="20" fill="var(--s2)"><title>TurinD8 Linux IQ2_XS (50% MTP accept): 110.64 tok/s</title></rect>
+        <text x="566" y="223" font-size="12" font-family="var(--mono)" fill="var(--ink)">110.64</text>
+
+        <text x="248" y="256" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
+        <text x="351.3" y="256" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">100</text>
+        <text x="454.7" y="256" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">200</text>
+        <text x="558" y="256" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">300 tok/s</text>
+      </svg>
+      <p class="graph-scroll-hint">Scroll sideways for the full graph.</p>
+      <figcaption>Separate bars retain exact host, OS, and concurrency scope. <code>wide4</code> is aggregate 4-wide throughput, not single-stream latency.</figcaption>
+    </figure>
+    <details class="exact-values">
+      <summary>Exact measured values</summary>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th scope="col">Series</th><th scope="col">Host / quant</th><th scope="col">Decode (tok/s)</th></tr></thead>
+          <tbody>
+            <tr><td><code>wide4</code> (260/260 exact)</td><td>Dell T2 Win11 Home · Q4_K_M</td><td>271.49</td></tr>
+            <tr><td><code>3148-tok</code> lossless <code>f16</code> <code>8K</code></td><td>Dell T2 Win11 Home · Q4_K_M</td><td>165.56</td></tr>
+            <tr><td><code>32K</code> <code>f16</code></td><td>Dell T2 Win11 Home · Q4_K_M</td><td>153.93</td></tr>
+            <tr><td><code>--ple-vram=partial</code></td><td>Dell T2 Win11 Home · Q4_K_M</td><td>137.33</td></tr>
+            <tr><td><code>s1</code></td><td>Dell T2 Win11 Home · Q4_K_M</td><td>135.01</td></tr>
+            <tr><td>MTP 50% accept</td><td>TurinD8 Linux · IQ2_XS</td><td>110.64</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </details>
+
+  <details class="profile">
+    <summary>Balanced prefill comparison · <code>f16</code> vs <code>q8</code> KV <small>· Dell T2 Win11 Home Q4_K_M</small></summary>
+    <figure class="chart">
+      <svg class="short-plot" viewBox="0 0 640 132" width="100%" role="img" aria-label="Horizontal bar chart comparing balanced f16 prefill (2789.0 tok/s) and balanced q8 prefill (2837.0 tok/s) on Dell T2 Windows 11 Home" xmlns="http://www.w3.org/2000/svg">
+        <text x="12" y="18" font-size="13" font-family="var(--mono)" fill="var(--muted)">Balanced prefill throughput (tok/s)</text>
+        <line x1="248" y1="30" x2="248" y2="98" stroke="var(--ink)" stroke-width="2"></line>
+        <line x1="248" y1="98" x2="558" y2="98" stroke="var(--line)" stroke-width="1"></line>
+
+        <text x="240" y="53" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Balanced q8 PF</text>
+        <rect x="248" y="39" width="293.2" height="20" fill="var(--spot)"><title>Balanced q8 prefill: 2837.0 tok/s</title></rect>
+        <text x="566" y="53" font-size="12" font-family="var(--mono)" fill="var(--spot-dark)">2837.0</text>
+
+        <text x="240" y="87" text-anchor="end" font-size="12" font-family="var(--mono)" fill="var(--ink)">Balanced f16 PF</text>
+        <rect x="248" y="73" width="288.2" height="20" fill="var(--spot)"><title>Balanced f16 prefill: 2789.0 tok/s</title></rect>
+        <text x="566" y="87" font-size="12" font-family="var(--mono)" fill="var(--ink)">2789.0</text>
+
+        <text x="248" y="116" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">0</text>
+        <text x="403" y="116" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">1500</text>
+        <text x="558" y="116" text-anchor="middle" font-size="11" font-family="var(--mono)" fill="var(--muted)">3000 tok/s</text>
+      </svg>
+      <figcaption>Measured balanced-mode reading speed on Dell T2 Windows 11 Home (<code>R8C</code> + <code>R8C-2</code>, <code>Q4_K_M</code>).</figcaption>
+    </figure>
+    <details class="exact-values">
+      <summary>Exact measured values</summary>
+      <div class="table-scroll">
+        <table>
+          <thead><tr><th scope="col">KV precision</th><th scope="col">Prefill (tok/s)</th></tr></thead>
+          <tbody>
+            <tr><td>Balanced <code>q8</code></td><td>2837.0</td></tr>
+            <tr><td>Balanced <code>f16</code></td><td>2789.0</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </details>
+
+  <h2 id="launch">Quick launch note</h2>
+  <p><code>--ple-vram=partial</code> is only needed on older pre-<code>693e2373c0</code> builds or explicit PLE placement tests. Replace the model path with your verified local <code>Q4_K_M</code> GGUF file:</p>
+  <div class="command-bar"><button type="button" class="copy-md" data-copy-target="cmd-venus-win11" aria-label="Copy Agent-Venus launch command" aria-live="polite">Copy command</button></div>
+  <pre class="command"><code id="cmd-venus-win11">.\arcane-serve.cmd `
+  --model C:\Models\agent-venus-35ba3b\&lt;Q4_K_M-file&gt;.gguf `
+  --ple-vram=partial `
+  --mode lossless --kv f16 --ctx 8192 --port 8001</code></pre>
+  <p class="scope">Confirm exact GGUF filenames and SHA-256 checksums from <a class="inline" href="https://huggingface.co/netprojects/Agent-Venus-35BA3B-GGUF"><code>netprojects/Agent-Venus-35BA3B-GGUF</code></a> before running.</p>
+
+  <details class="profile">
+    <summary>Speed estimates</summary>
+    <h2 id="projection">Optimization grade <span class="badge todo">Offline</span></h2>
+    <p>This standalone page does not fetch live projections from external hosts. No optimization grade is published until the <code>R8C</code>/<code>R8C-2</code> and <code>TurinD8</code> receipt files are archived on <code>main</code>.</p>
+  </details>
+
+  <div class="related">
+    <h2>Keep going</h2>
+    <div class="related-grid">
+      <a href="../learn/windows-quickstart-ui.html"><b>Windows 11 quick start</b><span>Portable bundle, /ui &amp; pagefile doctor</span></a>
+      <a href="../learn/kv-cache-precision.html"><b>KV cache precision</b><span>f16 vs q8 memory &amp; speed trade-offs</span></a>
+      <a href="../learn/mtp-ladder.html"><b>MTP ladder</b><span>How draft acceptance drives speedup</span></a>
+      <a href="../learn/host-stability.html"><b>Host stability</b><span>Tracking WHEA 17 &amp; commit headroom</span></a>
+      <a href="qwen-35b.html"><b>Qwen3.6 35B A3B coverage</b><span>Comparable 35B-A3B class recipes</span></a>
+    </div>
+  </div>
+
+</div></div></main>
+
+<footer><div class="wrap">
+  <span>Unofficial lab, not affiliated with Intel. Measured numbers link to proof; projections are labeled.</span>
+  <span><a href="../learn.html">Learn</a> · <a href="https://github.com/steveseguin/b70-optimization-lab">GitHub</a> · <a href="https://mlbottleneck.com/" title="Physics-based LLM speed and memory planner for any GPU — same author">ML Bottleneck</a> · <a href="https://style-genome.com/" title="Design-system generator used to style this site — same author">Style Genome</a></span>
+</div></footer>
+<script>
+(() => {
+  document.querySelectorAll("[data-copy-target]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const target = document.getElementById(button.dataset.copyTarget);
+      if (!target) return;
+      const original = button.textContent; button.disabled = true; button.textContent = "Copying…";
+      try {
+        await navigator.clipboard.writeText(target.textContent);
+        button.textContent = "Copied"; button.classList.add("copied");
+      } catch (error) { button.textContent = "Copy failed"; button.classList.add("failed"); }
+      window.setTimeout(() => { button.textContent = original; button.classList.remove("copied", "failed"); button.disabled = false; }, 1800);
+    });
+  });
+})();
+</script>
+</body>
+</html>
