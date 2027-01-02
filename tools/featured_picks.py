@@ -12,6 +12,69 @@ GITHUB = 'https://github.com/steveseguin/b70-optimization-lab/blob/main/'
 START = '<!-- BEGIN GENERATED FEATURED PICKS -->'
 END = '<!-- END GENERATED FEATURED PICKS -->'
 PROFILE_DIR = 'data/profiles/2026-10-10/'
+# One plain line on what a pick is for, and its main limit. The evidence stays under "Test details".
+PLAIN = {
+    'qwen38-27b-autoround-int4-b70': (
+        'Everyday chat and code, on one card or two.',
+        'Only tested on our own machines, not on a fresh install.'),
+    'qwen38-27b-fp8-vllm-tp1-b70': (
+        'Longer documents on one card, with the official weights and full 16-bit KV.',
+        'Measured with prompts up to 16K tokens. Its 32K setting has no speed test.'),
+    'gemma4-26b-a4b-q8-b70-125tps-20260701': (
+        'Fast replies for one person, on one card.',
+        'An older record. Some of its exact software versions are missing.'),
+    'qwen38-flash-next-fp8-tp4-mtp1-exactgdn-b70-47tps-20260913': (
+        'A larger model for harder reasoning and agent work.',
+        'An expert setup, with no installer yet.'),
+    'laguna-s-2.1-int4-b70-125tps-20260731': (
+        'Coding, if you have four cards.',
+        'An older record, from 13 prompts on one server start.'),
+    'qwen38-27b-fp8-vllm-tp2-asrock-b70': (
+        'Many people chatting at once.',
+        'Tested with short prompts, on one server start.'),
+    'minimax-h3-pruned-bf16-tp2-b70-20261004': (
+        'Separate video clips with sound.',
+        'Hard to repeat for now: the public build and the baseline data are incomplete.'),
+    'ltx25-continuation-stream-b70-145f-20261010': (
+        'One video with sound that keeps going.',
+        'Not proven to run around the clock, and the public build is incomplete.'),
+    'sc117-iq3s-b70-research-draft-20261028': (
+        'Very long prompts, up to a 262K context.',
+        'A research setup for experts, with no installer.'),
+    'minimax-m27-b70-89tps-20260520': (
+        'A much bigger model, at 229B.',
+        'An older record with a 2K context. The 32K setup is slower.'),
+    'muse-glimmer-30b-q8-woq-b70-100tps-20260813': (
+        'Muse Glimmer with 8-bit weights.',
+        'Too big for one card. The speed comes from three prompts.'),
+    'lfm25-24b-a2b-q8-b70': (
+        'A 24B model that uses about 2B per token.',
+        'Only tested on our own machines, not on a fresh install.'),
+    'ornith-15-35b-a3b-q4km-b70': (
+        'A 35B model that uses about 3B per token.',
+        'Answers differed between fresh starts, so this speed isn’t certified.'),
+    'nemotron-35-lightning-30b-a3b-b70': (
+        'A 30B model that uses about 3B per token.',
+        'Repeats differed, and it passed two of three answer checks.'),
+    'deepseek-v4-research': (
+        'A trimmed 180B DeepSeek V4, for research.',
+        'The trimmed model isn’t the original, so its answers can differ.'),
+    'qwen35-9b-w4a16-b70': (
+        'Compact chat, with 4-bit weights.',
+        'The speed comes from one check with a 300-token prompt.'),
+    'qwen35-9b-fp8-b70': (
+        'Compact chat, with 8-bit weights.',
+        'The speed comes from one check with a 300-token prompt.'),
+    'ornith-15-9b-q8-b70': (
+        'A 9B chat model.',
+        'Answers differed between fresh starts, and it passed two of three answer checks.'),
+    'qwen35-4b-w4a16-b70': (
+        'Lighter tasks.',
+        'Answers changed when several people used it at once.'),
+    'lfm25-26b-q8-b70': (
+        'Very light tasks, at 2.6B.',
+        'The October setup failed its quick answer check.'),
+}
 SC117_SERVICE = 'experiments/own-xpu-runtime/gsq-rco-iq3s/service-speed/d-mtp-fp8/suite/f32-suite-51f32b2655cc-ctx65536-split23.json'
 SC117_TP_TWO = 'experiments/own-xpu-runtime/research/tp/target-head-split-2026-10-29/results/arm-two/suite.json'
 SC117_TP_BEST = ['experiments/own-xpu-runtime/research/hc-kernels-2026-10-30/suite/results/suite/arm-tptsxqckhhc-r3-c65536/suite.json', 'experiments/own-xpu-runtime/research/hc-kernels-2026-10-30/suite/results/suite/arm-tptsxqckhhc-r4-c65536/suite.json']
@@ -127,7 +190,6 @@ def groups(catalog):
         'Qwen3.8 Flash-Next 125B-A6B', 'Certified lossless result · four cards',
         'The large FP8 flagship, with about 6B parameters active per token. Accepted draft tokens '
         'are verified by the unchanged target. Exact-output and quality evidence are bound to the record.')
-    flash['metrics'][0]['digits'] = 6
     flash['note'] = 'Cold realistic suite; one user, full BF16 KV. Certified result; expert lab replay, portable installer still incomplete.'
     shared = pick('qwen38-27b-fp8-vllm-tp2-asrock-b70', 'Qwen3.8 27B FP8 · shared chat',
         'Exact tested outputs · multi-user speed not certified',
@@ -136,7 +198,7 @@ def groups(catalog):
     shared_path = 'experiments/qwen38-27b-b70/data/2026-10-07-fp8-two-card-multi-user/summary.json'
     shared['metrics'] = [measurement(shared_path, ['strict', 'decode_tokens_s'], scope='single-user MTP5', digits=2),
         measurement(shared_path, ['multi_user', 'suites', 'short', 'passes', 4, 'tok_s_together'],
-                    label='64 people', scope='combined; short prompts, MTP0', digits=0, scale=1400)]
+                    label='64 people, total', scope='short prompts, no draft', digits=0, scale=1400)]
     shared['note'] = '64-user passes: 875.31 and 875.05 tok/s, 128 output tokens per user, same server. No fresh-server speed certification; not long input for every user.'
     minimax = pick('minimax-m27-b70-89tps-20260520', 'MiniMax M2.7 · 229B INT4',
         'Historical quality-gated record · four cards',
@@ -239,6 +301,8 @@ def groups(catalog):
              'Independent video clips with audio on two cards', 'Continuing video with audio']
     for p, role in zip(featured, roles):
         p['role'] = role
+    shared['lead_bars'] = 2
+    int4['lead_bars'] = 2
     int4['why'] = ('Start here for everyday chat and code, on one card or two. A recent dense 27B model '
                    'from the widely used Qwen family, with an optimized INT4 recipe. '
                    'On both card counts every test answer matched plain decoding.')
@@ -262,33 +326,51 @@ def groups(catalog):
             ('small-quick', 'Small and quick · under 9B', small[3:])]
 
 
-def render_pick(pick, rank):
-    research = ' research' if pick['research'] else ''
-    metrics = []
-    for m in pick['metrics']:
-        # Each bar links to the source of its own value; no implied certification.
-        width = 100 * m['value'] / m['scale']
-        if width > 100:
-            raise ValueError('Featured scale must include every measurement')
-        metrics.append(f'<div class="pick-bar-row"><span class="pick-bar-label">{esc(m["label"])}</span>'
+def render_bar(m, scope=True):
+    # The sources are linked once under "Test details"; no implied certification.
+    width = 100 * m['value'] / m['scale']
+    if width > 100:
+        raise ValueError('Featured scale must include every measurement')
+    return (f'<div class="pick-bar-row"><span class="pick-bar-label">{esc(m["label"])}</span>'
             f'<div class="pick-track" aria-hidden="true"><div class="pick-fill" style="width:{width:.2f}%"></div></div>'
-            f'<span class="pick-val"><a href="{GITHUB}{esc(m["evidence"])}">{m["value"]:,.{m["digits"]}f} {esc(m["unit"])}</a>'
-            f'<small>{esc(m["scope"])}</small></span></div>')
+            f'<span class="pick-val"><b>{m["value"]:,.{m["digits"]}f} {esc(m["unit"])}</b>'
+            + (f'<small>{esc(m["scope"])}</small>' if scope else '') + '</span></div>')
+
+
+def render_pick(pick, rank):
+    """One line on the use, the speed and the main limit. Everything else is folded."""
+    research = ' research' if pick['research'] else ''
+    use, limit = PLAIN[pick['id']]
+    shown = pick['metrics'][:pick.get('lead_bars', 1)]
+    lead = [render_bar(m, scope=False) for m in shown]
     if pick.get('observation'):
         label, evidence = pick['observation']
-        metrics.append(f'<p class="pick-note"><a href="{GITHUB}{esc(evidence)}">{esc(label)}</a></p>')
+        data = ' (JSON)' if evidence.endswith('.json') else ''
+        lead.append(f'<p class="pick-note"><a href="{GITHUB}{esc(evidence)}">{esc(label)}{data}</a></p>')
+    more = [render_bar(m) for m in pick['metrics'][len(shown):]]
+    if more:
+        more = [f'<div class="pick-bars">{"".join(more)}</div>']
+    scopes = [f'{m["label"]}: {m["scope"]}' for m in shown if m['scope']]
+    if scopes:
+        more.append(f'<p class="pick-note">Speed shown above. {esc(". ".join(scopes))}.</p>')
     if not any(m['label'].startswith('Reads a prompt') for m in pick['metrics']) and pick['id'] not in {'ltx25-continuation-stream-b70-145f-20261010', 'minimax-h3-pruned-bf16-tp2-b70-20261004'}:
-        metrics.append('<p class="pick-note">Prompt reading: not measured for this exact result.</p>')
-    metrics.append(f'<p class="pick-note">{esc(pick["note"])}</p>')
+        more.append('<p class="pick-note">Prompt reading: not measured for this exact result.</p>')
+    more.append(f'<p class="pick-note">{esc(pick["note"])}</p>')
+    sources = list(dict.fromkeys(m['evidence'] for m in pick['metrics']))
+    data_links = ''.join(f'<a href="{GITHUB}{esc(path)}">Raw data{f" {n}" if len(sources) > 1 else ""} (JSON)</a>'
+                         for n, path in enumerate(sources, 1))
     return f'''      <li class="pick-row{research}" data-pick-id="{esc(pick['id'])}">
         <div class="pick-head"><span class="pick-rank">{rank}</span><div>
-          <p class="eyebrow">{esc(pick.get('role', 'Alternative setup'))}</p>
-          <p class="eyebrow{research}">{esc(pick['status'])}</p>
           <h3><a href="{esc(pick['detail'])}">{esc(pick['name'])}</a> <span class="card-chip">{esc(pick.get('cards_label') or str(pick['cards']) + (' cards' if pick['cards'] != 1 else ' card'))}</span><small>{esc(pick['setup'])}</small></h3>
-          <p class="pick-why">{esc(pick['why'])}</p>
+          <p class="pick-why"><strong>For:</strong> {esc(use)}<br><strong>Limit:</strong> {esc(limit)}</p>
         </div></div>
-        <div class="pick-bars">{''.join(metrics)}</div>
-        <div class="pick-links"><a class="button" href="{esc(pick['detail'])}">Details</a><a href="{GITHUB}{esc(pick['guide'])}">Setup guide and quality status</a></div>
+        <div class="pick-bars">{''.join(lead)}</div>
+        <div class="pick-links"><a class="button" href="{esc(pick['detail'])}">Setup page</a><a href="{GITHUB}{esc(pick['guide'])}">Guide on GitHub</a></div>
+        <details class="pick-more"><summary>Test details</summary>
+          <p class="pick-note"><strong>{esc(pick['status'])}.</strong> {esc(pick['why'])}</p>
+          {''.join(more)}
+          <p class="pick-data">{data_links}</p>
+        </details>
       </li>'''
 
 
@@ -314,9 +396,8 @@ def render(catalog):
     out = [START, '''<section id="featured">
   <div class="wrap">
     <h2 id="t-featured">What should I run?</h2>
-    <p class="sub">On one B70, start with Qwen 27B INT4 for everyday work or Gemma 26B for fast replies. Two cards support shared Qwen chat or MiniMax-H3 video with audio. Four cards open up Flash-Next, Laguna for code, and LTX for video. For six cards, see the <a href="#deepseek-v41-highlight">DeepSeek V4.1 long-prompt run</a>.</p>
-    <p class="sub">For owners of 32 GB Intel Arc Pro B70 cards. We weigh public interest in the model family, how recent and capable it is, and our optimization and quality evidence, then choose one setup per need. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-10-10-neural-download-featured-ranking.md">Scores, sources and selection reasons</a>. A certified result does not mean a clean-host installer is ready.</p>
-    <p class="sub">Writing speed is in tokens per second (tok/s); a token is about three quarters of a word. Bars compare speed, not capability. Use <a href="#uniform">Same test, every model</a> for the shared test conditions.</p>''']
+    <p class="sub">On one B70, start with Qwen 27B INT4 for everyday work or Gemma 26B for fast replies. Two cards can share a Qwen chat or make video clips. Four cards open up Flash-Next, Laguna for code, and LTX for video. For six cards, see the <a href="#deepseek-v41-highlight">DeepSeek V4.1 long-prompt run</a>.</p>
+    <p class="sub">Speeds are in tokens per second (tok/s), and a token is about three quarters of a word. The tests differ, so use <a href="#uniform">Same test, every model</a> to compare them. <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/notes/2026-10-10-neural-download-featured-ranking.md">How we chose these</a></p>''']
     for group_id, title, picks in groups(catalog):
         if group_id in ('small-quick', 'other-picks'):
             out.append(f'<details id="{group_id}"><summary>{esc(title)}</summary>')
@@ -329,8 +410,8 @@ def render(catalog):
         out.append('</ol>')
         if group_id in ('small-quick', 'other-picks'):
             out.append('</details>')
-    out.extend(['''    <p class="pick-scale">Bars use fixed scales: one person 250 tok/s; combined users 1,400 tok/s; prompt reading 4,200 tok/s. User counts and tests differ; every value links to its receipt. Video has its own units and no token-speed bar.</p>
-    <p class="research-links">All recipes and numbers remain in the tables below and the <a href="models/">model library</a>. H3 means MiniMax-H3, an audio/video generator. It has <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/minimax-h3-b70/README.md">public lab notes</a>, and an owner-approved Comfy-Org pruned BF16 package; its public rebuild remains incomplete.</p>
+    out.extend(['''    <p class="pick-scale">Bars use fixed scales: one person 250 tok/s; combined users 1,400 tok/s; prompt reading 4,200 tok/s. User counts and tests differ; every value's receipt is linked under Test details. Video has its own units and no token-speed bar.</p>
+    <p class="research-links">Every recipe is also in the <a href="models/">model library</a>. MiniMax-H3 makes video with sound. It has <a href="https://github.com/steveseguin/b70-optimization-lab/blob/main/experiments/minimax-h3-b70/README.md">public lab notes</a>, and a package that uses Comfy-Org’s pruned weights, whose public build isn’t finished.</p>
   </div>
 </section>''', END])
     return '\n'.join(out)

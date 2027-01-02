@@ -364,6 +364,8 @@ Source builds, December 2026, one chat at a time. The [website](https://neural.d
 | Decode with draft, math | 89.6 | 141.2 |
 | Decode with draft, prose | 56.3 | 87.0 |
 
+Speeds are in tokens/s, and prefill uses a 512-token prompt. Both decode columns cover the first 100 tokens of each reply.
+
 In Lossless mode, the first token of a 2K prompt took `4.29 s`. Also in v2.8+: Muse Glimmer 1.5 `UD-Q4_K_XL` 4-bit KV Balanced read a 262K prompt at [909.4 tok/s](results/muse-glimmer-1x-wave2au.md); LFM2.5 24B-A2B with DSpark (`B70_LFM3_DSPARK_PMIN=0.35` in `bin/arcane`) wrote [165.5 tok/s](results/lfm25-dspark-wave67.md) on 2K prompts vs `143.9` without (slower on 16K: `59.4` vs `88.7`; personal research license).
 
 <a id="code-swarm-charts"></a>
@@ -413,12 +415,12 @@ With fewer than six cards, experts spill to system RAM and NVMe, lowering speed.
 <summary>Show the 12-task Lossless results & settings</summary>
 
 <!-- ARCANE_LIVE_DATA:START native -->
-| Model and weights | B70s | Read 512 | First token | Target only | 1st 100 | Full reply | Gain |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_1_suite.json) | 1 | [488.1](data/2026-12-20-glimmer-lossless/muse_1_quality.json) | 1,049 ms | 31.54 | 63.19 | 48.51 | +100.4% |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_2_suite.json) | 2 | [719.0](data/2026-12-20-glimmer-lossless/muse_2_quality.json) | 712 ms | 48.45 | 100.28 | 76.89 | +107.0% |
-| [Muse Glimmer 1.5 30B · INT4 Q4_K](data/2026-12-20-glimmer-lossless/muse_4_suite.json) | 4 | [901.7](data/2026-12-20-glimmer-lossless/muse_4_quality.json) | 568 ms | 66.36 | 131.92 | 101.94 | +98.8% |
-| [DeepSeek V4.1 Flash 1214 · UD-IQ2_XXS](data/2026-12-19-arcane-lossless/iq2_6_suite.json) | 6 | [234.9](data/2026-12-19-arcane-lossless/iq2_6_quality.json) | 2,180 ms | 32.26 | 48.55 | 45.91 | +50.5% |
+| Model and weights | B70s | Prefill | Decode, no draft | Decode, with draft | Whole reply, with draft |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_1_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_1_quality.json) | 1 | 488.1 | 31.54 | 63.19 | 48.51 |
+| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_2_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_2_quality.json) | 2 | 719.0 | 48.45 | 100.28 | 76.89 |
+| Muse Glimmer 1.5 30B · INT4 Q4_K<br>JSON: [replies](data/2026-12-20-glimmer-lossless/muse_4_suite.json), [checks](data/2026-12-20-glimmer-lossless/muse_4_quality.json) | 4 | 901.7 | 66.36 | 131.92 | 101.94 |
+| DeepSeek V4.1 Flash 1214 · UD-IQ2_XXS<br>JSON: [replies](data/2026-12-19-arcane-lossless/iq2_6_suite.json), [checks](data/2026-12-19-arcane-lossless/iq2_6_quality.json) | 6 | 234.9 | 32.26 | 48.55 | 45.91 |
 <!-- ARCANE_LIVE_DATA:END -->
 
 Greedy decoding, FP16 KV, no prompt reuse. Glimmer used low reasoning effort + DFlash-2 depth 3 (re-run Dec 20, token-identical to Dec 19); DeepSeek used chat mode without thinking, DSpark depth 5, and MXFP8 Engram (Dec 19). Lossless runs that stream DeepSeek experts from RAM/NVMe are [held](results/2026-12-19-glimmer-deepseek.md#checks). [Commands and full results](results/2026-12-19-glimmer-deepseek.md) · [What made it faster](results/2026-12-19-glimmer-deepseek.md#what-the-optimizations-changed)

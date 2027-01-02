@@ -369,8 +369,8 @@ def headline(manifest, is_html):
     if is_html:
         return "\n".join(['<p class="lab-check">', f"  <strong>{html.escape(title)}</strong>",
                           *("  " + line for line in lines),
-                          f'  <a href="{html.escape(path)}">Lab measurements</a>', "</p>"])
-    return " ".join([title, *lines, f"[Lab measurements]({path})"])
+                          f'  <a href="{html.escape(path)}">Lab measurements (JSON)</a>', "</p>"])
+    return " ".join([title, *lines, f"[Lab measurements (JSON)]({path})"])
 
 
 def fragment(selector, manifest, is_html):

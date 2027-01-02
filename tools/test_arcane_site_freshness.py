@@ -363,7 +363,7 @@ class NativeWorkerTests(unittest.TestCase):
                    gain_pct=None, answers_pass=True, full_window=False)
         for is_html in (False, True):
             rendered = self.native.table({"rows": [row]}, is_html)
-            self.assertEqual(rendered.count("—"), 4)
+            self.assertEqual(rendered.count("—"), 3)
             self.assertNotIn("None", rendered)
             self.assertIn("before 100 tokens", rendered)
             held = self.native.table({"rows": [dict(row, answers_pass=False)]}, is_html)

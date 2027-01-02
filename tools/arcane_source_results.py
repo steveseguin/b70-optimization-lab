@@ -249,47 +249,44 @@ def build(root):
 
 
 def table(data, is_html):
-    columns = ["Model and weights", "B70s", "Read 512", "First token", "Target only", "1st 100", "Full reply", "Gain"]
+    columns = ["Model and weights", "B70s", "Prefill", "Decode, no draft", "Decode, with draft", "Whole reply, with draft"]
     rows = data["rows"]
     if is_html:
         headers = "".join(f'<th scope="col">{c}</th>' for c in columns)
         result = ['<table class="source-table">',
-                  '  <caption class="visually-hidden">Native Lossless results. Reading and generation in tokens per second. '
-                  'First token in milliseconds. 1st 100 uses the first 99 intervals; Full reply pools every generated token. '
-                  'Each model links to the 12 prompt results.</caption>',
+                  '  <caption class="visually-hidden">Lossless speeds in tokens per second on 12 tasks. Both decode columns '
+                  'cover the first 100 tokens of each reply.</caption>',
                   f'  <thead><tr>{headers}</tr></thead>', '  <tbody>']
     else:
-        result = ["| " + " | ".join(columns) + " |", "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+        result = ["| " + " | ".join(columns) + " |", "| --- | ---: | ---: | ---: | ---: | ---: |"]
     for r in rows:
         label = f'{r["model"]} · {r["quant"]}'
         count = str(r["cards"])
         if r["offload"]:
             count += " + NVMe"
-        metrics = [count, f'{r["prefill_tok_s"]:,.1f}', f'{r["ttft_ms"]:,.0f} ms']
+        metrics = [count, f'{r["prefill_tok_s"]:,.1f}']
         if not r["answers_pass"]:
-            metrics[1:] = ["Held", "—"]
+            metrics[1:] = ["Held"]
         if r["gain_pct"] is None:
-            metrics += ["—", "—", "—", "—"]
+            metrics += ["—", "—", "—"]
         else:
             full_s = f'{r["full_reply_tok_s"]:.2f}' if r.get("full_reply_tok_s") is not None else "—"
-            metrics += [f'{r["serial_tok_s"]:.2f}', f'{r["assisted_tok_s"]:.2f}', full_s, f'{r["gain_pct"]:+.1f}%']
+            metrics += [f'{r["serial_tok_s"]:.2f}', f'{r["assisted_tok_s"]:.2f}', full_s]
         if is_html:
             name = html.escape(r["model"])
             quant = html.escape(r["quant"])
             layout = f'{name} {quant}, {r["cards"]} B70' + ('s' if r["cards"] != 1 else '')
+            data = (f'JSON: <a href="{r["suite"]}" aria-label="Replies data (JSON), {layout}">replies</a>, '
+                    f'<a href="{r["quality"]}" aria-label="Checks data (JSON), {layout}">checks</a>')
             result.extend(['    <tr>',
-                           f'      <th scope="row"><a href="{r["suite"]}" aria-label="{layout}, 12 tasks">'
-                           f'{name}</a> <small>{quant}</small></th>'])
+                           f'      <th scope="row">{name} <small>{quant}</small> <small>{data}</small></th>'])
             for col, value in zip(columns[1:], metrics, strict=True):
-                if col == "Read 512":
-                    value = f'<a href="{r["quality"]}" aria-label="{value}, {layout}, prompt and answer checks">{value}</a>'
-                if col in ("1st 100", "Full reply"):
+                if col == "Decode, with draft":
                     value = f'<strong>{value}</strong>'
                 result.append(f'      <td data-label="{col}">{value}</td>')
             result.append('    </tr>')
         else:
-            metrics[1] = f'[{metrics[1]}]({r["quality"]})'
-            result.append(f'| [{label}]({r["suite"]}) | ' + " | ".join(metrics) + " |")
+            result.append(f'| {label}<br>JSON: [replies]({r["suite"]}), [checks]({r["quality"]}) | ' + " | ".join(metrics) + " |")
     if is_html:
         result += ["  </tbody>", "</table>"]
     if any(r["gain_pct"] is None for r in rows):
@@ -297,7 +294,7 @@ def table(data, is_html):
         if any(not r["full_window"] for r in rows):
             reason.append("A dash replaces reply speeds if any task ended before 100 tokens.")
         if any(not r["answers_pass"] for r in rows):
-            reason.append("Held rows failed at least one separate answer check. Open the prompt result for details.")
+            reason.append("Held rows failed at least one separate answer check. The lab replay has the details.")
         text = " ".join(reason)
         result.append(f'<p class="source-method">{text}</p>' if is_html else "\n" + text)
     return "\n".join(result)
