@@ -1,6 +1,6 @@
 # Arcane — Private AI on Intel Arc Graphics
 
-**Arcane** runs fast, private, free AI models on your own Intel Arc graphics card — chat, read screenshots, talk with live 1080p video and voice, and generate video with sound. Use the clickable **[Arcane Desktop](https://github.com/steveseguin/arcane-desktop)** app, **one single portable Windows 11 ZIP** (no Python install needed), or the two-command **[`b70` CLI](cli/README.md)**.
+**Arcane** runs fast, private, free AI models on your own Intel Arc graphics card — chat, read screenshots, talk with live 1080p video and voice, and generate video with sound. Use the clickable **[Arcane Desktop](https://github.com/steveseguin/arcane-desktop)** app on Windows, or the two-command **[`b70` CLI](cli/README.md)** on Linux. A portable Windows 11 ZIP (no Python install needed) comes with v2.12.
 
 Latest published release: **<!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:END -->** · Current `main` (`9b5e26e999`, Jan 2, 2027, preparing **v2.12**; [draft notes](docs/release-notes/arcane-v2.12-universal.md)): auto-LoRA catalog (`b38c7a37c8`), unified zero-Python Windows 11 ZIP, Gemma-4 multi-slot batched MTP, Hybrid Intel + AMD preview, and **IKC v2**.
 
@@ -19,7 +19,7 @@ Latest published release: **<!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARC
 
 A typical person reads about **4 words per second**. All speeds below are measured on **1× Intel Arc Pro B70 (32 GB)** with exact regimes kept separate:
 
-- **Everyday chat + screenshots (`Ajax-9B` with personality add-on, Linux):** **`~45 words/sec`** (`61.17 tok/s`, Lossless) — a full paragraph every 2 seconds, plus `~0.01 s` screenshot understanding.
+- **Everyday chat + screenshots (`Ajax-9B` with personality add-on, Linux):** **`~45 words/sec`** (`61.17 tok/s`, Lossless) — a full paragraph every 2 seconds. On Windows 11, it takes in a screenshot in `~0.01 s`. Needs v2.12 or a source build.
 - **Fast big chat (`Agent-Venus-35BA3B` & `Agnes-3.1-Flash`, Win11 Lossless):** **`~125–150 words/sec`** (`165.6 tok/s` Venus, `194.90`/`196.40 tok/s` Agnes `R8D`).
 - **Live 1080p screen + voice (`MiniCPM-o 5.5`, Linux):** **`~5 fresh 1080p frames/sec`** in **Balanced** mode (`5.12 FPS` OCR) or **`~2.7 fresh frames/sec`** in **Lossless** exact mode (`2.72 FPS` OCR).
 
@@ -29,16 +29,17 @@ A typical person reads about **4 words per second**. All speeds below are measur
 
 1. **Get Arcane (choose one):**
    - **Desktop app (easiest):** Open **[Arcane Desktop](https://github.com/steveseguin/arcane-desktop)** and pick a starter model.
-   - **Windows 11 portable (one ZIP, no Python needed):** Unzip **one self-contained ZIP** built with `make_windows_release.ps1 -EmbedPythonZip` (Python, `b70-cli.cmd`, `serve/` 10/10 modules, security preflight, and `contrib_kit.ps1` are already inside). See the [Windows 11 guide](https://neural.download/learn/windows-quickstart-ui.html).
+   - **Windows 11 portable ZIP (comes with v2.12):** there is no ZIP to download yet. To build one now, run [`make_windows_release.ps1 -EmbedPythonZip`](arcane/scripts/make_windows_release.ps1). See the [Windows 11 guide](https://neural.download/learn/windows-quickstart-ui.html).
    - **Linux (Ubuntu 24.04, 1 line):** `curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash`
-2. **Download and chat (zero extra flags):**
+2. **Download and chat:**
    ```bash
-   b70 pull ajax-9b && b70 run ajax-9b
+   b70 run lfm3-1.7b
    ```
-   `b70` automatically downloads **and attaches** Ajax-9B’s personality adapter (`role="lora"`, `b38c7a37c8`). Add `--vision` to `b70 pull ajax-9b` if you also want image chat. *(On Windows portable, use `.\b70-cli.cmd` in place of `b70`.)*
+   This small model is a 1.2 GiB download. For a bigger one, try `b70 run inkling-2-mini`.
+   **Want Ajax-9B?** v2.11 can't run it: it has no `--lora`, which the model needs, so `b70 run ajax-9b` stops with an error. With v2.12 or a [source build](arcane/README.md#use-your-build-with-b70), `b70 pull ajax-9b && b70 run ajax-9b` also attaches its personality adapter for you. Add `--vision` to `b70 pull ajax-9b` for image chat.
 3. **Open the control console or connect your favorite apps:**
    ```bash
-   b70 serve ajax-9b --port 8001
+   b70 serve inkling-2-mini --port 8001
    ```
    Open **[http://127.0.0.1:8001/ui](http://127.0.0.1:8001/ui)** — Arcane’s **Oversight & Management Console** (GPUs, VRAM, active model, `/v1/fit`, `doctor`, and one-click Connect Apps config exporters for Codex CLI, Claude Code, OpenCode, Cline, Odysseus, and Social Stream Ninja). Use **Arcane Desktop** for daily chatting.
 
@@ -81,7 +82,7 @@ Newest first. Every setup in this table ran on real **Intel Arc Pro B70 (32 GB)*
 
 | Model | Good for | Tested weights and B70 cards | Speed snapshot (exact regime) | Tuning | Details |
 | --- | --- | --- | --- | --- | --- |
-| **[Ajax-9B](https://neural.download/models/ajax-9b-pewdsiepie.html)** *(PewDiePie)* | Chat, images, Odysseus tools | Q4_K_M + **auto-attached** `role="lora"` (`ajax-adapter-f32.gguf:1.0`) + optional `--vision`: **1 card** | `~45 w/s` (`61.17 tok/s` w/ LoRA, Lossless Linux); `84.08 tok/s` unadapted base (`84.46` `:0.0` bit-exact). *(No extra flags with `b70 pull ajax-9b && b70 run ajax-9b`!)* | Tuned | [Results](results/ajax9b-gguf-lora-steve-b70s.md) · [Guide](https://neural.download/learn/windows-ajax-9b-odysseus.html) |
+| **[Ajax-9B](https://neural.download/models/ajax-9b-pewdsiepie.html)** *(PewDiePie)* | Chat, images, Odysseus tools | Q4_K_M + **auto-attached** `role="lora"` (`ajax-adapter-f32.gguf:1.0`) + optional `--vision`: **1 card** | `~45 w/s` (`61.17 tok/s` w/ LoRA, Lossless Linux); `84.08 tok/s` unadapted base (`84.46` `:0.0` bit-exact). **Needs v2.12 or a source build.** *(Then `b70 pull ajax-9b && b70 run ajax-9b` needs no extra flags.)* | Tuned | [Results](results/ajax9b-gguf-lora-steve-b70s.md) · [Guide](https://neural.download/learn/windows-ajax-9b-odysseus.html) |
 | **[Agent-Venus-35BA3B](https://neural.download/models/agent-venus-35ba3b.html)** | Chat, images, coding | Q4_K_M (**Win11, 1 card**, host-mapped PLE → `23.5 GiB` VRAM); IQ2_XS (**Linux, 1 card**) | Win11 Q4_K_M Lossless: **`165.6 tok/s`**, `2,837` PF, `271.5` wide-4, `20 ms` vision. Linux IQ2_XS Lossless: `110.64 tok/s`, `223.0` PF. | Tuned | [Screen](results/agent-venus-663-intake-screen.md) · [Linux](results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md) |
 | **[Agnes-3.1-Flash](https://neural.download/models/agnes-3-1-flash.html)** | Chat, images, coding | Q4_K_M (**Win11 `R8D`, 1 card**); IQ2_S (**Linux, 1 card**) | Win11 `R8D` Q4_K_M *(live run; repo receipt pending)*: **`194.90` (8K) / `196.40` (32K) tok/s Lossless**, **`5,489.4` Balanced `q8` PF**, **`263.07` wide-4**, **`20 ms` vision**. Linux IQ2_S Lossless (`mtp=2`): `150.97 tok/s` (`79.2%` accept). | Runs | [Linux receipt](results/hybrid-phase4c-p2p2-qual1537-venus-agnes-b70-turind8.md) |
 | **[MiniCPM-o 5.5](https://neural.download/minicpm-o.html)** | Chat, live 1080p vision, speech in/out | Q4_K_M: **1 card** | Fresh 1080p OCR: **`5.12 FPS` Balanced** (`195.17 ms`) vs **`2.72 FPS` Lossless** (`367.99 ms`). Opt-in slice cache: `19.50 FPS` enc Bal / `11.95` enc LL. *(v2.11+)* | Deep | [Results](results/minicpmo55-w75m5m-slice-cache-realtime-e2e-steve-b70s.md) · [Guide](https://neural.download/learn/minicpm-o-55-omni.html) |
@@ -131,8 +132,7 @@ Only `qwen4exp` also loads a safetensors folder (XeBit4 or BF16). The [weight fo
 
 ## 60-second quickstart
 
-**Windows 11 (one unified ZIP, no Python or oneAPI needed):**
-Download the unified portable ZIP built via [`make_windows_release.ps1 -EmbedPythonZip`](arcane/scripts/make_windows_release.ps1) (see [Windows 11 guide](https://neural.download/learn/windows-quickstart-ui.html) and [downloads](https://neural.download/downloads.html)), extract to a fresh folder like `C:\Arcane\`, and run:
+**Windows 11:** use [Arcane Desktop](https://github.com/steveseguin/arcane-desktop) for now. The portable ZIP (no Python or oneAPI needed) isn't on GitHub Releases yet and comes with v2.12. If you [built one yourself](arcane/scripts/make_windows_release.ps1), extract it to a fresh folder like `C:\Arcane\` ([guide](https://neural.download/learn/windows-quickstart-ui.html)) and run:
 
 ```powershell
 .\b70-cli.cmd doctor
@@ -148,24 +148,20 @@ curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/ma
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
 b70 list
-b70 pull ajax-9b && b70 run ajax-9b
-```
-
-Or try the tiny `qwen3.5-4b` vision starter (the exact steps printed by `install-b70.sh` — leave out `--prompt` for interactive chat, `/exit` to quit):
-
-```bash
 b70 pull qwen3.5-4b --vision
 b70 info qwen3.5-4b --ctx 8k
 b70 run qwen3.5-4b --ctx 8k --prompt "Explain a solar eclipse in one sentence."
 ```
 
+This model is about 3.5 GB and can look at pictures. Leave out `--prompt` to chat, and type `/exit` to quit. `b70 run lfm3-1.7b` is smaller and text only. Ajax-9B needs v2.12 or a [source build](arcane/README.md#use-your-build-with-b70).
+
 To open the **Oversight & Management Console** and expose OpenAI, Ollama, and Anthropic APIs on one port:
 
 ```bash
-b70 serve ajax-9b --port 8001
+b70 serve inkling-2-mini --port 8001
 ```
 
-Open **[the `/ui` console](http://127.0.0.1:8001/ui)** and check [server health](http://127.0.0.1:8001/health). In a second terminal, `b70 ui` prints the URL and `b70 top` monitors each card. Stop with **Ctrl+C**. *(Other great 1-card picks: `agent-venus-35ba3b-q4-k-m`, `agnes-3.1-flash-iq2-s`, `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`, `inkling-2-mini`, and `gemma-4-e4b`.)*
+Open **[the `/ui` console](http://127.0.0.1:8001/ui)** and check [server health](http://127.0.0.1:8001/health). In a second terminal, `b70 ui` prints the URL and `b70 top` monitors each card. Stop with **Ctrl+C**. *(Other great 1-card picks: `agent-venus-35ba3b-q4-k-m`, `agnes-3.1-flash-iq2-s`, `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`, and `gemma-4-e4b`. We tested Agent-Venus and Agnes with builds newer than v2.11.)*
 
 ### Try the APIs
 
@@ -175,15 +171,15 @@ Open **[the `/ui` console](http://127.0.0.1:8001/ui)** and check [server health]
 ```bash
 # OpenAI chat
 curl -fsS http://127.0.0.1:8001/v1/chat/completions \
-  --json '{"model":"ajax-9b","messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}'
+  --json '{"model":"inkling-2-mini","messages":[{"role":"user","content":"Say hello."}],"max_tokens":128}'
 
 # Ollama chat
 curl -fsS http://127.0.0.1:8001/api/chat \
-  --json '{"model":"ajax-9b","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
+  --json '{"model":"inkling-2-mini","messages":[{"role":"user","content":"Say hello."}],"stream":false}'
 
 # Anthropic Messages
 curl -fsS http://127.0.0.1:8001/v1/messages \
-  --json '{"model":"ajax-9b","max_tokens":128,"messages":[{"role":"user","content":"Say hello."}]}'
+  --json '{"model":"inkling-2-mini","max_tokens":128,"messages":[{"role":"user","content":"Say hello."}]}'
 ```
 
 See also [JSON replies](docs/faq.md#constrained-json) and [speech](arcane/README.md#audio-on-the-main-port).

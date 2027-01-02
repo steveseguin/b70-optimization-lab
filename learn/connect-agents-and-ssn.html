@@ -250,7 +250,7 @@
 
     <details class="archive" id="codex">
       <summary>Codex CLI (v0.118+) setup (/v1/responses)</summary>
-      <p>Codex CLI removed <code>wire_api = "chat"</code> and requires <code>POST /v1/responses</code>, user-level <code>~/.codex/config.toml</code> (project-level <code>.codex/config.toml</code> ignores custom <code>model_providers</code>), freeform <code>apply_patch</code>, and real JSON SSE keepalives. Save to <code>~/.codex/config.toml</code> (Windows: <code>%USERPROFILE%\.codex\config.toml</code>):</p>
+      <p><strong>Needs v2.12 or a source build.</strong> The v2.11 download has no <code>/v1/responses</code>. Codex CLI removed <code>wire_api = "chat"</code> and requires <code>POST /v1/responses</code>, user-level <code>~/.codex/config.toml</code> (project-level <code>.codex/config.toml</code> ignores custom <code>model_providers</code>), freeform <code>apply_patch</code>, and real JSON SSE keepalives. Save to <code>~/.codex/config.toml</code> (Windows: <code>%USERPROFILE%\.codex\config.toml</code>):</p>
       <pre class="command"><code>model = "qwen3-coder-30b-a3b"
 model_provider = "arcane"
 

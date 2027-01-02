@@ -115,8 +115,8 @@
     <a class="button secondary" href="https://github.com/steveseguin/b70-optimization-lab/issues/new?template=result.yml&amp;title=Ajax-9B%20(pewdsiepie)%20on%20one%20Intel%20Arc%20Pro%20B70">Submit an improvement</a>
   </div>
 
-  <aside class="callout good" id="auto-lora"><strong class="tag">Zero-flag setup (b38c7a37c8)</strong>
-    <p>Run <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code> (or pick <strong>Ajax-9B</strong> in Arcane Desktop). The catalog automatically pulls and attaches <code>ajax-adapter-f32.gguf</code> (<code>role="lora"</code>, scale <code>1.0</code>) so you never have to pass <code>--lora</code> by hand. Verify the exact repo spelling (extra <code>s</code>): <strong><code>pewdsiepie/Ajax-9B-GGUF</code></strong>.</p>
+  <aside class="callout good" id="auto-lora"><strong class="tag">Needs v2.12 or a source build</strong>
+    <p>The v2.11 download can’t run Ajax-9B yet, because it has no <code>--lora</code>. With v2.12 or a <a class="inline" href="https://github.com/steveseguin/b70-optimization-lab/blob/main/arcane/README.md#use-your-build-with-b70">source build</a>, run <code>b70 pull ajax-9b &amp;&amp; b70 run ajax-9b</code> (or pick <strong>Ajax-9B</strong> in Arcane Desktop). The catalog automatically pulls and attaches <code>ajax-adapter-f32.gguf</code> (<code>role="lora"</code>, scale <code>1.0</code>) so you never have to pass <code>--lora</code> by hand. Verify the exact repo spelling (extra <code>s</code>): <strong><code>pewdsiepie/Ajax-9B-GGUF</code></strong>.</p>
     <details><summary>Downloading manually from Hugging Face or Ollama?</summary><p>Hugging Face’s web UI mislabels <code>ajax-adapter-f32.gguf</code> (<code>346 MB</code>) as a standalone 32-bit model, and <code>ollama run</code> silently skips it. If launching manually without <code>b70</code>, always pass <code>--lora ajax-adapter-f32.gguf</code>. Pass <code>--no-lora</code> only if you intentionally want untuned <code>Qwen3.5-9B</code>.</p></details>
   </aside>
 
