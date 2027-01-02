@@ -1,6 +1,20 @@
 /* OpenCL 1.2 IKC backend. V1 wire format, fixture generator and validation
  * follow ref_ikc_cpu_plugin.c. Only the ICD loader is needed at runtime. */
-#define _POSIX_C_SOURCE 200809L
+#ifdef _WIN32
+# ifndef _CRT_SECURE_NO_WARNINGS
+#  define _CRT_SECURE_NO_WARNINGS
+# endif
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# include <windows.h>
+# define IKC_CL_CALL __stdcall
+# define IKC_TLS __declspec(thread)
+#else
+# define _POSIX_C_SOURCE 200809L
+# define IKC_CL_CALL
+# define IKC_TLS __thread
+#endif
 #define ARCANE_BACKEND_BUILD_PLUGIN
 #include "arcane_backend_abi.h"
 #include "ikc_q8_0_planar.h"
@@ -10,14 +24,16 @@
 #include "ikc_real_weights_common.h"
 #include "ikc_moe_common.h"
 
-#include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <dlfcn.h>
-#include <time.h>
+#ifndef _WIN32
+# include <pthread.h>
+# include <dlfcn.h>
+# include <time.h>
+#endif
 
 typedef int32_t cl_int;
 typedef uint32_t cl_uint, cl_bool;
@@ -86,7 +102,7 @@ enum {
     X(cl_int, ReleaseCommandQueue, (cl_command_queue)) \
     X(cl_int, ReleaseContext, (cl_context))
 
-#define TYPE(ret, name, args) typedef ret (*name##_fn) args;
+#define TYPE(ret, name, args) typedef ret (IKC_CL_CALL *name##_fn) args;
 CL_FUNCTIONS(TYPE)
 #undef TYPE
 static struct {
@@ -132,13 +148,13 @@ typedef struct Object {
     cl_program program;
     cl_kernel kernels[64];
     uint32_t n_kernels;
-    int use_sg16;
+    int use_sg16, use_wave32_lds, queue_lent, borrowed_queue;
     cl_event event;
     uint64_t waited_ns;
     cl_mem mem, *layers;
     uint32_t layer_count, seed;
     cl_mem *norms, *scratch;
-    uint32_t norm_count, scratch_count;
+    uint32_t norm_count, scratch_count, scratch_rows;
     void *data;
     uint32_t layout, mode;
     IkcRealLayerDesc *real_layers; /* mode 2: tensor descs whose data field holds cl_mem */
@@ -165,15 +181,27 @@ enum {
     K_TOTAL
 };
 
+#ifdef _WIN32
+static SRWLOCK g_lock = SRWLOCK_INIT;
+#else
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+#endif
 static Object *g_objects;
 static int g_quarantined;
 static uint64_t g_next_token = UINT64_C(0x434c000000000001);
-static __thread char g_error[1024];
+static IKC_TLS char g_error[1024];
 
 static const char *last_error(void) {
     return g_error[0] ? g_error : "";
 }
+
+#ifdef _WIN32
+# define LOCK() AcquireSRWLockExclusive(&g_lock)
+# define UNLOCK() ReleaseSRWLockExclusive(&g_lock)
+#else
+# define LOCK() ((void)pthread_mutex_lock(&g_lock))
+# define UNLOCK() ((void)pthread_mutex_unlock(&g_lock))
+#endif
 
 static ArcStatus finish(ArcStatus st, const char *msg) {
     if (st == ARC_OK) {
@@ -183,12 +211,10 @@ static ArcStatus finish(ArcStatus st, const char *msg) {
     } else {
         snprintf(g_error, sizeof(g_error), "status %u", (unsigned)st);
     }
-    pthread_mutex_unlock(&g_lock);
+    UNLOCK();
     return st;
 }
 
-#define LOCK() ((void)pthread_mutex_lock(&g_lock))
-#define UNLOCK() ((void)pthread_mutex_unlock(&g_lock))
 #define FAIL(code, msg) return finish((code), (msg))
 #define DONE() return finish(ARC_OK, NULL)
 #define REQUIRE(cond) do { if (!(cond)) FAIL(ARC_INVALID, #cond); } while (0)
@@ -254,7 +280,10 @@ static int dispose(Object *o) {
     if (o->in_flight_quarantined) return 1;
     while (*link && *link != o) link = &(*link)->next;
     if (*link) *link = o->next;
-    if (o->queue) RELEASE(cl.Finish(o->queue));
+    if (o->queue) {
+        RELEASE(cl.Finish(o->queue));
+        if (o->borrowed_queue && o->owner) o->owner->queue_lent = 0;
+    }
     if (o->data) {
         RELEASE(cl.EnqueueUnmapMemObject(o->owner->queue, o->mem, o->data, 0, NULL, NULL));
         RELEASE(cl.Finish(o->owner->queue));
@@ -277,7 +306,7 @@ static int dispose(Object *o) {
     if (o->mem) RELEASE(cl.ReleaseMemObject(o->mem));
     while (o->n_kernels) RELEASE(cl.ReleaseKernel(o->kernels[--o->n_kernels]));
     if (o->program) RELEASE(cl.ReleaseProgram(o->program));
-    if (o->queue) RELEASE(cl.ReleaseCommandQueue(o->queue));
+    if (o->queue && !o->borrowed_queue) RELEASE(cl.ReleaseCommandQueue(o->queue));
     if (o->context) RELEASE(cl.ReleaseContext(o->context));
 #undef RELEASE
     free(o);
@@ -320,6 +349,18 @@ static uint64_t available(const Physical *gpu) {
 }
 
 static int load_icd(void) {
+#ifdef _WIN32
+    HMODULE lib = LoadLibraryA("OpenCL.dll");
+    if (!lib) return 0;
+#define RESOLVE(ret, name, args) do { \
+        cl.name = (name##_fn)GetProcAddress(lib, "cl" #name); \
+        if (!cl.name) { FreeLibrary(lib); return 0; } \
+    } while (0);
+    CL_FUNCTIONS(RESOLVE)
+#undef RESOLVE
+    icd = (void *)lib;
+    return 1;
+#else
     void *lib = dlopen("libOpenCL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!lib) return 0;
 #define RESOLVE(ret, name, args) do { \
@@ -330,11 +371,24 @@ static int load_icd(void) {
 #undef RESOLVE
     icd = lib;
     return 1;
+#endif
 }
 
+#ifdef _WIN32
+BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+    if (fdwReason == DLL_PROCESS_ATTACH) {
+        DisableThreadLibraryCalls(hinstDLL);
+    } else if (fdwReason == DLL_PROCESS_DETACH && lpvReserved == NULL) {
+        /* Never call FreeLibrary under the Win32 loader lock. */
+        icd = NULL;
+    }
+    return TRUE;
+}
+#else
 __attribute__((destructor)) static void unload_icd(void) {
     if (icd) dlclose(icd);
 }
+#endif
 
 static int describe(Physical *gpu, cl_device_id id, unsigned index) {
     char vendor[512] = {0};
@@ -426,7 +480,7 @@ static const char kernel_source[] =
 "#else\n"
 "#define IKC_SG16\n"
 "#endif\n"
-"inline float decode_scale(uint h) {\n"
+"static inline float decode_scale(uint h) {\n"
 "    uint s = (h & 0x8000u) << 16, e = (h >> 10) & 31u, m = h & 1023u;\n"
 "    if (e == 31u)\n"
 "        return as_float(s | 0x7f800000u | (m << 13) | (m ? 0x00400000u : 0u));\n"
@@ -503,9 +557,9 @@ static const char kernel_source[] =
 "    }\n"
 "}\n"
 "\n"
-"inline float decode_bf16(uint b) { return as_float(b << 16); }\n"
+"static inline float decode_bf16(uint b) { return as_float(b << 16); }\n"
 "\n"
-"inline ushort to_bf16_rne(float f) {\n"
+"static inline ushort to_bf16_rne(float f) {\n"
 "    uint u = as_uint(f);\n"
 "    if (((u >> 23) & 255u) == 255u && (u & 0x7fffffu) != 0u)\n"
 "        return (ushort)((u >> 16) | 0x0040u);\n"
@@ -513,7 +567,7 @@ static const char kernel_source[] =
 "    return (ushort)(u >> 16);\n"
 "}\n"
 "\n"
-"inline ushort to_fp16_rne(float f) {\n"
+"static inline ushort to_fp16_rne(float f) {\n"
 "    uint u = as_uint(f), sign = (u >> 16) & 0x8000u, ebits = (u >> 23) & 255u, mant = u & 0x7fffffu;\n"
 "    int e;\n"
 "    uint full, sig, rem;\n"
@@ -544,7 +598,7 @@ static const char kernel_source[] =
 "    }\n"
 "}\n"
 "\n"
-"inline float q6k_weight(const __global uchar *blk, uint col, float d) {\n"
+"static inline float q6k_weight(const __global uchar *blk, uint col, float d) {\n"
 "    uint half_blk = col >> 7u, sub = (col >> 5u) & 3u, l = col & 31u, is = l >> 4u;\n"
 "    uint ql_base = 64u * half_blk + ((sub & 1u) ? (l + 32u) : l);\n"
 "    uint qh_base = 128u + 32u * half_blk + l;\n"
@@ -816,7 +870,7 @@ static const char kernel_source[] =
 "}\n"
 "\n"
 /* 16-lane coalesced per-superblock partial dot products (never cast blk to uint*). */
-"inline float q8_0_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"static inline float q8_0_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
 "    const __global char *qs = (const __global char *)(blk + 2u);\n"
 "    float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
 "    float w0 = d * (float)qs[lane];\n"
@@ -824,7 +878,7 @@ static const char kernel_source[] =
 "    return w0 * xp[lane] + w1 * xp[lane + 16u];\n"
 "}\n"
 "\n"
-"inline float q5_0_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"static inline float q5_0_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
 "    float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
 "    uint qh = (uint)blk[2] | ((uint)blk[3] << 8) | ((uint)blk[4] << 16) | ((uint)blk[5] << 24);\n"
 "    uint qb = blk[6u + lane];\n"
@@ -835,7 +889,7 @@ static const char kernel_source[] =
 "    return w0 * xp[lane] + w1 * xp[lane + 16u];\n"
 "}\n"
 "\n"
-"inline float q5_1_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"static inline float q5_1_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
 "    float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
 "    float m = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
 "    uint qh = (uint)blk[4] | ((uint)blk[5] << 8) | ((uint)blk[6] << 16) | ((uint)blk[7] << 24);\n"
@@ -847,7 +901,7 @@ static const char kernel_source[] =
 "    return w0 * xp[lane] + w1 * xp[lane + 16u];\n"
 "}\n"
 "\n"
-"inline float q4_k_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"static inline float q4_k_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
 "    float d = decode_scale((uint)blk[0] | ((uint)blk[1] << 8));\n"
 "    float dmin = decode_scale((uint)blk[2] | ((uint)blk[3] << 8));\n"
 "    const __global uchar *sc = blk + 4u;\n"
@@ -871,7 +925,7 @@ static const char kernel_source[] =
 "    return acc;\n"
 "}\n"
 "\n"
-"inline float q6_k_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
+"static inline float q6_k_lane_sb(const __global uchar *blk, const __global float *xp, uint lane) {\n"
 "    float d = decode_scale((uint)blk[208] | ((uint)blk[209] << 8));\n"
 "    const __global char *sc = (const __global char *)(blk + 192u);\n"
 "    float acc = 0.0f;\n"
@@ -898,10 +952,56 @@ static const char kernel_source[] =
 "    return acc;\n"
 "}\n"
 "\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+/* Pure OpenCL 1.2 wave32 LDS path (avoids buggy sub_group_reduce_add on AMD-APP 3661.0 gfx1200). */
+"static inline float q8_0_row_lane32(const __global uchar *row_w, const __global float *xr,\n"
+"                                    uint nb, uint lane) {\n"
+"    float acc = 0.0f;\n"
+"    uint b_grp = nb >> 2u;\n"
+"    for (uint bg = 0u; bg < b_grp; ++bg) {\n"
+"        uint sb = (bg << 2u) + (lane >> 3u);\n"
+"        uint qidx = (lane & 7u) << 2u;\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 34u;\n"
+"        float d = vload_half(0, (const __global half *)blk);\n"
+"        char4 qv = vload4(0, (const __global char *)(blk + 2u + qidx));\n"
+"        float4 xv = vload4(0, xr + sb * 32u + qidx);\n"
+"        float dot = (float)qv.x * xv.x + (float)qv.y * xv.y +\n"
+"                    (float)qv.z * xv.z + (float)qv.w * xv.w;\n"
+"        acc += d * dot;\n"
+"    }\n"
+"    for (uint sb = b_grp << 2u; sb < nb; ++sb) {\n"
+"        const __global uchar *blk = row_w + (size_t)sb * 34u;\n"
+"        float d = vload_half(0, (const __global half *)blk);\n"
+"        acc += (d * (float)((const __global char *)(blk + 2u))[lane]) * xr[sb * 32u + lane];\n"
+"    }\n"
+"    return acc;\n"
+"}\n"
+"#endif\n"
+"\n"
 /* 4 rows/WG x 16 lanes/row intra-block parallel matvecs: local = {16, 4}. */
 "IKC_SG16 __kernel void ikc_real_matvec_q8_0(__global const uchar *packed,\n"
 "                                  __global const float *x, __global float *y,\n"
 "                                  uint out_rows, uint in_cols, uint rows) {\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    __local float lsum[2][32];\n"
+"    const uint lid = get_local_id(0), w = lid >> 5u, lane = lid & 31u;\n"
+"    const uint n = get_group_id(0) * 2u + w, r = get_group_id(1);\n"
+"    const uint blocks_per_row = in_cols / 32u;\n"
+"    float acc = 0.0f;\n"
+"    (void)rows;\n"
+"    if (n < out_rows) {\n"
+"        const __global uchar *row_w = packed + (size_t)n * (size_t)blocks_per_row * 34u;\n"
+"        const __global float *xr = x + (size_t)r * in_cols;\n"
+"        acc = q8_0_row_lane32(row_w, xr, blocks_per_row, lane);\n"
+"    }\n"
+"    lsum[w][lane] = acc;\n"
+"    barrier(CLK_LOCAL_MEM_FENCE);\n"
+"    if (lane == 0u && n < out_rows) {\n"
+"        float s = 0.0f;\n"
+"        for (uint i = 0u; i < 32u; ++i) s += lsum[w][i];\n"
+"        y[(size_t)r * out_rows + n] = s;\n"
+"    }\n"
+"#else\n"
 "#ifndef IKC_HAVE_INTEL_SUBGROUPS\n"
 "    __local float lsum[4][16];\n"
 "#endif\n"
@@ -935,6 +1035,7 @@ static const char kernel_source[] =
 "        for (uint i = 0u; i < 16u; ++i) s += lsum[ly][i];\n"
 "        y[(size_t)r * out_rows + n] = s;\n"
 "    }\n"
+"#endif\n"
 "#endif\n"
 "}\n"
 "\n"
@@ -1806,7 +1907,7 @@ static const char kernel_source[] =
 "}\n"
 "\n"
 /* Fused output_norm RMSNorm + lm_head matvec/argmax (IKRW v3 lm_head_v1). */
-"inline float lm_row_partial(__global const uchar *packed, __global const float *xn,\n"
+"static inline float lm_row_partial(__global const uchar *packed, __global const float *xn,\n"
 "                           uint v, uint type, uint in_cols, uint sg, uint lane, uint lid) {\n"
 "    float acc = 0.0f;\n"
 "    if (type == 0u) {\n"
@@ -1902,6 +2003,11 @@ static const char kernel_source[] =
 "                                     __global uint *part_bad) {\n"
 "#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
 "    __local float s_sg[2][4];\n"
+"#elif defined(IKC_HAVE_WAVE32_LDS)\n"
+"    __local float lsum32[2][32];\n"
+"    __local float s_val[2];\n"
+"    __local uint s_id[2], s_bad[2];\n"
+"    __local float lsum[64];\n"
 "#else\n"
 "    __local float lsum[64];\n"
 "#endif\n"
@@ -1909,6 +2015,48 @@ static const char kernel_source[] =
 "    const uint sg = lid >> 4u, lane = lid & 15u;\n"
 "    float best_v = as_float(0xff800000u);\n"
 "    uint best_i = 0xffffffffu, bad = 0u, buf = 0u;\n"
+"#ifdef IKC_HAVE_WAVE32_LDS\n"
+"    (void)sg; (void)lane; (void)buf;\n"
+"    if (type == 8u) {\n"
+"        const uint w = lid >> 5u, l32 = lid & 31u;\n"
+"        const uint nb = in_cols / 32u;\n"
+"        const uint stride_v = n_groups * 2u;\n"
+"        const uint n_iters = vocab_size == 0u ? 0u : ((vocab_size - 1u) / stride_v + 1u);\n"
+"        for (uint it = 0u; it < n_iters; ++it) {\n"
+"            uint v = it * stride_v + wg * 2u + w;\n"
+"            float acc = 0.0f;\n"
+"            if (v < vocab_size)\n"
+"                acc = q8_0_row_lane32(weights + (size_t)v * (size_t)nb * 34u, xn, nb, l32);\n"
+"            lsum32[w][l32] = acc;\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"            if (l32 == 0u && v < vocab_size) {\n"
+"                float val = 0.0f;\n"
+"                for (uint i = 0u; i < 32u; ++i) val += lsum32[w][i];\n"
+"                if (!isfinite(val)) bad = 1u;\n"
+"                else if (val > best_v || (val == best_v && v < best_i)) { best_v = val; best_i = v; }\n"
+"            }\n"
+"            barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        }\n"
+"        if (l32 == 0u) {\n"
+"            s_val[w] = best_v;\n"
+"            s_id[w] = best_i;\n"
+"            s_bad[w] = bad;\n"
+"        }\n"
+"        barrier(CLK_LOCAL_MEM_FENCE);\n"
+"        if (lid == 0u) {\n"
+"            float v0 = s_val[0], v1 = s_val[1];\n"
+"            uint i0 = s_id[0], i1 = s_id[1];\n"
+"            uint b_all = s_bad[0] | s_bad[1];\n"
+"            if (i1 != 0xffffffffu && (i0 == 0xffffffffu || v1 > v0 || (v1 == v0 && i1 < i0))) {\n"
+"                v0 = v1; i0 = i1;\n"
+"            }\n"
+"            part_val[wg] = v0;\n"
+"            part_id[wg] = i0;\n"
+"            part_bad[wg] = b_all;\n"
+"        }\n"
+"        return;\n"
+"    }\n"
+"#endif\n"
 "    for (uint v = wg; v < vocab_size; v += n_groups) {\n"
 "        float acc = lm_row_partial(weights, xn, v, type, in_cols, sg, lane, lid);\n"
 "#ifdef IKC_HAVE_INTEL_SUBGROUPS\n"
@@ -2057,7 +2205,7 @@ static ArcStatus open_device(uint32_t index, ArcDevice *out) {
     cl_int rc;
     ArcStatus st;
     uint32_t ki;
-    int have_sg_ext = 0;
+    int have_sg_ext = 0, try_wave32_lds = 0;
     size_t max_wg = 0, wis[3] = {0u, 0u, 0u};
     char *exts = NULL;
     LOCK();
@@ -2081,6 +2229,7 @@ static ArcStatus open_device(uint32_t index, ArcDevice *out) {
     }
     (void)cl.GetDeviceInfo(d->gpu->id, CL_DEVICE_MAX_WORK_GROUP_SIZE, sizeof(max_wg), &max_wg, NULL);
     (void)cl.GetDeviceInfo(d->gpu->id, CL_DEVICE_MAX_WORK_ITEM_SIZES, sizeof(wis), wis, NULL);
+    try_wave32_lds = (!have_sg_ext && max_wg >= 64u && wis[0] >= 64u && wis[1] >= 1u) ? 1 : 0;
     d->program = cl.CreateProgramWithSource(d->context, 1, &src, NULL, &rc);
     if (!d->program || rc) return discard(d, rc, "clCreateProgramWithSource");
     if (have_sg_ext) {
@@ -2107,6 +2256,30 @@ static ArcStatus open_device(uint32_t index, ArcDevice *out) {
             rc = cl.BuildProgram(d->program, 1, &d->gpu->id, "-cl-std=CL1.2", NULL, NULL);
             if (rc) return build_failure(d, rc);
             d->use_sg16 = 0;
+        }
+    } else if (try_wave32_lds) {
+        rc = cl.BuildProgram(d->program, 1, &d->gpu->id,
+                             "-cl-std=CL1.2 -DIKC_HAVE_WAVE32_LDS", NULL, NULL);
+        if (!rc) {
+            d->use_wave32_lds = 1;
+        } else {
+            cl_program p2;
+            cl_int rrc = cl.ReleaseProgram(d->program);
+            if (rrc != CL_SUCCESS) {
+                d->program = NULL;
+                g_quarantined = 1;
+                return discard(d, rrc, "clReleaseProgram after failed wave32 LDS build");
+            }
+            d->program = NULL;
+            p2 = cl.CreateProgramWithSource(d->context, 1, &src, NULL, &rc);
+            if (!p2 || rc) {
+                d->program = p2;
+                return discard(d, rc ? rc : -1, "clCreateProgramWithSource wave32 LDS fallback retry");
+            }
+            d->program = p2;
+            rc = cl.BuildProgram(d->program, 1, &d->gpu->id, "-cl-std=CL1.2", NULL, NULL);
+            if (rc) return build_failure(d, rc);
+            d->use_wave32_lds = 0;
         }
     } else {
         rc = cl.BuildProgram(d->program, 1, &d->gpu->id, "-cl-std=CL1.2", NULL, NULL);
@@ -2215,8 +2388,14 @@ static ArcStatus make_child(ArcDevice dev, enum ObjKind kind, uint64_t *out) {
     o = new_object(kind, d);
     if (!o) FAIL(ARC_OOM, "handle allocation failed");
     if (kind == OBJ_STREAM) {
-        o->queue = cl.CreateCommandQueue(d->context, d->gpu->id, 0, &rc);
-        if (rc || !o->queue) return discard(o, rc, "create stream queue");
+        if (d->queue && !d->queue_lent) {
+            o->queue = d->queue;
+            o->borrowed_queue = 1;
+            d->queue_lent = 1;
+        } else {
+            o->queue = cl.CreateCommandQueue(d->context, d->gpu->id, 0, &rc);
+            if (rc || !o->queue) return discard(o, rc, "create stream queue");
+        }
     }
     *out = o->id;
     DONE();
@@ -2279,10 +2458,39 @@ static ArcStatus stream_wait_event(ArcStream stream, ArcEvent event) {
 }
 
 static int monotonic_ns_checked(uint64_t *out) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, now;
+    uint64_t q, f;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+    if (!QueryPerformanceCounter(&now) || now.QuadPart < 0) return 0;
+    q = (uint64_t)now.QuadPart;
+    f = (uint64_t)freq.QuadPart;
+    if (f <= UINT64_C(18000000000)) {
+        *out = (q / f) * UINT64_C(1000000000) + ((q % f) * UINT64_C(1000000000)) / f;
+    } else {
+        *out = (q / f) * UINT64_C(1000000000) +
+               (uint64_t)((double)(q % f) * (1000000000.0 / (double)f));
+    }
+    return 1;
+#else
     struct timespec t;
     if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) return 0;
     *out = (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
     return 1;
+#endif
+}
+
+static void sleep_ns(uint64_t ns) {
+#ifdef _WIN32
+    DWORD ms = (DWORD)(ns / UINT64_C(1000000));
+    if (ms == 0u && ns >= UINT64_C(100000)) ms = 1u;
+    Sleep(ms);
+#else
+    struct timespec req, rem;
+    req.tv_sec = (time_t)(ns / UINT64_C(1000000000));
+    req.tv_nsec = (long)(ns % UINT64_C(1000000000));
+    while (nanosleep(&req, &rem) != 0) req = rem;
+#endif
 }
 
 /* Optional host timing for the live test. V1 has no callback between a
@@ -2293,7 +2501,7 @@ ARCANE_BACKEND_EXPORT uint64_t arcane_ikc_opencl_event_wait_ns(ArcEvent event) {
     LOCK();
     e = lookup(event, OBJ_EVENT);
     result = e ? e->waited_ns : 0;
-    pthread_mutex_unlock(&g_lock);
+    UNLOCK();
     return result;
 }
 
@@ -2314,7 +2522,7 @@ static ArcStatus wait_for(cl_event ev, uint64_t timeout_ns) {
             return ARC_DRIVER;
         }
         if (now - start >= timeout_ns) return ARC_TIMEOUT;
-        if (now - start > 100000) nanosleep(&(struct timespec){0, 20000}, NULL);
+        if (now - start > 100000) sleep_ns(UINT64_C(20000));
     }
 }
 
@@ -3092,10 +3300,11 @@ moe_gen_fail:
                 }
             }
         }
+        o->scratch_rows = 1u;
         for (i = 0; i < 10u; ++i) {
-            size_t bsz = i < 7u ? (size_t)scr_one :
-                         (i == 7u ? (size_t)d->max_rows * (size_t)H * sizeof(float) :
-                          (size_t)d->max_rows * (size_t)tk_alloc * sizeof(float));
+            size_t bsz = i < 7u ? (size_t)o->scratch_rows * (size_t)max_dim * sizeof(float) :
+                         (i == 7u ? (size_t)o->scratch_rows * (size_t)H * sizeof(float) :
+                          (size_t)o->scratch_rows * (size_t)tk_alloc * sizeof(float));
             cl_mem cm = cl.CreateBuffer(owner->context, CL_MEM_READ_WRITE, bsz, NULL, &rc);
             if (cm) o->scratch[o->scratch_count++] = cm;
             if (rc || !cm) return discard(o, rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "create IKRW scratch");
@@ -3430,14 +3639,43 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
     const uint32_t top_k = o->top_k, eeff = o->expert_ffn_dim;
     const uint32_t is_fp16 = d->kv_dtype == ARC_DT_FP16 ? 1u : 0u;
     const cl_ulong k_total_elems = (cl_ulong)(o->pool->bytes / 4u);
-    cl_mem sxn = o->scratch[0], sq = o->scratch[1], sk = o->scratch[2], sv = o->scratch[3];
-    cl_mem sattn = o->scratch[4], sg = o->scratch[5], su = o->scratch[6];
-    cl_mem moe_acc = o->scratch[7], sel_id = o->scratch[8], sel_w = o->scratch[9];
+    cl_mem sxn, sq, sk, sv, sattn, sg, su, moe_acc, sel_id, sel_w;
     cl_mem x = b->mem, pool_mem = o->pool->mem;
     cl_kernel kern;
     cl_event ev = NULL;
     cl_int rc = 0;
     cl_uint l, j;
+    if (rows > o->scratch_rows) {
+        uint32_t max_dim = H, tk_alloc = top_k ? top_k : 1u, si;
+        cl_mem grown[10] = {0};
+        if (q_dim > max_dim) max_dim = q_dim;
+        if (ffn > max_dim) max_dim = ffn;
+        if (eeff > max_dim) max_dim = eeff;
+        for (si = 0; si < 10u; ++si) {
+            size_t need = si < 7u ? (size_t)rows * (size_t)max_dim * sizeof(float) :
+                          (si == 7u ? (size_t)rows * (size_t)H * sizeof(float) :
+                           (size_t)rows * (size_t)tk_alloc * sizeof(float));
+            grown[si] = cl.CreateBuffer(o->owner->context, CL_MEM_READ_WRITE, need, NULL, &rc);
+            if (rc || !grown[si]) {
+                uint32_t k;
+                for (k = 0; k < 10u; ++k) {
+                    if (grown[k] && cl.ReleaseMemObject(grown[k]) != CL_SUCCESS)
+                        g_quarantined = 1;
+                }
+                if (g_quarantined) FAIL(ARC_DRIVER, "IKRW scratch grow release failed");
+                return driver_error(rc ? rc : CL_MEM_OBJECT_ALLOCATION_FAILURE, "grow IKRW scratch");
+            }
+        }
+        for (si = 0; si < 10u; ++si) {
+            if (cl.ReleaseMemObject(o->scratch[si]) != CL_SUCCESS) g_quarantined = 1;
+            o->scratch[si] = grown[si];
+        }
+        o->scratch_rows = rows;
+        if (g_quarantined) FAIL(ARC_DRIVER, "IKRW old scratch release failed");
+    }
+    sxn = o->scratch[0]; sq = o->scratch[1]; sk = o->scratch[2]; sv = o->scratch[3];
+    sattn = o->scratch[4]; sg = o->scratch[5]; su = o->scratch[6];
+    moe_acc = o->scratch[7]; sel_id = o->scratch[8]; sel_w = o->scratch[9];
 #define KARG(k, i, val) do { if (!rc) rc = cl.SetKernelArg((k), (cl_uint)(i), sizeof(val), &(val)); } while (0)
 #define RUN1(k, nwork) do { \
         size_t _g[1]; _g[0] = (size_t)(nwork); \
@@ -3466,8 +3704,14 @@ static ArcStatus stage_forward_real(Object *o, Object *b, Object *s, Object *e,
         SETERR(); \
         { \
             size_t _g2[2], _l2[2]; \
-            _g2[0] = 16u; _g2[1] = (size_t)rows_u * (size_t)((nout_ + 3u) >> 2u) * 4u; \
-            _l2[0] = 16u; _l2[1] = 4u; \
+            if (gt_ == IKC_GGML_TYPE_Q8_0 && o->owner->use_wave32_lds) { \
+                _g2[0] = (size_t)((nout_ + 1u) >> 1u) * 64u; \
+                _g2[1] = (size_t)rows_u; \
+                _l2[0] = 64u; _l2[1] = 1u; \
+            } else { \
+                _g2[0] = 16u; _g2[1] = (size_t)rows_u * (size_t)((nout_ + 3u) >> 2u) * 4u; \
+                _l2[0] = 16u; _l2[1] = 4u; \
+            } \
             if (!rc) rc = cl.EnqueueNDRangeKernel(s->queue, kern, 2, NULL, _g2, _l2, 0, NULL, NULL); \
             if (rc) return driver_error(rc, "IKRW matvec EnqueueNDRangeKernel"); \
         } \
@@ -3933,8 +4177,7 @@ static ArcStatus lm_head_argmax_opencl(ArcStage stage, ArcBuffer activations, ui
     cl_event ev = NULL, read_ev = NULL;
     cl_command_queue q;
     cl_int rc = CL_SUCCESS, status = -1, rel_rc;
-    struct timespec start_ts, now_ts, nap_ts;
-    uint64_t deadline_ns;
+    uint64_t start_ns = 0, deadline_ns;
     LOCK();
     if (g_quarantined) FAIL(ARC_TIMEOUT, "backend quarantined");
     o = lookup(stage, OBJ_STAGE);
@@ -3988,7 +4231,7 @@ static ArcStatus lm_head_argmax_opencl(ArcStage stage, ArcBuffer activations, ui
             rc = cl.EnqueueMarkerWithWaitList(q, 0, NULL, &ev);
         if (!rc) rc = cl.Flush(q);
         if (!rc && !read_ev) rc = -1;
-        if (!rc && clock_gettime(CLOCK_MONOTONIC, &start_ts) != 0) {
+        if (!rc && !monotonic_ns_checked(&start_ns)) {
             g_quarantined = 1;
             o->in_flight_quarantined = 1;
             FAIL(ARC_DRIVER, "clock_gettime failed after lm_head enqueue; backend quarantined");
@@ -4002,10 +4245,7 @@ static ArcStatus lm_head_argmax_opencl(ArcStage stage, ArcBuffer activations, ui
         }
     }
 
-    deadline_ns = (uint64_t)start_ts.tv_sec * UINT64_C(1000000000) +
-                  (uint64_t)start_ts.tv_nsec + UINT64_C(120) * UINT64_C(1000000000);
-    nap_ts.tv_sec = 0;
-    nap_ts.tv_nsec = 100000L; /* 100us */
+    deadline_ns = start_ns + UINT64_C(120) * UINT64_C(1000000000);
     o->lm_busy = 1;
     UNLOCK();
 
@@ -4013,6 +4253,7 @@ static ArcStatus lm_head_argmax_opencl(ArcStage stage, ArcBuffer activations, ui
      * behind a stalled GPU readback. read_ev/ev and all GPU buffers stay alive
      * on quarantine because the GPU may still reference them. */
     for (;;) {
+        uint64_t now_ns = 0;
         rc = cl.GetEventInfo(read_ev, CL_EVENT_COMMAND_EXECUTION_STATUS,
                              sizeof(status), &status, NULL);
         if (rc != CL_SUCCESS || status < 0) {
@@ -4022,23 +4263,22 @@ static ArcStatus lm_head_argmax_opencl(ArcStage stage, ArcBuffer activations, ui
             FAIL(ARC_DRIVER, "lm_head readback event reported driver failure");
         }
         if (status == CL_COMPLETE) break;
-        if (clock_gettime(CLOCK_MONOTONIC, &now_ts) != 0) {
+        if (!monotonic_ns_checked(&now_ns)) {
             LOCK();
             g_quarantined = 1;
             o->in_flight_quarantined = 1;
             FAIL(ARC_DRIVER, "clock_gettime failed during lm_head poll; backend quarantined");
         }
-        {
-            uint64_t now_ns = (uint64_t)now_ts.tv_sec * UINT64_C(1000000000) +
-                              (uint64_t)now_ts.tv_nsec;
-            if (now_ns >= deadline_ns) {
-                LOCK();
-                g_quarantined = 1;
-                o->in_flight_quarantined = 1;
-                FAIL(ARC_TIMEOUT, "lm_head readback timed out; backend quarantined");
-            }
+        if (now_ns >= deadline_ns) {
+            LOCK();
+            g_quarantined = 1;
+            o->in_flight_quarantined = 1;
+            FAIL(ARC_TIMEOUT, "lm_head readback timed out; backend quarantined");
         }
-        nanosleep(&nap_ts, NULL);
+        if (now_ns - start_ns > UINT64_C(5000000))
+            sleep_ns(UINT64_C(100000)); /* 100us after 5ms spin */
+        else if (now_ns - start_ns > UINT64_C(100000))
+            sleep_ns(UINT64_C(20000));  /* yield without 1ms+ Win32 Sleep jitter */
     }
 
     LOCK();

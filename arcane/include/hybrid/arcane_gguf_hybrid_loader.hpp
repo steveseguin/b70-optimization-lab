@@ -17,10 +17,20 @@
 #define IKC_GGML_TYPE_Q5_1 UINT32_C(7)
 #endif
 
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <fcntl.h>
-#include <unistd.h>
+#ifdef _WIN32
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# ifndef NOMINMAX
+#  define NOMINMAX
+# endif
+# include <windows.h>
+#else
+# include <sys/mman.h>
+# include <sys/stat.h>
+# include <fcntl.h>
+# include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -292,6 +302,41 @@ public:
     void load(const std::string& path) {
         reset();
         path_ = path;
+#ifdef _WIN32
+        const int wlen = MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0);
+        HANDLE fh = INVALID_HANDLE_VALUE;
+        if (wlen > 0) {
+            std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+            if (MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, wpath.data(), wlen) > 0) {
+                fh = CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            }
+        }
+        if (fh == INVALID_HANDLE_VALUE)
+            throw std::runtime_error("cannot open GGUF: " + path);
+        LARGE_INTEGER fsz{};
+        if (!GetFileSizeEx(fh, &fsz) || fsz.QuadPart <= 0 ||
+            static_cast<uint64_t>(fsz.QuadPart) > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+            CloseHandle(fh);
+            throw std::runtime_error("invalid GGUF file size: " + path);
+        }
+        const size_t size = static_cast<size_t>(fsz.QuadPart);
+        HANDLE mh = CreateFileMappingW(fh, nullptr, PAGE_READONLY, 0, 0, nullptr);
+        if (!mh) {
+            CloseHandle(fh);
+            throw std::runtime_error("CreateFileMappingW failed for GGUF: " + path);
+        }
+        void* m = MapViewOfFile(mh, FILE_MAP_READ, 0, 0, 0);
+        if (!m) {
+            CloseHandle(mh);
+            CloseHandle(fh);
+            throw std::runtime_error("MapViewOfFile failed for GGUF: " + path);
+        }
+        file_handle_ = fh;
+        map_handle_ = mh;
+        map_ = m;
+        map_size_ = size;
+#else
         int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
         if (fd < 0) throw std::runtime_error("cannot open GGUF: " + path);
         struct stat st {};
@@ -309,6 +354,7 @@ public:
         fd_ = fd;
         map_ = m;
         map_size_ = size;
+#endif
         try {
             parse();
         } catch (...) {
@@ -654,11 +700,21 @@ private:
     };
 
     void reset() noexcept {
+#ifdef _WIN32
+        if (map_) UnmapViewOfFile(map_);
+        map_ = nullptr;
+        map_size_ = 0;
+        if (map_handle_) CloseHandle(map_handle_);
+        map_handle_ = nullptr;
+        if (file_handle_ != INVALID_HANDLE_VALUE) CloseHandle(file_handle_);
+        file_handle_ = INVALID_HANDLE_VALUE;
+#else
         if (map_ && map_ != MAP_FAILED) ::munmap(map_, map_size_);
         map_ = nullptr;
         map_size_ = 0;
         if (fd_ >= 0) ::close(fd_);
         fd_ = -1;
+#endif
         layers_.clear();
         tensor_map_.clear();
         m_int_.clear();
@@ -685,7 +741,12 @@ private:
     }
 
     void move_from(GgufHybridLoader&& o) noexcept {
+#ifdef _WIN32
+        file_handle_ = o.file_handle_; o.file_handle_ = INVALID_HANDLE_VALUE;
+        map_handle_ = o.map_handle_; o.map_handle_ = nullptr;
+#else
         fd_ = o.fd_; o.fd_ = -1;
+#endif
         map_ = o.map_; o.map_ = nullptr;
         map_size_ = o.map_size_; o.map_size_ = 0;
         path_ = std::move(o.path_);
@@ -1487,7 +1548,12 @@ private:
         return syms;
     }
 
+#ifdef _WIN32
+    HANDLE file_handle_ = INVALID_HANDLE_VALUE;
+    HANDLE map_handle_ = nullptr;
+#else
     int fd_ = -1;
+#endif
     void* map_ = nullptr;
     size_t map_size_ = 0;
     std::string path_;

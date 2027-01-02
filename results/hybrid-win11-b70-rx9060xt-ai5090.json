@@ -1,0 +1,157 @@
+{
+  "schema": "arcane.hybrid.win11_receipt.v1",
+  "base_commit": "f7737b8ace",
+  "rebased_on_phase4b_commit": "c16aec877f",
+  "platform": "Windows 11 x86_64",
+  "host_label": "ai5090",
+  "model": {
+    "name": "qwen2.5-0.5b-instruct-q8_0.gguf",
+    "arch": "qwen2",
+    "n_layers": 24,
+    "hidden": 896,
+    "ffn_dim": 4864,
+    "n_heads": 14,
+    "n_kv_heads": 2,
+    "head_dim": 64,
+    "vocab_size": 151936,
+    "kv_dtype": "bf16",
+    "max_tokens": 24,
+    "prompt": "The capital of France is"
+  },
+  "devices": {
+    "stage0": {
+      "vendor": "Intel",
+      "name": "Intel(R) Arc(TM) Pro B70 Graphics",
+      "backend": "ikc_opencl_plugin.dll",
+      "path": "cl_intel_subgroups (SG16)",
+      "device_index": 1
+    },
+    "stage1": {
+      "vendor": "AMD",
+      "name": "gfx1200 (AMD Radeon RX 9060 XT)",
+      "backend": "ikc_opencl_plugin.dll",
+      "path": "IKC_HAVE_WAVE32_LDS (pure OpenCL 1.2 wave32 LDS + borrowed single queue)",
+      "device_index": 2,
+      "driver": "3661.0 (PAL,LC)",
+      "note": "Coexisting with live Radeon server (~15.73 GiB / 15.92 GiB VRAM reserved); HIP/ROCm compiler SDK not installed (runtime DLLs only)."
+    }
+  },
+  "changes": [
+    "Win32 shims in arcane_gguf_hybrid_loader.hpp (CreateFileA/CreateFileMappingA/MapViewOfFile), ikc_cuda_plugin.cu (SRWLOCK/QPC/Sleep/ARCANE_BACKEND_EXPORT), ikc_opencl_plugin.c (SRWLOCK/LoadLibraryA/QPC/Sleep/DllMain), and arcane_hybrid_run.cpp (Winsock2 + --device0/--device1 + LoadLibraryA).",
+    "Eliminated 10.5x AMD PAL 2-queue cliff by loaning d->queue to the first OBJ_STREAM (borrowed_queue/queue_lent) while preserving dedicated queues for concurrent 2nd+ streams.",
+    "Added pure OpenCL 1.2 IKC_HAVE_WAVE32_LDS fast path for Q8_0 matvec and lm_head argmax (vload_half + char4/float4 vload4 + 1-barrier wave32 LDS sum), avoiding the broken sub_group_reduce_add half-wave reduction in AMD-APP 3661.0 on gfx1200 while leaving Intel SG16 untouched.",
+    "Added lazy-grow o->scratch_rows (starts at 1u, grows safely across all 10 IKRW v4 scratch buffers while keeping full d->max_rows VRAM reservation accounting) to stay under the ~64.8 MB AMD PAL fast sub-allocation pool cliff.",
+    "Updated Win32 lm_head readback poll loop to yield for the first 5 ms before backing off to 100 us Sleep(1)."
+  ],
+  "build_verification": {
+    "win11_msvc_opencl_dll": "pass (exit 0)",
+    "win11_nvcc_12_9_cuda_dll": {
+      "status": "pass (exit 0)",
+      "arch": "sm_75",
+      "zero_spill_kernels": 34,
+      "spill_stores": 0,
+      "spill_loads": 0
+    },
+    "win11_msvc_hybrid_run_exe": "pass (exit 0)",
+    "wsl_gcc_c99_werror_opencl_so": "pass (exit 0)",
+    "wsl_nvcc_12_8_werror_cuda_so": {
+      "status": "pass (exit 0)",
+      "arch": "sm_75",
+      "zero_spill_kernels": 34,
+      "spill_stores": 0,
+      "spill_loads": 0
+    },
+    "wsl_gpp_cxx20_werror_hybrid_run": "pass (exit 0)"
+  },
+  "benchmarks": {
+    "baseline_before_opt_20_4_ctx128": {
+      "split_layers": 20,
+      "ctx": 128,
+      "stage0_ms_median": 3.4414,
+      "boundary_ms_median": 0.0671,
+      "stage1_ms_median": 9.0416,
+      "lm_head_ms_median": 2.9736,
+      "decode_ms_per_tok_median": 15.8056,
+      "decode_tok_s": 63.26871489,
+      "matched_tokens": 24,
+      "total_tokens": 24,
+      "exact_token_match": true,
+      "rel_L2": 2.711748738e-07
+    },
+    "post_rebase_20_4_ctx64": {
+      "split_layers": 20,
+      "ctx": 64,
+      "stage0_ms_median": 3.3103,
+      "boundary_ms_median": 0.0458,
+      "stage1_ms_median": 0.735,
+      "lm_head_ms_median": 0.7254,
+      "lm_head_on_device": true,
+      "prefill_ms": 84.0758,
+      "prefill_stage0_ms": 8.1808,
+      "prefill_boundary_ms": 0.2366,
+      "prefill_stage1_ms": 73.3892,
+      "decode_ms_per_tok_median": 5.0322,
+      "decode_tok_s": 198.7202416,
+      "verify_single_stage": true,
+      "matched_tokens": 24,
+      "total_tokens": 24,
+      "ref_total_tokens": 24,
+      "lm_head_host_matches": 24,
+      "lm_head_host_total": 24,
+      "exact_token_match": true,
+      "rel_L2": 5.579442088e-07,
+      "max_abs": 2.670288086e-05,
+      "max_rel_L2": 0.0002861035035,
+      "quarantined": false,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    "post_rebase_21_3_ctx128": {
+      "split_layers": 21,
+      "ctx": 128,
+      "stage0_ms_median": 3.4819,
+      "boundary_ms_median": 0.0801,
+      "stage1_ms_median": 0.5933,
+      "lm_head_ms_median": 0.7298,
+      "lm_head_on_device": true,
+      "prefill_ms": 66.2109,
+      "prefill_stage0_ms": 8.5103,
+      "prefill_boundary_ms": 0.3071,
+      "prefill_stage1_ms": 55.4418,
+      "decode_ms_per_tok_median": 5.0853,
+      "decode_tok_s": 196.6452323,
+      "verify_single_stage": true,
+      "matched_tokens": 24,
+      "total_tokens": 24,
+      "ref_total_tokens": 24,
+      "lm_head_host_matches": 24,
+      "lm_head_host_total": 24,
+      "exact_token_match": true,
+      "rel_L2": 5.491553462e-06,
+      "max_abs": 0.0003550052643,
+      "max_rel_L2": 4.866414848e-05,
+      "quarantined": false,
+      "teardown_ok": true,
+      "unloaded": true,
+      "pass": true
+    },
+    "dual_b70_regression_20_4_ctx128": {
+      "split_layers": 20,
+      "ctx": 128,
+      "stage0_ms_median": 3.2984,
+      "boundary_ms_median": 0.0483,
+      "stage1_ms_median": 0.6769,
+      "lm_head_ms_median": 0.8662,
+      "decode_ms_per_tok_median": 4.9395,
+      "decode_tok_s": 202.4496407,
+      "unloaded": true,
+      "pass": true
+    }
+  },
+  "gfx1200_findings": {
+    "two_queue_pal_cliff": "On OpenCL 2.0 AMD-APP (3661.0) (PAL,LC), creating a second cl_command_queue on the same cl_context slowed 4L qwen2.5-0.5b from 0.832 ms to 8.739 ms (10.5x).",
+    "sub_group_reduce_add_bug": "On gfx1200 OpenCL 2.0 AMD-APP (3661.0), get_sub_group_size()==32 yet sub_group_reduce_add(1..32) returned 136.0 (lanes 0..15 only) instead of 528.0; avoided by using pure OpenCL 1.2 wave32 LDS reduction.",
+    "pal_64mb_fast_pool_cliff": "With ~15.73 GiB / 15.92 GiB VRAM held by an existing Radeon server, live sub-allocated cl_mem beyond ~64.8 MB incurred a flat +2.64 ms per 4.63 MB buffer (~1.76 GB/s host-read fallback)."
+  }
+}

@@ -48,8 +48,21 @@
  * CUDA; it loads this .so with dlopen(RTLD_NOW | RTLD_LOCAL) and dlsym
  * "arcane_backend_get_v1".
  */
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#ifdef _WIN32
+# ifndef _CRT_SECURE_NO_WARNINGS
+#  define _CRT_SECURE_NO_WARNINGS
+# endif
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# ifndef NOMINMAX
+#  define NOMINMAX
+# endif
+# include <windows.h>
+#else
+# ifndef _POSIX_C_SOURCE
+#  define _POSIX_C_SOURCE 200809L
+# endif
 #endif
 #define ARCANE_BACKEND_BUILD_PLUGIN
 #include "arcane_backend_abi.h"
@@ -62,12 +75,14 @@
 
 #include <cuda_runtime.h>
 #include <math.h>
-#include <pthread.h>
+#ifndef _WIN32
+# include <pthread.h>
+# include <time.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 
 #if defined(IKC_PLUGIN_ENABLE_XETILE16_Q4K)
 #include "../../../examples/ikc/cuda/xetile16_q4_k_gemv.cu"
@@ -157,7 +172,15 @@ typedef struct Object {
     struct Object *next;
 } Object;
 
+#ifdef _WIN32
+static SRWLOCK g_lock = SRWLOCK_INIT;
+# define LOCK() AcquireSRWLockExclusive(&g_lock)
+# define UNLOCK() ReleaseSRWLockExclusive(&g_lock)
+#else
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+# define LOCK() ((void)pthread_mutex_lock(&g_lock))
+# define UNLOCK() ((void)pthread_mutex_unlock(&g_lock))
+#endif
 static int g_quarantined; /* sticky: in-flight timeout or cleanup failure; caller skips dlclose */
 static Object *g_objects;
 static uint64_t g_next_token = UINT64_C(0x100000);
@@ -181,14 +204,14 @@ static ArcStatus finish(ArcStatus st, const char *msg) {
     } else {
         snprintf(g_error, sizeof(g_error), "status %u", (unsigned)st);
     }
-    pthread_mutex_unlock(&g_lock);
+    UNLOCK();
     return st;
 }
 
 /* Must be called with g_lock held. */
 static ArcStatus fail_cuda(ArcStatus st, const char *op, cudaError_t rc) {
     snprintf(g_error, sizeof(g_error), "%s: %s", op, cudaGetErrorString(rc));
-    pthread_mutex_unlock(&g_lock);
+    UNLOCK();
     return st;
 }
 
@@ -196,8 +219,6 @@ static ArcStatus status_for_cuda(cudaError_t rc) {
     return rc == cudaErrorMemoryAllocation ? ARC_OOM : ARC_DRIVER;
 }
 
-#define LOCK() ((void)pthread_mutex_lock(&g_lock))
-#define UNLOCK() ((void)pthread_mutex_unlock(&g_lock))
 #define FAIL(code, msg) return finish((code), (msg))
 #define DONE() return finish(ARC_OK, NULL)
 #define REQUIRE(cond) do { if (!(cond)) FAIL(ARC_INVALID, #cond); } while (0)
@@ -2249,17 +2270,39 @@ static ArcStatus stream_wait_event(ArcStream stream, ArcEvent event) {
 }
 
 static int monotonic_ns_checked(uint64_t *out) {
+#ifdef _WIN32
+    LARGE_INTEGER freq, now;
+    uint64_t q, f;
+    if (!QueryPerformanceFrequency(&freq) || freq.QuadPart <= 0) return 0;
+    if (!QueryPerformanceCounter(&now) || now.QuadPart < 0) return 0;
+    q = (uint64_t)now.QuadPart;
+    f = (uint64_t)freq.QuadPart;
+    if (f <= UINT64_C(18000000000)) {
+        *out = (q / f) * UINT64_C(1000000000) + ((q % f) * UINT64_C(1000000000)) / f;
+    } else {
+        *out = (q / f) * UINT64_C(1000000000) +
+               (uint64_t)((double)(q % f) * (1000000000.0 / (double)f));
+    }
+    return 1;
+#else
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     *out = (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
     return 1;
+#endif
 }
 
 static void sleep_ns(uint64_t ns) {
+#ifdef _WIN32
+    DWORD ms = (DWORD)(ns / UINT64_C(1000000));
+    if (ms == 0u && ns >= UINT64_C(100000)) ms = 1u;
+    Sleep(ms);
+#else
     struct timespec req, rem;
     req.tv_sec = (time_t)(ns / UINT64_C(1000000000));
     req.tv_nsec = (long)(ns % UINT64_C(1000000000));
     while (nanosleep(&req, &rem) != 0) req = rem;
+#endif
 }
 
 static ArcStatus event_wait(ArcEvent event, uint64_t timeout_ns) {

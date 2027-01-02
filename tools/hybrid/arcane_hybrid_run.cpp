@@ -3,19 +3,36 @@
 // host GPT-2 BPE tokenizer + embedding + final RMSNorm + parallel lm_head argmax,
 // optional fresh single-stage reference verification, RTLD_NOLOAD unload check, JSON receipt.
 
+#ifdef _WIN32
+# ifndef _CRT_SECURE_NO_WARNINGS
+#  define _CRT_SECURE_NO_WARNINGS
+# endif
+# ifndef WIN32_LEAN_AND_MEAN
+#  define WIN32_LEAN_AND_MEAN
+# endif
+# ifndef NOMINMAX
+#  define NOMINMAX
+# endif
+# include <winsock2.h>
+# include <ws2tcpip.h>
+# include <windows.h>
+# pragma comment(lib, "ws2_32.lib")
+#endif
+
 #include "arcane_backend_abi.h"
 #include "arcane_gguf_hybrid_loader.hpp"
 #include "arcane_hybrid_runtime.hpp"
 #include "arcane_pp_planner.hpp"
 
-#include <dlfcn.h>
-
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#ifndef _WIN32
+# include <dlfcn.h>
+# include <arpa/inet.h>
+# include <netinet/in.h>
+# include <netinet/tcp.h>
+# include <poll.h>
+# include <sys/socket.h>
+# include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -151,13 +168,73 @@ bool probe_device_lm_head_cap(const ArcBackendV1* vt, uint32_t device_index,
     return supported;
 }
 
-bool client_disconnected_now(int fd) {
-    if (fd < 0) return true;
+#ifdef _WIN32
+using sock_t = SOCKET;
+constexpr sock_t kInvalidSock = INVALID_SOCKET;
+inline void sock_close(sock_t s) { ::closesocket(s); }
+inline int sock_poll(WSAPOLLFD* fds, ULONG nfds, int timeout_ms) { return ::WSAPoll(fds, nfds, timeout_ms); }
+inline int sock_last_err() { return ::WSAGetLastError(); }
+inline bool sock_is_eintr(int) { return false; }
+inline bool sock_is_again(int e) { return e == WSAEWOULDBLOCK || e == WSAEINPROGRESS; }
+inline int sock_send(sock_t s, const char* buf, size_t len) {
+    const int chunk = len > static_cast<size_t>(INT_MAX) ? INT_MAX : static_cast<int>(len);
+    return ::send(s, buf, chunk, 0);
+}
+inline int sock_recv(sock_t s, char* buf, size_t len) {
+    const int chunk = len > static_cast<size_t>(INT_MAX) ? INT_MAX : static_cast<int>(len);
+    return ::recv(s, buf, chunk, 0);
+}
+inline int sock_set_timeout_s(sock_t s, int opt, int seconds) {
+    DWORD ms = static_cast<DWORD>(seconds) * 1000u;
+    return ::setsockopt(s, SOL_SOCKET, opt, reinterpret_cast<const char*>(&ms), static_cast<int>(sizeof(ms)));
+}
+inline void sock_set_int_opt(sock_t s, int level, int opt, int val) {
+    (void)::setsockopt(s, level, opt, reinterpret_cast<const char*>(&val), static_cast<int>(sizeof(val)));
+}
+struct WsaGuard {
+    WSADATA wsa{};
+    WsaGuard() {
+        if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0)
+            throw std::runtime_error("WSAStartup failed");
+    }
+    ~WsaGuard() { WSACleanup(); }
+    WsaGuard(const WsaGuard&) = delete;
+    WsaGuard& operator=(const WsaGuard&) = delete;
+};
+#else
+using sock_t = int;
+constexpr sock_t kInvalidSock = -1;
+inline void sock_close(sock_t s) { ::close(s); }
+inline int sock_poll(struct pollfd* fds, nfds_t nfds, int timeout_ms) { return ::poll(fds, nfds, timeout_ms); }
+inline int sock_last_err() { return errno; }
+inline bool sock_is_eintr(int e) { return e == EINTR; }
+inline bool sock_is_again(int e) { return e == EAGAIN || e == EWOULDBLOCK; }
+inline ssize_t sock_send(sock_t s, const char* buf, size_t len) { return ::send(s, buf, len, MSG_NOSIGNAL); }
+inline ssize_t sock_recv(sock_t s, char* buf, size_t len) { return ::recv(s, buf, len, 0); }
+inline int sock_set_timeout_s(sock_t s, int opt, int seconds) {
+    struct timeval tv{};
+    tv.tv_sec = seconds;
+    return ::setsockopt(s, SOL_SOCKET, opt, &tv, sizeof(tv));
+}
+inline void sock_set_int_opt(sock_t s, int level, int opt, int val) {
+    (void)::setsockopt(s, level, opt, &val, sizeof(val));
+}
+struct WsaGuard {};
+#endif
+
+bool client_disconnected_now(sock_t fd) {
+    if (fd == kInvalidSock) return true;
+#ifdef _WIN32
+    WSAPOLLFD pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLRDNORM;
+#else
     struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLERR | POLLHUP;
-    int pr = ::poll(&pfd, 1, 0);
-    if (pr < 0) return errno != EINTR;
+#endif
+    int pr = sock_poll(&pfd, 1, 0);
+    if (pr < 0) return !sock_is_eintr(sock_last_err());
     if (pr > 0) {
         if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) return true;
     }
@@ -230,6 +307,8 @@ struct Options {
     std::string model;
     std::string plugin0;
     std::string plugin1;
+    uint32_t device0 = 0;
+    uint32_t device1 = 0;
     std::string prompt = "The capital of France is";
     bool chat = false;
     uint32_t max_tokens = 24;
@@ -266,6 +345,8 @@ uint32_t parse_u32_arg(const std::string& s, const std::string& flag) {
 
 void print_usage(const char* prog) {
     std::printf("usage: %s --model <m.gguf> --plugin0 <s0.so> [--plugin1 <s1.so>] [options]\n"
+                "  --device0 N              device index for --plugin0 (default 0)\n"
+                "  --device1 N              device index for --plugin1 (default 0)\n"
                 "  --prompt \"<text>\"       default: \"The capital of France is\"\n"
                 "  --chat                   wrap prompt in Qwen2.5 ChatML\n"
                 "  --max-tokens N           default 24 (one-shot) / 64 (--serve request default)\n"
@@ -295,6 +376,8 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--model") o.model = next_val(a);
         else if (a == "--plugin0") o.plugin0 = next_val(a);
         else if (a == "--plugin1") o.plugin1 = next_val(a);
+        else if (a == "--device0") o.device0 = parse_u32_arg(next_val(a), a);
+        else if (a == "--device1") o.device1 = parse_u32_arg(next_val(a), a);
         else if (a == "--prompt") o.prompt = next_val(a);
         else if (a == "--chat") o.chat = true;
         else if (a == "--max-tokens") o.max_tokens = parse_u32_arg(next_val(a), a);
@@ -1041,7 +1124,11 @@ bool check_module_unloaded(const std::vector<std::string>& paths) {
     bool all_unloaded = true;
     std::set<std::string> uniq(paths.begin(), paths.end());
     for (const auto& p : uniq) {
-#ifdef RTLD_NOLOAD
+#ifdef _WIN32
+        HMODULE h = nullptr;
+        if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, p.c_str(), &h) && h != nullptr)
+            all_unloaded = false;
+#elif defined(RTLD_NOLOAD)
         dlerror();
         void* h = ::dlopen(p.c_str(), RTLD_NOLOAD | RTLD_NOW);
         if (h) {
@@ -1408,29 +1495,32 @@ void on_serve_signal(int) {
 }
 
 struct FdGuard {
-    int fd = -1;
+    sock_t fd = kInvalidSock;
     FdGuard() = default;
-    explicit FdGuard(int f) : fd(f) {}
-    ~FdGuard() { if (fd >= 0) ::close(fd); }
+    explicit FdGuard(sock_t f) : fd(f) {}
+    ~FdGuard() { if (fd != kInvalidSock) sock_close(fd); }
     FdGuard(const FdGuard&) = delete;
     FdGuard& operator=(const FdGuard&) = delete;
 };
 
-bool send_all(int fd, const std::string& data) {
+bool send_all(sock_t fd, const std::string& data) {
     size_t off = 0;
     unsigned eagain_retries = 0;
     while (off < data.size()) {
         if (g_stop_requested) return false;
-        const ssize_t n = ::send(fd, data.data() + off, data.size() - off, MSG_NOSIGNAL);
+        const auto n = sock_send(fd, data.data() + off, data.size() - off);
         if (n > 0) { off += static_cast<size_t>(n); eagain_retries = 0; continue; }
-        if (n < 0 && errno == EINTR) {
-            if (g_stop_requested) return false;
-            continue;
-        }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            if (g_stop_requested) return false;
-            if (++eagain_retries > 8u) return false;
-            continue;
+        if (n < 0) {
+            const int e = sock_last_err();
+            if (sock_is_eintr(e)) {
+                if (g_stop_requested) return false;
+                continue;
+            }
+            if (sock_is_again(e)) {
+                if (g_stop_requested) return false;
+                if (++eagain_retries > 8u) return false;
+                continue;
+            }
         }
         return false;
     }
@@ -1484,7 +1574,7 @@ struct HttpRequest {
     std::string method, path, body, connection;
 };
 
-HttpReadResult read_http_request(int fd, HttpRequest& out) {
+HttpReadResult read_http_request(sock_t fd, HttpRequest& out) {
     constexpr size_t kMaxHeaderBytes = 64u * 1024u;
     constexpr uint64_t kMaxBodyBytes = 1024u * 1024u;
     std::string raw;
@@ -1495,14 +1585,15 @@ HttpReadResult read_http_request(int fd, HttpRequest& out) {
     while ((hdr_end = raw.find("\r\n\r\n")) == std::string::npos) {
         if (g_stop_requested) return HttpReadResult::Closed;
         if (raw.size() >= kMaxHeaderBytes) return HttpReadResult::BadRequest;
-        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        const auto n = sock_recv(fd, buf, sizeof(buf));
         if (n == 0) return raw.empty() ? HttpReadResult::Closed : HttpReadResult::BadRequest;
         if (n < 0) {
-            if (errno == EINTR) {
+            const int e = sock_last_err();
+            if (sock_is_eintr(e)) {
                 if (g_stop_requested) return HttpReadResult::Closed;
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (sock_is_again(e)) {
                 if (g_stop_requested || ++hdr_eagain_retries > 4u) return HttpReadResult::Closed;
                 continue;
             }
@@ -1575,14 +1666,15 @@ HttpReadResult read_http_request(int fd, HttpRequest& out) {
         if (g_stop_requested) return HttpReadResult::BadRequest;
         const size_t need = static_cast<size_t>(content_length - out.body.size());
         const size_t chunk = need < sizeof(buf) ? need : sizeof(buf);
-        const ssize_t n = ::recv(fd, buf, chunk, 0);
+        const auto n = sock_recv(fd, buf, chunk);
         if (n == 0) return HttpReadResult::BadRequest;
         if (n < 0) {
-            if (errno == EINTR) {
+            const int e = sock_last_err();
+            if (sock_is_eintr(e)) {
                 if (g_stop_requested) return HttpReadResult::BadRequest;
                 continue;
             }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (sock_is_again(e)) {
                 if (g_stop_requested || ++body_eagain_retries > 4u) return HttpReadResult::BadRequest;
                 continue;
             }
@@ -1618,20 +1710,19 @@ size_t complete_utf8_prefix_len(const std::string& s) {
     return i;
 }
 
-int create_loopback_listener(const std::string& host, uint32_t port, uint16_t& bound_port,
-                             std::string& ready_url) {
-    int fd = -1;
+sock_t create_loopback_listener(const std::string& host, uint32_t port, uint16_t& bound_port,
+                                std::string& ready_url) {
+    sock_t fd = kInvalidSock;
     if (host == "::1") {
         struct sockaddr_in6 sa{};
         sa.sin6_family = AF_INET6;
         sa.sin6_addr = in6addr_loopback;
         sa.sin6_port = htons(static_cast<uint16_t>(port));
         fd = ::socket(AF_INET6, SOCK_STREAM, 0);
-        if (fd < 0) throw std::runtime_error("socket(AF_INET6) failed");
-        int one = 1;
-        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0 || ::listen(fd, 16) != 0) {
-            ::close(fd);
+        if (fd == kInvalidSock) throw std::runtime_error("socket(AF_INET6) failed");
+        sock_set_int_opt(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+        if (::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), static_cast<int>(sizeof(sa))) != 0 || ::listen(fd, 16) != 0) {
+            sock_close(fd);
             throw std::runtime_error("bind/listen on ::1 failed");
         }
     } else {
@@ -1640,18 +1731,17 @@ int create_loopback_listener(const std::string& host, uint32_t port, uint16_t& b
         sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
         sa.sin_port = htons(static_cast<uint16_t>(port));
         fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) throw std::runtime_error("socket(AF_INET) failed");
-        int one = 1;
-        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        if (::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0 || ::listen(fd, 16) != 0) {
-            ::close(fd);
+        if (fd == kInvalidSock) throw std::runtime_error("socket(AF_INET) failed");
+        sock_set_int_opt(fd, SOL_SOCKET, SO_REUSEADDR, 1);
+        if (::bind(fd, reinterpret_cast<struct sockaddr*>(&sa), static_cast<int>(sizeof(sa))) != 0 || ::listen(fd, 16) != 0) {
+            sock_close(fd);
             throw std::runtime_error("bind/listen on 127.0.0.1 failed");
         }
     }
     struct sockaddr_storage ss{};
     socklen_t slen = static_cast<socklen_t>(sizeof(ss));
     if (::getsockname(fd, reinterpret_cast<struct sockaddr*>(&ss), &slen) != 0) {
-        ::close(fd);
+        sock_close(fd);
         throw std::runtime_error("getsockname failed");
     }
     if (ss.ss_family == AF_INET6) {
@@ -1670,6 +1760,10 @@ int run_serve_mode(const Options& opts, ArcDType kv_dtype) {
         return 2;
     }
 
+#ifdef _WIN32
+    ::signal(SIGINT, &on_serve_signal);
+    ::signal(SIGTERM, &on_serve_signal);
+#else
     ::signal(SIGPIPE, SIG_IGN);
     struct sigaction sa{};
     sa.sa_handler = &on_serve_signal;
@@ -1677,7 +1771,11 @@ int run_serve_mode(const Options& opts, ArcDType kv_dtype) {
     sa.sa_flags = 0;  // no SA_RESTART so poll/recv wake promptly on SIGINT/SIGTERM
     ::sigaction(SIGINT, &sa, nullptr);
     ::sigaction(SIGTERM, &sa, nullptr);
+#endif
     g_stop_requested = 0;
+#ifdef _WIN32
+    WsaGuard wsa_guard;
+#endif
 
     // Declaration order guarantees reverse-order teardown: session/specs -> devices -> registries (dlclose) -> model.
     GgufHybridLoader model(opts.model);
@@ -1701,6 +1799,9 @@ int run_serve_mode(const Options& opts, ArcDType kv_dtype) {
         devs0 = reg0.probe_devices(&err);
         if (devs0.empty() || !err.empty())
             throw std::runtime_error("probe --plugin0 devices failed: " + err);
+        if (opts.device0 >= devs0.size())
+            throw std::runtime_error("--device0 index out of range (" + std::to_string(opts.device0) +
+                                     " >= " + std::to_string(devs0.size()) + ")");
         if (!opts.plugin1.empty()) {
             if (!reg1.load_plugin(opts.plugin1, err))
                 throw std::runtime_error("load --plugin1 failed: " + err);
@@ -1708,26 +1809,40 @@ int run_serve_mode(const Options& opts, ArcDType kv_dtype) {
             devs1 = reg1.probe_devices(&err);
             if (devs1.empty() || !err.empty())
                 throw std::runtime_error("probe --plugin1 devices failed: " + err);
+            if (opts.device1 >= devs1.size())
+                throw std::runtime_error("--device1 index out of range (" + std::to_string(opts.device1) +
+                                         " >= " + std::to_string(devs1.size()) + ")");
+        }
+
+        const auto& dev0 = devs0[opts.device0];
+        const auto* dev1 = devs1.empty() ? nullptr : &devs1[opts.device1];
+        std::printf("plugin0 device[%u]: idx=%u name=\"%s\" vendor=%u\n",
+                    opts.device0, dev0.device_index,
+                    dev0.info.name ? dev0.info.name : "", static_cast<unsigned>(dev0.vendor));
+        if (dev1) {
+            std::printf("plugin1 device[%u]: idx=%u name=\"%s\" vendor=%u\n",
+                        opts.device1, dev1->device_index,
+                        dev1->info.name ? dev1->info.name : "", static_cast<unsigned>(dev1->vendor));
         }
 
         std::vector<arcane::hybrid::DeviceProfile> dev_profiles;
-        dev_profiles.push_back(devs0[0].to_device_profile());
-        if (!devs1.empty()) dev_profiles.push_back(devs1[0].to_device_profile());
+        dev_profiles.push_back(dev0.to_device_profile());
+        if (dev1) dev_profiles.push_back(dev1->to_device_profile());
 
         bool cap0 = false, cap1 = false;
         if (!opts.host_lm_head) {
-            cap0 = probe_device_lm_head_cap(reg0.table(0), devs0[0].device_index,
-                                            devs0[0].library, &quarantined);
-            if (!devs1.empty()) {
-                cap1 = probe_device_lm_head_cap(reg1.table(0), devs1[0].device_index,
-                                                devs1[0].library, &quarantined);
+            cap0 = probe_device_lm_head_cap(reg0.table(0), dev0.device_index,
+                                            dev0.library, &quarantined);
+            if (dev1) {
+                cap1 = probe_device_lm_head_cap(reg1.table(0), dev1->device_index,
+                                                dev1->library, &quarantined);
             }
         }
         auto final_cap_for_specs = [&](const std::vector<StageSpec>& sp) {
             if (sp.empty() || opts.host_lm_head) return false;
             return (sp.back().backend_label == "plugin1") ? cap1 : cap0;
         };
-        bool profile_lm_head = !opts.host_lm_head && (devs1.empty() ? cap0 : (cap0 || cap1));
+        bool profile_lm_head = !opts.host_lm_head && (!dev1 ? cap0 : (cap0 || cap1));
         bool forced_host_fallback = false;
         std::vector<StageSpec> specs;
         uint32_t split_layers = 0;
@@ -1735,9 +1850,9 @@ int run_serve_mode(const Options& opts, ArcDType kv_dtype) {
         try {
             plan = plan_pipeline_stages(
                 opts, model.n_layers(), model.build_model_profile(opts.ctx, profile_lm_head), dev_profiles,
-                reg0.table(0), devs0[0].device_index, devs0[0].library,
-                reg1.table(0), devs1.empty() ? 0u : devs1[0].device_index,
-                devs1.empty() ? nullptr : devs1[0].library, !devs1.empty(), specs, split_layers);
+                reg0.table(0), dev0.device_index, dev0.library,
+                reg1.table(0), dev1 ? dev1->device_index : 0u,
+                dev1 ? dev1->library : nullptr, dev1 != nullptr, specs, split_layers);
         } catch (const std::exception&) {
             if (!profile_lm_head) throw;
             profile_lm_head = false;
@@ -1745,9 +1860,9 @@ int run_serve_mode(const Options& opts, ArcDType kv_dtype) {
             specs.clear();
             plan = plan_pipeline_stages(
                 opts, model.n_layers(), model.build_model_profile(opts.ctx, false), dev_profiles,
-                reg0.table(0), devs0[0].device_index, devs0[0].library,
-                reg1.table(0), devs1.empty() ? 0u : devs1[0].device_index,
-                devs1.empty() ? nullptr : devs1[0].library, !devs1.empty(), specs, split_layers);
+                reg0.table(0), dev0.device_index, dev0.library,
+                reg1.table(0), dev1 ? dev1->device_index : 0u,
+                dev1 ? dev1->library : nullptr, dev1 != nullptr, specs, split_layers);
         }
         bool actual_final_cap = final_cap_for_specs(specs);
         if (!forced_host_fallback && actual_final_cap != profile_lm_head) {
@@ -1755,18 +1870,18 @@ int run_serve_mode(const Options& opts, ArcDType kv_dtype) {
             specs.clear();
             plan = plan_pipeline_stages(
                 opts, model.n_layers(), model.build_model_profile(opts.ctx, profile_lm_head), dev_profiles,
-                reg0.table(0), devs0[0].device_index, devs0[0].library,
-                reg1.table(0), devs1.empty() ? 0u : devs1[0].device_index,
-                devs1.empty() ? nullptr : devs1[0].library, !devs1.empty(), specs, split_layers);
+                reg0.table(0), dev0.device_index, dev0.library,
+                reg1.table(0), dev1 ? dev1->device_index : 0u,
+                dev1 ? dev1->library : nullptr, dev1 != nullptr, specs, split_layers);
             actual_final_cap = final_cap_for_specs(specs);
             if (actual_final_cap != profile_lm_head) {
                 profile_lm_head = false;
                 specs.clear();
                 plan = plan_pipeline_stages(
                     opts, model.n_layers(), model.build_model_profile(opts.ctx, false), dev_profiles,
-                    reg0.table(0), devs0[0].device_index, devs0[0].library,
-                    reg1.table(0), devs1.empty() ? 0u : devs1[0].device_index,
-                    devs1.empty() ? nullptr : devs1[0].library, !devs1.empty(), specs, split_layers);
+                    reg0.table(0), dev0.device_index, dev0.library,
+                    reg1.table(0), dev1 ? dev1->device_index : 0u,
+                    dev1 ? dev1->library : nullptr, dev1 != nullptr, specs, split_layers);
             }
         }
         const bool force_host_lm_head = opts.host_lm_head || !profile_lm_head;
@@ -1823,30 +1938,32 @@ int run_serve_mode(const Options& opts, ArcDType kv_dtype) {
                 ",\"object\":\"model\",\"owned_by\":\"arcane-hybrid\"}]}";
 
             while (!g_stop_requested && !fatal_request_failure) {
+#ifdef _WIN32
+                WSAPOLLFD pfd{};
+#else
                 struct pollfd pfd{};
+#endif
                 pfd.fd = listener.fd;
                 pfd.events = POLLIN;
-                const int pr = ::poll(&pfd, 1, 200);
+                const int pr = sock_poll(&pfd, 1, 200);
                 if (pr < 0) {
-                    if (errno == EINTR) continue;
+                    if (sock_is_eintr(sock_last_err())) continue;
                     break;
                 }
                 if (pr == 0 || !(pfd.revents & POLLIN)) continue;
 
                 FdGuard client(::accept(listener.fd, nullptr, nullptr));
-                if (client.fd < 0) {
-                    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (client.fd == kInvalidSock) {
+                    const int e = sock_last_err();
+                    if (sock_is_eintr(e) || sock_is_again(e)) continue;
                     if (g_stop_requested) break;
                     continue;
                 }
-                struct timeval tv{};
-                tv.tv_sec = 30;
-                if (::setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
-                    ::setsockopt(client.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+                if (sock_set_timeout_s(client.fd, SO_RCVTIMEO, 30) != 0 ||
+                    sock_set_timeout_s(client.fd, SO_SNDTIMEO, 30) != 0) {
                     continue;  // FdGuard closes the client fd cleanly
                 }
-                const int one = 1;
-                (void)::setsockopt(client.fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+                sock_set_int_opt(client.fd, IPPROTO_TCP, TCP_NODELAY, 1);
 
                 bool headers_committed = false;
                 bool client_disconnected = false;
@@ -2247,6 +2364,9 @@ int main(int argc, char** argv) {
             std::vector<arcane::hybrid::EnumeratedDevice> devs0 = reg0.probe_devices(&err);
             if (devs0.empty() || !err.empty())
                 throw std::runtime_error("probe --plugin0 devices failed: " + err);
+            if (opts.device0 >= devs0.size())
+                throw std::runtime_error("--device0 index out of range (" + std::to_string(opts.device0) +
+                                         " >= " + std::to_string(devs0.size()) + ")");
 
             std::vector<arcane::hybrid::EnumeratedDevice> devs1;
             if (!opts.plugin1.empty()) {
@@ -2256,35 +2376,49 @@ int main(int argc, char** argv) {
                 devs1 = reg1.probe_devices(&err);
                 if (devs1.empty() || !err.empty())
                     throw std::runtime_error("probe --plugin1 devices failed: " + err);
+                if (opts.device1 >= devs1.size())
+                    throw std::runtime_error("--device1 index out of range (" + std::to_string(opts.device1) +
+                                             " >= " + std::to_string(devs1.size()) + ")");
+            }
+
+            const auto& dev0 = devs0[opts.device0];
+            const auto* dev1 = devs1.empty() ? nullptr : &devs1[opts.device1];
+            std::printf("plugin0 device[%u]: idx=%u name=\"%s\" vendor=%u\n",
+                        opts.device0, dev0.device_index,
+                        dev0.info.name ? dev0.info.name : "", static_cast<unsigned>(dev0.vendor));
+            if (dev1) {
+                std::printf("plugin1 device[%u]: idx=%u name=\"%s\" vendor=%u\n",
+                            opts.device1, dev1->device_index,
+                            dev1->info.name ? dev1->info.name : "", static_cast<unsigned>(dev1->vendor));
             }
 
             std::vector<arcane::hybrid::DeviceProfile> dev_profiles;
-            dev_profiles.push_back(devs0[0].to_device_profile());
-            if (!devs1.empty()) dev_profiles.push_back(devs1[0].to_device_profile());
+            dev_profiles.push_back(dev0.to_device_profile());
+            if (dev1) dev_profiles.push_back(dev1->to_device_profile());
 
             bool cap0 = false, cap1 = false;
             if (!opts.host_lm_head) {
-                cap0 = probe_device_lm_head_cap(reg0.table(0), devs0[0].device_index,
-                                                devs0[0].library, &any_quarantined);
-                if (!devs1.empty()) {
-                    cap1 = probe_device_lm_head_cap(reg1.table(0), devs1[0].device_index,
-                                                    devs1[0].library, &any_quarantined);
+                cap0 = probe_device_lm_head_cap(reg0.table(0), dev0.device_index,
+                                                dev0.library, &any_quarantined);
+                if (dev1) {
+                    cap1 = probe_device_lm_head_cap(reg1.table(0), dev1->device_index,
+                                                    dev1->library, &any_quarantined);
                 }
             }
             auto final_cap_for_specs = [&](const std::vector<StageSpec>& sp) {
                 if (sp.empty() || opts.host_lm_head) return false;
                 return (sp.back().backend_label == "plugin1") ? cap1 : cap0;
             };
-            bool profile_lm_head = !opts.host_lm_head && (devs1.empty() ? cap0 : (cap0 || cap1));
+            bool profile_lm_head = !opts.host_lm_head && (!dev1 ? cap0 : (cap0 || cap1));
             bool forced_host_fallback = false;
             std::vector<StageSpec> specs;
             PlanResult plan;
             try {
                 plan = plan_pipeline_stages(
                     opts, model.n_layers(), model.build_model_profile(opts.ctx, profile_lm_head), dev_profiles,
-                    reg0.table(0), devs0[0].device_index, devs0[0].library,
-                    reg1.table(0), devs1.empty() ? 0u : devs1[0].device_index,
-                    devs1.empty() ? nullptr : devs1[0].library, !devs1.empty(),
+                    reg0.table(0), dev0.device_index, dev0.library,
+                    reg1.table(0), dev1 ? dev1->device_index : 0u,
+                    dev1 ? dev1->library : nullptr, dev1 != nullptr,
                     specs, rep.split_layers);
             } catch (const std::exception&) {
                 if (!profile_lm_head) throw;
@@ -2293,9 +2427,9 @@ int main(int argc, char** argv) {
                 specs.clear();
                 plan = plan_pipeline_stages(
                     opts, model.n_layers(), model.build_model_profile(opts.ctx, false), dev_profiles,
-                    reg0.table(0), devs0[0].device_index, devs0[0].library,
-                    reg1.table(0), devs1.empty() ? 0u : devs1[0].device_index,
-                    devs1.empty() ? nullptr : devs1[0].library, !devs1.empty(),
+                    reg0.table(0), dev0.device_index, dev0.library,
+                    reg1.table(0), dev1 ? dev1->device_index : 0u,
+                    dev1 ? dev1->library : nullptr, dev1 != nullptr,
                     specs, rep.split_layers);
             }
             bool actual_final_cap = final_cap_for_specs(specs);
@@ -2304,9 +2438,9 @@ int main(int argc, char** argv) {
                 specs.clear();
                 plan = plan_pipeline_stages(
                     opts, model.n_layers(), model.build_model_profile(opts.ctx, profile_lm_head), dev_profiles,
-                    reg0.table(0), devs0[0].device_index, devs0[0].library,
-                    reg1.table(0), devs1.empty() ? 0u : devs1[0].device_index,
-                    devs1.empty() ? nullptr : devs1[0].library, !devs1.empty(),
+                    reg0.table(0), dev0.device_index, dev0.library,
+                    reg1.table(0), dev1 ? dev1->device_index : 0u,
+                    dev1 ? dev1->library : nullptr, dev1 != nullptr,
                     specs, rep.split_layers);
                 actual_final_cap = final_cap_for_specs(specs);
                 if (actual_final_cap != profile_lm_head) {
@@ -2314,9 +2448,9 @@ int main(int argc, char** argv) {
                     specs.clear();
                     plan = plan_pipeline_stages(
                         opts, model.n_layers(), model.build_model_profile(opts.ctx, false), dev_profiles,
-                        reg0.table(0), devs0[0].device_index, devs0[0].library,
-                        reg1.table(0), devs1.empty() ? 0u : devs1[0].device_index,
-                        devs1.empty() ? nullptr : devs1[0].library, !devs1.empty(),
+                        reg0.table(0), dev0.device_index, dev0.library,
+                        reg1.table(0), dev1 ? dev1->device_index : 0u,
+                        dev1 ? dev1->library : nullptr, dev1 != nullptr,
                         specs, rep.split_layers);
                 }
             }
