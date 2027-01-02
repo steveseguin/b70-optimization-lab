@@ -1852,7 +1852,7 @@ class WideMtpCpuContracts(unittest.TestCase):
         for text in (g4, dense):
             self.assertEqual(flags(text).count("env_flag("), 2)
             self.assertIn('env_flag("ARC_WIDE_SPLITK", true)', flags(text))
-            self.assertIn('env_flag("ARC_WIDE_SPLITK_LOSSLESS", false)', flags(text))   # opt-in
+            self.assertIn('env_flag("ARC_WIDE_SPLITK_LOSSLESS", true)', flags(text))   # default-on (Wave 6B)
         g4_block = g4[g4.index("#ifdef B70_HAS_WIDE_SPLITK_GQA", wm) : g4.index("if (swa_ring) {", g4.index("#ifdef B70_HAS_WIDE_SPLITK_GQA", wm))]
         old = g4.index("} else if (!q8_kv) {", g4.index("if (swa_ring) {", wm))
         g4_old = g4[old : g4.index("launch_gqa_attn_wide_impl<true>", old)]
@@ -1877,9 +1877,9 @@ class WideMtpCpuContracts(unittest.TestCase):
         for master in (None, "1", "0"):
             for lossless in (None, "1", "0"):
                 env = {k: v for k, v in (("ARC_WIDE_SPLITK", master), ("ARC_WIDE_SPLITK_LOSSLESS", lossless)) if v is not None}
-                # Unset: the master switch is on and Lossless is off. ARC_WIDE_SPLITK=0 also overrides ARC_WIDE_SPLITK_LOSSLESS=1.
+                # Unset: both master switch and Lossless are on (Wave 6B). ARC_WIDE_SPLITK=0 overrides ARC_WIDE_SPLITK_LOSSLESS=1.
                 want = {"WANT_ON": "1"} if master != "0" else {}
-                if master != "0" and lossless == "1":
+                if master != "0" and lossless != "0":
                     want["WANT_LOSSLESS"] = "1"
                 with self.subTest(**env):
                     run = self.compile_and_run(cpp, env | want)

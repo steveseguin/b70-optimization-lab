@@ -183,6 +183,24 @@ class EngineCliTest(unittest.TestCase):
             self.assertIn("multi-card --slots > 1", run(arch, *draft, "--slots", "4", "--cards", "0,1", code=2).stderr)
             self.assertIn("--vision runs one sequence", run(arch, *vision, "--slots", "2", code=2).stderr)
 
+    def test_qwen35_wide_mode_fail_fast(self):
+        """qwen35 family runs one sequence: --wide-bench (non-serve) and --wide exit 2 before dispatch or weight load."""
+        for arch in ("qwen35", "qwen35moe", "minicpmo5_5", "zyxt"):
+            env = {"TEST_DETECTED_ARCH": arch}
+            for binary in (self.exe, self.dynamic_exe):
+                for flags in (
+                    ("--wide-bench", "1"),
+                    ("--wide-bench", "2"),
+                    ("--wide",),
+                    ("--wide", "--serve"),
+                ):
+                    for extra in ((), ("--print-dispatch",)):
+                        with self.subTest(arch=arch, binary=binary.name, flags=flags, extra=extra):
+                            p = self.cli(*flags, *extra, code=2, env=env, binary=binary)
+                            self.assertIn("does not support wide-batch mode", p.stderr)
+                            self.assertIn(arch, p.stderr)
+                            self.assertNotIn("DISPATCH", p.stdout)
+
     def test_gemma4_default_mtp_depth(self):
         p4 = self.cli("--draft", "d.gguf", "--print-dispatch", env={"TEST_DETECTED_ARCH": "gemma4"})
         self.assertIn(" spec=4 ", p4.stdout)

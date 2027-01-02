@@ -602,6 +602,8 @@ public:
             add_id(token_id("<|eot|>"));
             // ATEM uses EOM between messages within one generated turn.
             add_id(token_id("<|end_of_text|>"));
+        } else if (is_mistral3_arch()) {
+            add_id(token_id("</s>"));
         } else {
             add_id(token_id("<|eot_id|>"));
             add_id(token_id("<|end_of_text|>"));
@@ -616,6 +618,7 @@ public:
     }
     bool is_muse_arch() const { return arch == "muse-glimmer"; }
     bool is_nemochonk_arch() const { return arch == "nemochonk"; }
+    bool is_mistral3_arch() const { return arch == "mistral3"; }
     // The generation prompt already ends with "assistant". Only text for
     // the user and commentary belong in the CLI's TEXT line.
     static std::string muse_reply_text(std::string_view turn) {
@@ -787,6 +790,10 @@ public:
             lfm2_chat_parts(msgs, enable_thinking, [&](std::string_view piece, bool) { s += piece; });
             return s;
         }
+        if (is_mistral3_arch()) {
+            mistral3_chat_parts(msgs, [&](std::string_view piece, bool) { s += piece; });
+            return s;
+        }
         if (is_qwen_chat_arch() || is_minicpm5_chat()) {
             if (is_minicpm5_chat() && bos_id >= 0 && bos_id < vocab_size()) {
                 s += tokens[static_cast<size_t>(bos_id)];
@@ -894,6 +901,10 @@ public:
             lfm2_chat_parts(msgs, enable_thinking, append);
             return out;
         }
+        if (is_mistral3_arch()) {
+            mistral3_chat_parts(msgs, append);
+            return out;
+        }
         if (is_qwen_chat_arch() || is_minicpm5_chat()) {
             if (is_minicpm5_chat() && bos_id >= 0 && bos_id < vocab_size()) out.push_back(bos_id);
             for (const auto& m : msgs) {
@@ -980,6 +991,27 @@ public:
     }
 
 private:
+    // mistral3 tokenizer.chat_template (Devstral Small 2), text subset. Every message is a turn of its own, and there is no
+    // generation prompt. Two differences: without a system message the template inserts a long default one that contains today's
+    // date, here there is none; and the template raises on turns that do not alternate, here they are rendered in order.
+    template <typename Append>
+    void mistral3_chat_parts(const std::vector<ChatMessage>& msgs, Append append) const {
+        append("<s>", true);
+        for (const auto& m : msgs) {
+            const bool system = m.role == "system" || m.role == "developer";
+            if (m.role == "assistant") {
+                append(m.content, false);
+                append("</s>", true);
+            } else if (system || m.role == "user" || m.role == "tool") {
+                append(system ? "[SYSTEM_PROMPT]" : m.role == "user" ? "[INST]" : "[TOOL_RESULTS]", true);
+                append(m.content, false);
+                append(system ? "[/SYSTEM_PROMPT]" : m.role == "user" ? "[/INST]" : "[/TOOL_RESULTS]", true);
+            } else {
+                throw std::invalid_argument("unsupported mistral3 chat role '" + m.role + "'");
+            }
+        }
+    }
+
     // NemoChonk official tokenizer.chat_template (mistral_common tokenizer v15 text subset).
     // Effort "" (omitted) defaults to "high", matching the official Jinja default('high', true).
     // Explicit "off" / "none" opt out and omit [MODEL_SETTINGS]; "low"/"high"/"max" emit

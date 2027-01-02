@@ -297,7 +297,8 @@ public:
                 cfg.arch == "deepseek41" || cfg.arch == "muse-glimmer")
                 b70::set_env_if_unset("ZES_ENABLE_SYSMAN", "1");
             const bool dense = cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
-                               cfg.arch == "phi3" || cfg.arch == "qwen3moe" || cfg.arch == "minicpm5";
+                               cfg.arch == "phi3" || cfg.arch == "mistral3" || cfg.arch == "qwen3moe" ||
+                               cfg.arch == "minicpm5";
 #ifdef ARCANE_DYNAMIC_PACKS
             const auto family = arcane::family_for_arch(cfg.arch);
             if (family == arcane::Family::inkling2 ||
@@ -431,14 +432,18 @@ private:
     // digest streams through the upload (pckpt::StreamedWeightsDigest, same bytes, same digest), so the weights are
     // read from disk once; B70_PCKPT_OVERLAP_DIGEST=0 hashes after the load instead. B70_PCKPT_PROFILE=1 adds one
     // profile line (load + digest wall time, storage bytes read, peak RSS) for comparing the two.
+    static bool is_prefix_ckpt_eligible_arch(std::string_view arch) {
+        return arch == "llama" || arch == "qwen2" || arch == "qwen3" ||
+               arch == "phi3" || arch == "minicpm5";
+    }
+
     void build_dense_graph(const GGUFFile& gguf, bool want_prefix_ckpt, QualityMode quality) {
         if (!want_prefix_ckpt) {
             graph = ARCANE_ENGINE_OP(make_dense_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);
             return;
         }
         const QualityMode ckpt_eff_quality = (q8_kv && quality == QualityMode::Lossless) ? QualityMode::Balanced : quality;
-        const bool eligible_ckpt_arch = (cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
-                                         cfg.arch == "phi3" || cfg.arch == "minicpm5");
+        const bool eligible_ckpt_arch = is_prefix_ckpt_eligible_arch(cfg.arch);
         const bool eligible = eligible_ckpt_arch && cards.size() == 1 && wide_slots == 1 && !q8_kv &&
                               ckpt_eff_quality == QualityMode::Lossless && cfg.expert_count == 0;
         const bool profile = pckpt::profile_digest_enabled();
@@ -503,7 +508,7 @@ private:
     // hold prefix checkpoints (the same eligibility open_prefix_ckpt checks again before it opens a session).
     void digest_weights_for_prefix_ckpt(const GGUFFile& gguf, QualityMode quality) {
         if (cards.size() != 1 || wide_slots != 1 || q8_kv || quality != QualityMode::Lossless || cfg.expert_count != 0 ||
-            cfg.arch == "lfm2" || cfg.arch == "lfm3" || !graph || graph->supports_vision() ||
+            !is_prefix_ckpt_eligible_arch(cfg.arch) || !graph || graph->supports_vision() ||
             graph->mtp_draft_count() != 0)
             return;
         const auto t0 = std::chrono::steady_clock::now();

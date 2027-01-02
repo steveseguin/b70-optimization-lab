@@ -7,7 +7,7 @@
 //   the GDP state and the conv state of all recurrent layers, FP32
 //   with the drafter: its own three caches of pos - 1 rows, then the hidden state [embd] that waits for the next token, FP32
 
-#include "lfm3_host_cache_policy.hpp"   // the GGUF header reader and the chunk rule, which are the same here
+#include "runtime/host_cache_gguf_policy.hpp"   // the GGUF header reader and the chunk rule, which are the same here
 
 #include <cstddef>
 #include <cstdint>
@@ -84,7 +84,7 @@ struct ThinkTailTokens {
 // Finds both in the key/value header of a GGUF v2/v3 image. {-1, -1}, which switches the cut off, for a malformed header and
 // unless the vocabulary has each of them exactly once.
 [[nodiscard]] inline ThinkTailTokens scan_nemochonk_think_tokens(const uint8_t* data, size_t size, int32_t vocab_size) noexcept {
-    namespace gguf = lfm3_hc::detail;
+    namespace gguf = hc_gguf;
     constexpr uint32_t kString = 8, kArray = 9;
     constexpr uint64_t kMinKvBytes = 8 + 4 + 1;   // empty key, value type, one-byte value
     constexpr ThinkTailTokens kNone{};
@@ -150,6 +150,6 @@ struct ThinkTailTokens {
 }
 
 // Rows of the next prefill chunk at `off`: up to eff_chunk, but never across `cut` (0: no cut).
-using lfm3_hc::next_prefill_chunk_len;
+using hc_gguf::next_prefill_chunk_len;
 
 } // namespace b70::nemochonk_hc

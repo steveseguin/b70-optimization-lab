@@ -1,5 +1,5 @@
 #pragma once
-// models/dense_graph.hpp — Unified Transformer Graph (llama, qwen2, qwen3, phi3, qwen3moe)
+// models/dense_graph.hpp — Unified Transformer Graph (llama, qwen2, qwen3, phi3, mistral3, qwen3moe)
 // Backed by experiments/own-xpu-runtime/shared/:
 //   - Native 1x / 2x / 4x Tensor Parallelism (0-ULP pairwise TPAllReduce)
 //   - Xe2 XMX DPAS exact-split prefill & wide-batch GEMM (M >= 8)
@@ -321,6 +321,40 @@ inline void launch(sycl::queue& q, const ForkPlan& plan, int src_slot, const int
 } // namespace fork_kv
 #endif
 
+// Attention temperature (mistral3): row m of Q, already rotated, times compute_attn_temp_scale() of its position. Positions are
+// d_pos[m], or pos0 + m without d_pos. A row in the first step keeps its bits, whatever shares the batch. No FP64.
+struct AttnTempScaleKernel {
+    struct DeviceFloatMath {
+        static float log(float v) { return sycl::log(v); }
+        static float floor(float v) { return sycl::floor(v); }
+    };
+    float* q_rows;
+    const int32_t* d_pos;
+    int total, q_dim, pos0, length;
+    float temp_scale, offset, mag_scale;
+
+    void operator()(sycl::nd_item<1> it) const {
+        const int g = static_cast<int>(it.get_global_id(0));
+        if (g >= total) return;
+        float s = mag_scale;
+        if (temp_scale != 0.0f) {
+            const int m = g / q_dim;
+            s *= compute_attn_temp_scale<DeviceFloatMath>(d_pos ? d_pos[m] : pos0 + m, offset, length, temp_scale);
+        }
+        if (s != 1.0f) q_rows[g] *= s;
+    }
+};
+
+inline void launch_attn_temp_scale_q(sycl::queue& q, float* d_q, int M, int q_dim, const int32_t* d_pos, int pos0,
+                                     const ModelConfig& cfg, bool apply_temp, float mag_scale = 1.0f) {
+    constexpr int wg = 256;
+    const int total = M * q_dim;
+    const float t_scale = apply_temp ? cfg.attn_temp_scale : 0.0f;
+    prof_emit(q.parallel_for(sycl::nd_range<1>(((total + wg - 1) / wg) * wg, wg),
+                             AttnTempScaleKernel{d_q, d_pos, total, q_dim, pos0, cfg.attn_temp_length, t_scale,
+                                                 cfg.attn_temp_offset, mag_scale}));
+}
+
 class DenseGraph final : public ModelGraph {
 public:
     bool supports_prompt_lookup() const override { return wide_slots == 1; }
@@ -422,8 +456,8 @@ public:
     bool in_prefill_ = false;
 #ifdef B70_HAS_WIDE_SPLITK_GQA
     const bool wide_splitk_enabled_ = env_flag("ARC_WIDE_SPLITK", true);   // 0: launch_gqa_attn_wide_impl for every wide batch
-    // 1: also for Lossless (FP16 K/V only). Opt-in until the full-model exactness gate passes.
-    const bool wide_splitk_lossless_enabled_ = env_flag("ARC_WIDE_SPLITK_LOSSLESS", false);
+    // 1 (default): also for Lossless (FP16 K/V only). ARC_WIDE_SPLITK_LOSSLESS=0 opts out; ARC_WIDE_SPLITK=0 overrides.
+    const bool wide_splitk_lossless_enabled_ = env_flag("ARC_WIDE_SPLITK_LOSSLESS", true);
 #endif
 
     std::vector<DeviceContext> devs;
@@ -494,11 +528,27 @@ public:
         require_embed_lookup_supported(emb_ti.name, emb_ti.type);
         const TensorInfo& out_norm_ti = gguf.require("output_norm.weight");
         const TensorInfo* out_w_ti = gguf.find("output.weight");
+        const bool has_any_rope_factor_tensor =
+            gguf.find("rope_factors_short.weight") || gguf.find("rope_factors_long.weight") || gguf.find("rope_freqs.weight");
+        if (cfg.arch == "mistral3" && has_any_rope_factor_tensor)
+            throw std::runtime_error("Dense: mistral3 RoPE factor tensors are not supported");
         const TensorInfo* rope_ti = (slot_ctx > cfg.orig_ctx_len)
             ? gguf.find("rope_factors_long.weight")
             : gguf.find("rope_factors_short.weight");
         rope_factor_kind_ = rope_ti ? (slot_ctx > cfg.orig_ctx_len ? 2 : 1) : 0;
         rope_factor_count_ = rope_ti ? rope_ti->ne[0] * rope_ti->ne[1] * rope_ti->ne[2] * rope_ti->ne[3] : 0;
+        if (rope_ti && rope_factor_count_ != static_cast<size_t>(cfg.rope_dim / 2))
+            throw std::runtime_error("Dense: rope_factors tensor element count must equal rope_dim / 2");
+        std::vector<float> yarn_factors;
+        if (cfg.use_yarn_rope) {
+            // ggml applies such a tensor on top of YaRN. No release has both, so the combination is refused, not guessed.
+            if (has_any_rope_factor_tensor)
+                throw std::runtime_error("Dense: RoPE factor tensors cannot be combined with YaRN metadata");
+            yarn_factors = compute_yarn_rope_factors(cfg.rope_dim, cfg.rope_theta, cfg.yarn_factor, cfg.yarn_orig_ctx,
+                                                     cfg.yarn_beta_fast, cfg.yarn_beta_slow, cfg.yarn_ext_factor);
+            rope_factor_kind_ = 3;
+            rope_factor_count_ = yarn_factors.size();
+        }
 
         const int q_dim_loc = layout->q_dim_loc;
         const int kv_dim_loc = layout->kv_dim_loc;
@@ -742,6 +792,11 @@ public:
                     uploaded(r, &emb_ti);
                     if (rope_ti) ranks[r].rope_factors = devs[r].upload_f32(*rope_ti);
                     uploaded(r, rope_ti);
+                    if (!yarn_factors.empty()) {
+                        ranks[r].rope_factors = devs[r].alloc_dev<float>(yarn_factors.size());
+                        devs[r].q.memcpy(ranks[r].rope_factors, yarn_factors.data(), yarn_factors.size() * sizeof(float))
+                            .wait_and_throw();
+                    }
                 }
             } else if (u == unit_out_norm) {
                 ranks[0].output_norm = devs[0].upload_f32(out_norm_ti);
@@ -819,10 +874,10 @@ public:
         if (ctx_limit > cfg.max_ctx_train) {
             std::fprintf(stderr, "[Dense] WARN: --ctx %d clamped to model context_length=%d\n", ctx_limit, cfg.max_ctx_train);
         }
-        // The GGUF has one table of rope factors per context class, and only the one in use was parked.
+        // The GGUF has one table of rope factors per context class, and only the one in use was parked. YaRN's (kind 3) fits all.
         rope_factor_kind_ = image.rope_factor_kind;
         rope_factor_count_ = image.rope_factor_count;
-        if (rope_factor_kind_ != 0 && (rope_factor_kind_ == 2) != (slot_ctx > cfg.orig_ctx_len))
+        if (rope_factor_kind_ != 0 && rope_factor_kind_ != 3 && (rope_factor_kind_ == 2) != (slot_ctx > cfg.orig_ctx_len))
             throw std::invalid_argument("Dense: this context size needs other rope factors than the parked ones");
         const auto layout = compute_tp_layout(cfg.n_heads, cfg.n_kv_heads, cfg.head_dim, 1);
         if (!layout) throw std::invalid_argument("Dense: invalid GQA geometry");
@@ -1448,7 +1503,7 @@ private:
         }
     };
 
-    int rope_factor_kind_ = 0;   // 0 none, 1 rope_factors_short, 2 rope_factors_long (fixed by slot_ctx at load)
+    int rope_factor_kind_ = 0;   // 0 none, 1 rope_factors_short, 2 rope_factors_long (fixed by slot_ctx at load), 3 synthesized YaRN
 
     // PrefixCkptArmed::resume. The staged rows are reused only by an empty sequence whose prompt extends them by at
     // least one token, under the same prefill levers and KV layout; anything else returns false with the KV untouched.
@@ -1919,7 +1974,9 @@ private:
         const bool wide = slots != nullptr;
         const int q_dim_loc = h_local * cfg.head_dim;
         const int kv_dim_loc = kv_local * cfg.head_dim;
+        const float yarn_mscale = (cfg.yarn_attn_factor > 0.0f && cfg.yarn_attn_factor != 1.0f) ? cfg.yarn_attn_factor : 1.0f;
         const float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+        const bool attn_temp = attn_temp_active(cfg, wide ? *std::max_element(pos_arr, pos_arr + M) : cur_pos + M - 1);
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
 
         const bool verify = verify_mode_on();
@@ -1966,6 +2023,10 @@ private:
                 if (wide) {
                     launch_rope_wide(q, rk.d_q, M, h_local,  cfg.head_dim, cfg.rope_dim, rk.d_pos, cfg.rope_theta, cfg.rope_neox, rk.rope_factors);
                     launch_rope_wide(q, rk.d_k, M, kv_local, cfg.head_dim, cfg.rope_dim, rk.d_pos, cfg.rope_theta, cfg.rope_neox, rk.rope_factors);
+                    if (attn_temp || yarn_mscale != 1.0f)
+                        launch_attn_temp_scale_q(q, rk.d_q, M, q_dim_loc, rk.d_pos, 0, cfg, attn_temp, yarn_mscale);
+                    if (yarn_mscale != 1.0f)
+                        launch_attn_temp_scale_q(q, rk.d_k, M, kv_dim_loc, nullptr, 0, cfg, false, yarn_mscale);
                     if (!q8_kv) {
                         launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, kv_local, cfg.head_dim);
                         prof.next("attention");
@@ -2006,6 +2067,10 @@ private:
                 } else {
                     launch_rope(q, rk.d_q, M, h_local,  cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, cfg.rope_neox, rk.rope_factors);
                     launch_rope(q, rk.d_k, M, kv_local, cfg.head_dim, cfg.rope_dim, cur_pos, cfg.rope_theta, cfg.rope_neox, rk.rope_factors);
+                    if (attn_temp || yarn_mscale != 1.0f)
+                        launch_attn_temp_scale_q(q, rk.d_q, M, q_dim_loc, nullptr, cur_pos, cfg, attn_temp, yarn_mscale);
+                    if (yarn_mscale != 1.0f)
+                        launch_attn_temp_scale_q(q, rk.d_k, M, kv_dim_loc, nullptr, cur_pos, cfg, false, yarn_mscale);
                     if (!q8_kv) {
                         launch_kv_write_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, cur_pos, kv_local, cfg.head_dim);
                     } else {

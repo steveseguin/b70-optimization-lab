@@ -388,7 +388,7 @@ static bool serve_cancel_ok(const Engine& eng) {
         if (!eng.graph->supports_host_prefill()) return true;   // UniversalEngine::prefill's own loop
         if (is({"lfm2", "lfm2moe", "lfm3"})) return !eng.graph->supports_vision();   // its picture loop does not poll
         return is({"qwen35", "qwen35moe", "minicpmo5_5", "zyxt", "muse-glimmer", "gemma4", "nemochonk",
-                   "llama", "qwen2", "qwen3", "phi3", "qwen3moe", "minicpm5"});   // the last six: DenseGraph
+                   "llama", "qwen2", "qwen3", "phi3", "mistral3", "qwen3moe", "minicpm5"});   // the last seven: DenseGraph
     }
 }
 
@@ -2457,10 +2457,12 @@ static int run_wide_bench(
 }
 
 // Token ids of a raw --prompt. Gemma-4 needs <bos> first and produces garbage without it. Like llama.cpp, add it even if the
-// GGUF says add_bos_token = false, and never twice. Every other architecture gets the text as written, as before.
+// GGUF says add_bos_token = false, and never twice. mistral3 gets <s> when its GGUF asks for it, also once. Every other
+// architecture gets the text as written, as before.
 static std::vector<int32_t> encode_raw_prompt(const b70::GGUFTokenizer& tok, std::string_view text) {
     std::vector<int32_t> ids = tok.encode(text, tok.is_muse_arch() || tok.arch == "nemochonk", true);
-    if (tok.arch == "gemma4" && tok.bos_id >= 0 && (ids.empty() || ids.front() != tok.bos_id))
+    if ((tok.arch == "gemma4" || (tok.arch == "mistral3" && tok.add_bos)) && tok.bos_id >= 0 &&
+        (ids.empty() || ids.front() != tok.bos_id))
         ids.insert(ids.begin(), tok.bos_id);
     return ids;
 }
@@ -3070,7 +3072,7 @@ int main(int argc, char** argv) {
                 "  Architectures: inkling2 / inkling2_loop (native Inkling2Graph 1x/TP2/TP4 + DFlash-2, native wide\n"
                 "                 Inkling2WideGraph --slots 2..32 on one card, --vision, prefix cache files),\n"
                 "                 qwen4exp, deepseek2, glm4moelite, gemma4, qwen35, qwen35moe, lfm3, lfm2, lfm2moe, qwen3, qwen3moe,\n"
-                "                 qwen2, llama, phi3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..16 no --draft, FP16 KV default),\n"
+                "                 qwen2, llama, phi3, mistral3, muse-glimmer (text and vision, muse-glimmer-tp 1/2/4, --slots 1 or 1-card 2..16 no --draft, FP16 KV default),\n"
                 "                 nemochonk (NemoChonk-Nano-95B-A7B: 1/2/4 cards, --slots 1, FP16 KV, MXFP4 experts in host RAM on 1 card or VRAM on 2/4),\n"
                 "                 deepseek41 (DeepSeek-V4.1-Flash: 1..8 cards, --slots 1..128,\n"
                 "                 lossless, balanced or speed, FP16 KV default; --kv fp4 in balanced/speed)\n"
@@ -3096,7 +3098,7 @@ int main(int argc, char** argv) {
                 "                    confidence cut, default 0; --spec 0 without --draft runs the target alone)\n"
                 "                  [--lookup <0..7> | --prompt-lookup <0..7>]   (--slots 1; 0..5 on deepseek41)\n"
                 "                    Supported GGUF architectures: deepseek2, deepseek41, glm4moelite, llama, qwen2, qwen3,\n"
-                "                    qwen3moe, phi3, minicpm5, muse-glimmer, lfm3, lfm2 and lfm2moe.\n"
+                "                    qwen3moe, phi3, mistral3, minicpm5, muse-glimmer, lfm3, lfm2 and lfm2moe.\n"
                 "                    B70_PROMPT_LOOKUP sets the default depth (0 disables). With --serve, use\n"
                 "                    O prompt_lookup <k> or O lookup <k> on an empty sequence (0..5 on deepseek41).\n"
                 "                  [--mtp 0..7] [--mtp-adaptive] [--mtp-min-nd <n>] [--mtp-tau <f>] [--mtp-tau-cum <f>]\n"
@@ -3738,7 +3740,7 @@ int main(int argc, char** argv) {
     const bool lfm = detected_arch == "lfm3" || detected_arch == "lfm2" || detected_arch == "lfm2moe";
     const bool arch_supports_prompt_lookup = lfm || detected_arch == "deepseek2" || detected_arch == "deepseek41" ||
         detected_arch == "glm4moelite" || detected_arch == "llama" || detected_arch == "qwen2" ||
-        detected_arch == "qwen3" || detected_arch == "qwen3moe" || detected_arch == "phi3" ||
+        detected_arch == "qwen3" || detected_arch == "qwen3moe" || detected_arch == "phi3" || detected_arch == "mistral3" ||
         detected_arch == "minicpm5" || detected_arch == "muse-glimmer";
     const int max_lookup_k = detected_arch == "deepseek41" ? 5 : 7;
     if (lookup_explicit && lookup_k > 0 && arch_supports_prompt_lookup && slots > 1) {
@@ -4400,6 +4402,12 @@ int main(int argc, char** argv) {
             return 2;
         }
         gemma_mtp_k = spec_explicit ? spec_k : (mtp_explicit ? mtp_draft : 4);
+    }
+    // The qwen35 graph has no wide path: say so here, not in run_wide_bench() after the weights are on the card. With MTP the
+    // block above has already refused --wide-bench in its own words. --serve never runs the benchmark, as for LFM.
+    if (is_qwen35_family && ((wide_bench > 0 && !serve) || force_wide)) {
+        std::fprintf(stderr, "ERROR: architecture '%s' does not support wide-batch mode\n", detected_arch.c_str());
+        return 2;
     }
 
     // Issue #505: the DeepSeek EP transport uses the graph's resolver (explicit --p2p / --no-p2p, then B70_TP_P2P=0,

@@ -430,8 +430,8 @@ public:
 #ifdef B70_HAS_WIDE_SPLITK_GQA
     // Wide batches (serve W, WCB): split-K attention. ARC_WIDE_SPLITK=0 restores launch_gqa_attn_wide_impl / the ring kernel.
     const bool wide_splitk_enabled_ = env_flag("ARC_WIDE_SPLITK", true);
-    // 1: also for Lossless (FP16 K/V only). Opt-in until the full-model exactness gate passes.
-    const bool wide_splitk_lossless_enabled_ = env_flag("ARC_WIDE_SPLITK_LOSSLESS", false);
+    // 1 (default): also for Lossless (FP16 K/V only; RING excluded). ARC_WIDE_SPLITK_LOSSLESS=0 opts out; ARC_WIDE_SPLITK=0 overrides.
+    const bool wide_splitk_lossless_enabled_ = env_flag("ARC_WIDE_SPLITK_LOSSLESS", true);
 #endif
     bool fuse_shared_kv_norm = false;
     bool has_moe = false;

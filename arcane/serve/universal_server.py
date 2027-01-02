@@ -3819,7 +3819,7 @@ class ToolPrompt:
         self.muse_tools: list[dict] = []
         # deepseek_dsml on a deepseek41 worker: the declared tools that _format_deepseek41_segments renders itself.
         self.dsml_tools: list[dict] = []
-        # mistral_deepseek on a nemochonk worker: the declared tools that format_chat_segments renders itself.
+        # mistral_deepseek on a nemochonk or mistral3 worker: the declared tools that format_chat_segments renders itself.
         self.mistral_tools: list[dict] | None = None
 
     def marker(self, text: str) -> str:
@@ -3921,10 +3921,10 @@ class ToolPrompt:
         # --tool-dialect deepseek_dsml get the same DSML text inside their own turns.
         dsml = self.dialect == "deepseek_dsml"
         dsml_native = dsml and arch == "deepseek41"
-        # Mistral v15 templates write [TOOL_CALLS]name[ARGS]{...} per call, not one JSON list. NemoChonk also gets
-        # its tool list and results in the template's own turns, see _format_nemochonk_segments.
+        # Mistral v15 templates write [TOOL_CALLS]name[ARGS]{...} per call, not one JSON list. NemoChonk and
+        # mistral3 also get their tool list and results in the template's own turns, see format_chat_segments.
         mistral_v15 = self.dialect == "mistral_deepseek" and (_MISTRAL_ARGS in self.template or arch == "nemochonk")
-        nemochonk_native = self.dialect == "mistral_deepseek" and arch == "nemochonk"
+        mistral_native = self.dialect == "mistral_deepseek" and arch in ("nemochonk", "mistral3")
         out = []
         id_names = {}
         for msg in messages:
@@ -3987,13 +3987,27 @@ class ToolPrompt:
                     m["name"] = name
                 elif dsml_native:
                     pass  # a <tool_result> block of the merged user turn
-                elif nemochonk_native:
-                    # Bare [TOOL_RESULTS]content[/TOOL_RESULTS]. Text and content parts stay as sent; other JSON is
-                    # written as JSON text.
+                elif mistral_native:
+                    # Bare [TOOL_RESULTS]content[/TOOL_RESULTS]. Known text/image content parts stay as sent (so
+                    # input_text works and images still hit unsupported-vision errors); empty lists and other JSON
+                    # (including unknown dict shapes) are written as JSON text.
                     content = m["content"]
-                    if not isinstance(content, str) and not (isinstance(content, list) and all(
-                            isinstance(p, str) or (isinstance(p, dict) and isinstance(p.get("type"), str))
-                            for p in content)):
+                    _text_part_types = ("text", "input_text")
+                    _image_part_types = ("image_url", "input_image", "image")
+                    def _is_known_part(p: Any) -> bool:
+                        if isinstance(p, str):
+                            return True
+                        if not isinstance(p, dict):
+                            return False
+                        ptype = p.get("type")
+                        if not isinstance(ptype, str):
+                            return False
+                        if ptype in _text_part_types:
+                            return "text" in p
+                        return ptype in _image_part_types
+                    if not isinstance(content, str) and not (
+                        isinstance(content, list) and len(content) > 0 and all(_is_known_part(p) for p in content)
+                    ):
                         m["content"] = _template_tojson(content)
                 elif dsml:
                     # The template's bare <tool_result>...</tool_result>, with no JSON envelope.
@@ -4041,7 +4055,7 @@ class ToolPrompt:
             out.append(m)
         if muse_native:
             return out  # Keep ATEM history and multimodal results structured until image marking.
-        if nemochonk_native:
+        if mistral_native:
             _order_tool_results(messages, out)
             if names:
                 self.mistral_tools = list(tools)
@@ -5086,8 +5100,8 @@ def format_chat_segments(
     Keeping structural markers (allow_special=True) separate from message bodies (allow_special=False)
     prevents prompt injection via control tokens inside user content.
     qwen4exp follows the official Qwen4 chat_template.jinja; reasoning_effort (off|low|high|xhigh) wins over
-    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing, and only
-    nemochonk uses mistral_tools and the nemochonk_* arguments (see _format_nemochonk_segments).
+    enable_thinking (True -> high, False -> off) there. Only the Qwen3.5 fallback uses qwen35_chat_framing, only nemochonk
+    and mistral3 use mistral_tools, and only nemochonk the nemochonk_* arguments (see _format_nemochonk_segments).
     """
     low = f"{arch} {model_name}".lower()
     segs: list[tuple[str, bool]] = []
@@ -5128,6 +5142,33 @@ def format_chat_segments(
         level = _NEMOCHONK_EFFORTS.get(str(reasoning_effort or "").strip().lower(), "high" if enable_thinking else "low")
         return _format_nemochonk_segments(messages, level, nemochonk_think_mode, mistral_tools, _msg_text,
                                           nemochonk_json_schema)
+
+    if arch == "mistral3":
+        # Devstral Small 2's chat_template, text subset, as in tokenizer.hpp: no default system prompt (the template's contains
+        # today's date) and no check that turns alternate. The tool list follows the leading system message.
+        segs.append(("<s>", True))
+        pending_tools = mistral_tools
+        in_leading_system = True
+        for m in [*messages, None]:
+            role = str(m.get("role") or "user") if m is not None else ""
+            system = role in ("system", "developer")
+            if not system:
+                in_leading_system = False
+            if pending_tools and not (in_leading_system and system):
+                segs.extend([("[AVAILABLE_TOOLS]", True), (_template_tojson(pending_tools), False),
+                             ("[/AVAILABLE_TOOLS]", True)])
+                pending_tools = None
+            if m is None:
+                break
+            content = _msg_text(m)
+            if role == "assistant":
+                segs.extend([(content, False), ("</s>", True)])
+                continue
+            tag = "SYSTEM_PROMPT" if system else {"user": "INST", "tool": "TOOL_RESULTS"}.get(role)
+            if tag is None:
+                raise ChatRequestError(f"Unsupported mistral3 message role {role!r}")
+            segs.extend([(f"[{tag}]", True), (content, False), (f"[/{tag}]", True)])
+        return segs, ["</s>"], False
 
     if arch == "phi3":
         for m in messages:
@@ -23114,6 +23155,7 @@ def make_http_handler(
                             reasoning_effort=norm_cnt.get("reasoning_effort"),
                             preserve_thinking=_resolve_preserve_thinking(norm_cnt),
                             qwen35_chat_framing=framing_use or "preserve",
+                            mistral_tools=tp_cnt.mistral_tools if tp_cnt and arch_use == "mistral3" else None,
                         )
                         if tp_cnt is not None:
                             segs = tp_cnt.segments(segs)
@@ -23152,6 +23194,7 @@ def make_http_handler(
                         reasoning_effort=req.get("reasoning_effort"),
                         preserve_thinking=_resolve_preserve_thinking(req),
                         qwen35_chat_framing=framing_use or "preserve",
+                        mistral_tools=tp_helper.mistral_tools if arch_use == "mistral3" else None,
                     )
                     segs = tp_helper.segments(segs)
                     rendered = "".join(t for t, _ in segs)
@@ -23515,7 +23558,7 @@ def make_http_handler(
                         segs, stop_strs, started_in_think = format_chat_segments(
                             eng.arch, messages, model_name, enable_thinking=enable_thinking,
                             preserve_thinking=_resolve_preserve_thinking(req),
-                            qwen35_chat_framing=qwen35_chat_framing,
+                            qwen35_chat_framing=qwen35_chat_framing, mistral_tools=tool_prompt.mistral_tools,
                         )
                         if (eng.arch == "qwen3"
                                 and segs[-2:] == [("<|im_start|>", True), ("assistant\n", False)]
@@ -23542,6 +23585,11 @@ def make_http_handler(
                     if eng.arch == "muse-glimmer":
                         prompt_ids.insert(0, 200000)  # The E pipe encodes fragments without BOS.
                         stop_strs = ["<|eot|>", "<|end_of_text|>"]
+                    elif eng.arch == "mistral3":
+                        bos = encode_chat_segments(tok, [("<s>", True)], worker=eng, framing=framing)
+                        if prompt_ids[:len(bos)] != bos:
+                            prompt_ids = [*bos, *prompt_ids]
+                        stop_strs = ["</s>"]
                     elif eng.arch.startswith("qwen") or (json_cmd is not None and native_chat):
                         stop_strs = ["<|im_end|>", "<|endoftext|>"]
                     elif json_cmd is not None:

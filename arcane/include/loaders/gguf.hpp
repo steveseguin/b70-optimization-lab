@@ -190,8 +190,73 @@ struct ModelConfig {
     float mla_rope_mscale = 1.0f;       // attn_factor * (1 + 0.1 ln(1 / freq_scale)) when ext_factor != 0
     float mla_attn_scale = 0.0f;        // mscale^2 / sqrt(key_length_mla)
 
+    // mistral3 (Ministral 3, Devstral Small 2), resolved by finalize_mistral3_config. The yarn_* fields above hold its YaRN
+    // parameters; there yarn_log_mul is the GGUF value as stored (no / 0.1). Every other arch keeps these defaults.
+    bool use_yarn_rope = false;         // the graph synthesizes RoPE divisors (compute_yarn_rope_factors)
+    float rope_mscale_sq = 1.0f;        // (cos/sin multiplier)^2, folded into the attention scale: Q and K both carry it
+    float attn_temp_scale = 0.0f;       // attention.temperature_scale (0: no temperature)
+    int attn_temp_length = 0;           // positions per temperature step: llama.cpp n_attn_temp_floor_scale
+    float attn_temp_offset = 0.0f;      // llama.cpp f_attn_temp_offset
+
     bool is_mla_moe_arch() const { return arch == "deepseek2" || arch == "glm4moelite"; }
 };
+
+// -----------------------------------------------------------------------------
+// YaRN RoPE and attention temperature (mistral3). Host math, shared with the unit test.
+// -----------------------------------------------------------------------------
+
+// llama.cpp llama_context: the net multiplier of cos and sin with YaRN on. Its 1 / (1 + 0.1 ln factor) correction cancels the
+// one in ggml's rope_yarn(), so neither appears here.
+inline float compute_yarn_mscale(float factor, float log_mul) {
+    auto get_mscale = [](float scale, float m) { return scale <= 1.0f ? 1.0f : 0.1f * m * std::log(scale) + 1.0f; };
+    return log_mul != 0.0f ? get_mscale(factor, 1.0f) / get_mscale(factor, log_mul) : get_mscale(factor, 1.0f);
+}
+
+// Divisors of the rope_dim / 2 inverse frequencies, as launch_rope() applies them (freq / rope_factors[i], i = rotation pair).
+// ggml rope_yarn(): angle = interp * (1 - mix) + extrap * mix with interp = extrap / factor and mix = (1 - ramp) * ext_factor.
+// ext_factor 1 keeps the fast pairs (divisor 1) and interpolates the slow ones (divisor `factor`); 0 is linear scaling.
+inline std::vector<float> compute_yarn_rope_factors(int rope_dim, float theta, float factor, int orig_ctx, float beta_fast,
+                                                    float beta_slow, float ext_factor) {
+    auto positive = [](float v) { return std::isfinite(v) && v > 0.0f; };
+    if (rope_dim <= 0 || rope_dim > 512 || rope_dim % 2 != 0 || !positive(theta) || theta <= 1.0f || !positive(factor) ||
+        !std::isfinite(ext_factor) || ext_factor < 0.0f || ext_factor > 1.0f ||
+        (ext_factor != 0.0f && (orig_ctx <= 0 || !positive(beta_fast) || !positive(beta_slow))))
+        throw std::runtime_error("invalid YaRN RoPE parameters");
+    float low = 0.0f, high = 0.0f;
+    if (ext_factor != 0.0f) {
+        // ggml_rope_yarn_corr_dims, in float like the reference. Its upper bound is rope_dim - 1, not rope_dim / 2 - 1.
+        constexpr float two_pi = 6.283185307179586f;
+        auto corr_dim = [&](float n_rot) {
+            return static_cast<float>(rope_dim) * std::log(static_cast<float>(orig_ctx) / (n_rot * two_pi)) / (2.0f * std::log(theta));
+        };
+        low = std::max(0.0f, std::floor(corr_dim(beta_fast)));
+        high = std::min(static_cast<float>(rope_dim - 1), std::ceil(corr_dim(beta_slow)));
+    }
+    std::vector<float> divisors(static_cast<size_t>(rope_dim / 2));
+    for (size_t i = 0; i < divisors.size(); ++i) {
+        const float ramp = std::clamp((static_cast<float>(i) - low) / std::max(0.001f, high - low), 0.0f, 1.0f);
+        const double mix = static_cast<double>(1.0f - ramp) * ext_factor;
+        divisors[i] = static_cast<float>(1.0 / ((1.0 - mix) / factor + mix));
+    }
+    return divisors;
+}
+
+// Q multiplier at one position (llama.cpp llm_graph_input_attn_temp): 1 + scale * ln(1 + floor((pos + offset) / length)).
+// The first `length` positions get exactly 1. FP32 only, and Math supplies log and floor, so that the SYCL kernel runs this too.
+struct HostFloatMath {
+    static float log(float v) { return std::log(v); }
+    static float floor(float v) { return std::floor(v); }
+};
+template <class Math = HostFloatMath>
+inline float compute_attn_temp_scale(int pos, float offset, int length, float temp_scale) {
+    const float step = Math::floor((static_cast<float>(pos) + offset) / static_cast<float>(length));
+    return step > 0.0f ? Math::log(step + 1.0f) * temp_scale + 1.0f : 1.0f;
+}
+// False while every position up to max_pos has the multiplier 1: the launch can be skipped.
+inline bool attn_temp_active(const ModelConfig& cfg, int max_pos) {
+    return cfg.attn_temp_scale != 0.0f &&
+           static_cast<float>(max_pos) + cfg.attn_temp_offset >= static_cast<float>(cfg.attn_temp_length);
+}
 
 class GGUFFile {
 public:
@@ -674,6 +739,120 @@ private:
         cfg.rope_neox = false;   // LLAMA_ROPE_TYPE_NORM: interleaved pairs
     }
 
+    // mistral3: llama.cpp src/models/mistral3.cpp plus the YaRN setup of llama_context. Anything the dense graph could only run
+    // with wrong positions is refused here.
+    void finalize_mistral3_config(const std::string& p) {
+        auto reject_not_in = [&](const std::string& key, bool allow_f, bool allow_i, bool allow_s) {
+            if (!allow_f && meta_f.count(key)) throw std::runtime_error("mistral3: wrong metadata type for " + key);
+            if (!allow_i && meta_i.count(key)) throw std::runtime_error("mistral3: wrong metadata type for " + key);
+            if (!allow_s && meta_s.count(key)) throw std::runtime_error("mistral3: wrong metadata type for " + key);
+            if (meta_ia.count(key) || meta_sa.count(key))
+                throw std::runtime_error("mistral3: wrong metadata type for " + key);
+        };
+        auto check_int_range = [&](const char* suffix, int64_t lo, int64_t hi, bool required) {
+            const std::string k = p + suffix;
+            reject_not_in(k, false, true, false);
+            const auto it = meta_i.find(k);
+            if (it == meta_i.end()) {
+                if (required) throw std::runtime_error("mistral3: missing required integer metadata " + k);
+                return int64_t{0};
+            }
+            if (it->second < lo || it->second > hi)
+                throw std::runtime_error("mistral3: integer metadata out of range for " + k);
+            return it->second;
+        };
+        auto gf = [&](const char* suffix, float def) {
+            const std::string k = p + suffix;
+            reject_not_in(k, true, false, false);
+            auto it = meta_f.find(k);
+            return it == meta_f.end() ? def : static_cast<float>(it->second);
+        };
+        auto positive = [](float v) { return std::isfinite(v) && v > 0.0f; };
+        cfg.rope_neox = false;   // LLAMA_ROPE_TYPE_NORM: interleaved pairs
+        const int64_t key_len = check_int_range("attention.key_length", 2, 512, false);
+        const int64_t rope_dim_raw = check_int_range("rope.dimension_count", 2, 512, false);
+        const int64_t embd_raw = check_int_range("embedding_length", 1, 65536, true);
+        const int64_t heads_raw = check_int_range("attention.head_count", 1, 1024, true);
+        const int64_t kv_heads_raw = check_int_range("attention.head_count_kv", 1, 1024, true);
+        if (key_len != 0) cfg.head_dim = static_cast<int>(key_len);
+        else if (embd_raw % heads_raw == 0) cfg.head_dim = static_cast<int>(embd_raw / heads_raw);
+        if (rope_dim_raw != 0) cfg.rope_dim = static_cast<int>(rope_dim_raw);
+        (void)kv_heads_raw;
+        (void)check_int_range("block_count", 1, 4096, true);
+        (void)check_int_range("context_length", 1, std::numeric_limits<int>::max(), true);
+        if (cfg.head_dim <= 0 || cfg.head_dim > 512 || (cfg.head_dim % 2) != 0)
+            throw std::runtime_error("mistral3: attention.key_length must be an even integer in 2..512");
+        if (cfg.rope_dim != cfg.head_dim)
+            throw std::runtime_error("mistral3: rope.dimension_count must equal attention.key_length");
+        // Reject integer/string-typed float fields so wrong metadata never silently falls back to defaults.
+        cfg.rope_theta = gf("rope.freq_base", 10000.0f);
+        if (!positive(cfg.rope_theta) || cfg.rope_theta <= 1.0f)
+            throw std::runtime_error("mistral3: rope.freq_base must be finite and > 1");
+        cfg.rope_attn_factor = gf("rope.scaling.attn_factor", 1.0f);
+
+        const std::string scale_type_key = p + "rope.scaling.type";
+        reject_not_in(scale_type_key, false, false, true);
+        const bool has_scale_type = meta_s.count(scale_type_key) != 0;
+        if (has_scale_type) cfg.rope_scaling_type = meta_s[scale_type_key];
+        const bool yarn = cfg.rope_scaling_type == "yarn";
+        if (!yarn && cfg.rope_scaling_type != "linear" && cfg.rope_scaling_type != "none")
+            throw std::runtime_error("mistral3: unsupported rope.scaling.type '" + cfg.rope_scaling_type + "'");
+
+        float factor = gf("rope.scaling.factor", 1.0f);
+        if (!meta_f.count(p + "rope.scaling.factor")) {
+            const float lin = gf("rope.scale_linear", 0.0f);
+            if (meta_f.count(p + "rope.scale_linear")) {
+                if (!positive(lin)) throw std::runtime_error("mistral3: rope.scale_linear must be finite and positive");
+                factor = lin;
+                if (!has_scale_type) cfg.rope_scaling_type = "linear";
+            }
+        }
+        if (!positive(factor)) throw std::runtime_error("mistral3: rope.scaling.factor must be finite and positive");
+        cfg.yarn_factor = cfg.rope_scaling_type == "none" ? 1.0f : factor;
+        cfg.rope_freq_scale = 1.0f / cfg.yarn_factor;
+
+        const bool has_ext = meta_f.count(p + "rope.scaling.yarn_ext_factor") != 0;
+        const float raw_ext = gf("rope.scaling.yarn_ext_factor", -1.0f);
+        if (has_ext && !std::isfinite(raw_ext))
+            throw std::runtime_error("mistral3: rope.scaling.yarn_ext_factor must be finite");
+        if (!yarn) cfg.yarn_ext_factor = 0.0f;
+        else if (!has_ext || raw_ext < 0.0f) cfg.yarn_ext_factor = 1.0f;
+        else cfg.yarn_ext_factor = raw_ext;
+
+        cfg.yarn_beta_fast = gf("rope.scaling.yarn_beta_fast", 32.0f);
+        cfg.yarn_beta_slow = gf("rope.scaling.yarn_beta_slow", 1.0f);
+        cfg.yarn_log_mul = gf("rope.scaling.yarn_log_multiplier", 0.0f);
+        if (!std::isfinite(cfg.yarn_log_mul))
+            throw std::runtime_error("mistral3: rope.scaling.yarn_log_multiplier must be finite");
+        if (!positive(cfg.rope_attn_factor))
+            throw std::runtime_error("mistral3: rope.scaling.attn_factor must be finite and positive");
+        cfg.yarn_orig_ctx = cfg.orig_ctx_len;
+        cfg.use_yarn_rope = yarn || cfg.yarn_factor != 1.0f;
+        // llama.cpp would fall back to context_length, which moves the ramp: a YaRN file has to say what it was trained on.
+        reject_not_in(p + "rope.scaling.original_context_length", false, true, false);
+        if (yarn && (!meta_i.count(p + "rope.scaling.original_context_length") || cfg.orig_ctx_len <= 0))
+            throw std::runtime_error("mistral3: YaRN needs a positive rope.scaling.original_context_length");
+        if (cfg.use_yarn_rope)   // refuses bad betas, theta or ext_factor before any weight is read
+            (void)compute_yarn_rope_factors(cfg.rope_dim, cfg.rope_theta, cfg.yarn_factor, cfg.yarn_orig_ctx, cfg.yarn_beta_fast,
+                                            cfg.yarn_beta_slow, cfg.yarn_ext_factor);
+        const float mscale = cfg.rope_attn_factor *
+                             (cfg.yarn_ext_factor != 0.0f ? compute_yarn_mscale(cfg.yarn_factor, cfg.yarn_log_mul) : 1.0f);
+        if (!positive(mscale) || !positive(mscale * mscale)) throw std::runtime_error("mistral3: invalid RoPE magnitude scale");
+        cfg.yarn_attn_factor = mscale;
+        cfg.rope_mscale_sq = mscale * mscale;
+
+        cfg.attn_temp_scale = gf("attention.temperature_scale", 0.0f);
+        cfg.attn_temp_offset = 0.0f;
+        const std::string len_key = p + "attention.temperature_length";
+        reject_not_in(len_key, false, true, false);
+        const auto len = meta_i.find(len_key);
+        const int64_t length = len == meta_i.end() ? cfg.orig_ctx_len : len->second;
+        if (!std::isfinite(cfg.attn_temp_scale)) throw std::runtime_error("mistral3: invalid attention.temperature_scale");
+        if (cfg.attn_temp_scale != 0.0f && (length <= 0 || length > std::numeric_limits<int>::max()))
+            throw std::runtime_error("mistral3: attention temperature needs a positive original context length");
+        cfg.attn_temp_length = cfg.attn_temp_scale != 0.0f ? static_cast<int>(length) : 0;
+    }
+
     void finalize_config() {
         if (auto it = meta_s.find("les.moe.layout");
             it != meta_s.end() && it->second == "moe.expert_major_packed_v1")
@@ -709,6 +888,12 @@ private:
         };
 
         cfg.n_layers = gi("block_count", 0);
+        if (cfg.arch == "mistral3") {
+            const auto bc = meta_i.find(p + "block_count");
+            if (bc == meta_i.end() || bc->second < 1 || bc->second > 4096)
+                throw std::runtime_error("mistral3: block_count must be an integer in 1..4096");
+            cfg.n_layers = static_cast<int>(bc->second);
+        }
         cfg.nextn_predict_layers = gi("nextn_predict_layers", 0);
         // Wave-16B: qwen35 / qwen35moe GGUFs with an embedded MTP block but no nextn_predict_layers key (41-layer files)
         // would otherwise look for the trunk's blk.<n-1>.attn_norm.weight.
@@ -867,6 +1052,7 @@ private:
         }
 
         if (cfg.is_mla_moe_arch()) finalize_mla_moe_config(p);
+        if (cfg.arch == "mistral3") finalize_mistral3_config(p);
 
         if (meta_i.count("tokenizer.ggml.bos_token_id")) cfg.bos_id = static_cast<int>(meta_i["tokenizer.ggml.bos_token_id"]);
         if (meta_i.count("tokenizer.ggml.eos_token_id")) cfg.eos_id = static_cast<int>(meta_i["tokenizer.ggml.eos_token_id"]);
