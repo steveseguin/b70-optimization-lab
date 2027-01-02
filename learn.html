@@ -56,7 +56,7 @@
     <p class="eyebrow">Learn hub · Intel Arc Pro B70</p>
     <h1>What sets your tokens per second?</h1>
     <p>Reading a document and writing a reply put different demands on your GPU. Learn how to measure both and choose an Arcane setup for your workload.</p>
-    <div class="actions"><a href="#setup">Explore 17 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
+    <div class="actions"><a href="#setup">Explore 19 guides ↓</a><a href="#cookbook">Arcane cookbook</a></div>
   </div>
   <figure class="sample">
     <p class="eyebrow">Arcane · Decode in tok/s</p>
@@ -85,6 +85,8 @@
     <a href="guides.html#api">Connect your apps</a>
     <a href="learn/windows-quickstart-ui.html">Run natively on Windows 11</a>
     <a href="learn/hybrid-multi-gpu-p2p.html">Pool mixed GPUs &amp; P2P</a>
+    <a href="learn/minicpm-o-55-omni.html">Live omni (MiniCPM-o 5.5)</a>
+    <a href="learn/intel-b580-b50-b60-testing.html">Test B580, Pro B50 &amp; Pro B60</a>
   </div>
 </section>
 
@@ -199,6 +201,22 @@
       <span class="gc-n">Guide 14</span>
       <h3>Hybrid GPU pooling &amp; P2P</h3>
       <span class="gc-body">Experimental: pool Intel B70 and AMD RX 9060 XT, or share a home GPU with a laptop via <code>arcane_p2p_bridge.py</code>.</span>
+    </a>
+  </div>
+</section>
+
+<section class="shelf" aria-labelledby="omni-testing">
+  <h2 id="omni-testing">Live omni and community testing</h2>
+  <div class="guide-cards">
+    <a class="guide-card" href="learn/minicpm-o-55-omni.html">
+      <span class="gc-n">Guide 15</span>
+      <h3>MiniCPM-o 5.5 live omni</h3>
+      <span class="gc-body">Run the four-tower omni pack on one 32 GiB B70 with FP16 KV, verified flags, 1080p vision FPS and <code>/v1/realtime</code>.</span>
+    </a>
+    <a class="guide-card" href="learn/intel-b580-b50-b60-testing.html">
+      <span class="gc-n">Guide 16</span>
+      <h3>Verify B580, Pro B50 &amp; Pro B60</h3>
+      <span class="gc-body">Generate a redacted diagnostic bundle with no auto-upload via <code>tools/contrib_kit.ps1</code> or <code>.sh</code> to qualify <code>bmg_g21</code> cards.</span>
     </a>
   </div>
 </section>

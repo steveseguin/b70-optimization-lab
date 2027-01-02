@@ -81,6 +81,14 @@
       "type": ["string", "null"],
       "enum": ["lossless", "balanced", "speed", null]
     },
+    "ple_vram_mode": {
+      "type": "string",
+      "enum": ["host", "partial", "full"]
+    },
+    "host_mapped_ple_mb": {
+      "type": "integer",
+      "minimum": 0
+    },
     "model": {
       "type": ["string", "null"]
     },

@@ -2226,7 +2226,7 @@ def make_handler(ctrl: DaemonController, api_key: str | None = None):
             if path_only == "/v1/fit":
                 try:
                     fit_kwargs: dict[str, Any] = {}
-                    for param in ("model", "model_gb", "vram_mb", "vmm_reserved_va_mb", "hpc_budget_mb", "slots", "ctx", "kv", "mode", "quality"):
+                    for param in ("model", "model_gb", "vram_mb", "vmm_reserved_va_mb", "hpc_budget_mb", "slots", "ctx", "kv", "mode", "quality", "ple_vram", "ple_mb"):
                         vals = qs.get(param)
                         if vals and vals[0] != "":
                             fit_kwargs[param] = vals[0]

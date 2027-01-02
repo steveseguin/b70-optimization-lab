@@ -744,6 +744,156 @@ class TestHardwareFitEndpoint(unittest.TestCase):
         self.assertTrue(any("4x8K/4x32K" in w for w in ms_res["warnings"]))
         self.assertTrue(any("multi-slot kernel fix" in w for w in ms_res["warnings"]))
 
+    def _build_ple_gguf_bytes(self, arch: str, tensors: list[tuple[str, list[int], int, int]]) -> bytes:
+        """Build a minimal valid GGUF v3 header (optional tiny payload) for PLE sizing tests."""
+        def _pstr(s: str) -> bytes:
+            raw = s.encode("utf-8")
+            return struct.pack("<Q", len(raw)) + raw
+
+        buf = bytearray(b"GGUF")
+        buf += struct.pack("<IQQ", 3, len(tensors), 2)
+        buf += _pstr("general.architecture") + struct.pack("<I", 8) + _pstr(arch)
+        buf += _pstr("general.alignment") + struct.pack("<II", 4, 32)
+        for name, dims, ggml_type, offset in tensors:
+            buf += _pstr(name) + struct.pack("<I", len(dims))
+            for d in dims:
+                buf += struct.pack("<Q", d)
+            buf += struct.pack("<IQ", ggml_type, offset)
+        pad = (-len(buf)) % 32
+        buf += b"\x00" * pad
+        return bytes(buf)
+
+    def test_fit_host_mapped_ple_venus_35ba3b_modes_and_commit(self):
+        fake_commit = {"commit_limit_mb": 65536, "commit_avail_mb": 50000, "phys_total_mb": 65536}
+        total_bytes = int(round(32.77 * 1024**3))
+        # Q8_0 (type 8): 32 elems -> 34 bytes; exact ~9.30 GiB per_layer_token_embd.weight
+        ple_rows = int(round((9.3 * 1024**3) / (8 * 34)))
+        header = self._build_ple_gguf_bytes(
+            "qwen4exp",
+            [("per_layer_token_embd.weight", [256, ple_rows], 8, 0)],
+        )
+        ple_mb_exact = (ple_rows * 8 * 34) / (1024.0 * 1024.0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gguf_path = Path(tmp) / "Agent-Venus-35BA3B-Q4_K_M.gguf"
+            gguf_path.write_bytes(header)
+            fake_entry = SimpleNamespace(
+                id="agent-venus-35ba3b-q4-k-m",
+                name="Agent-Venus-35BA3B",
+                architecture="qwen4exp",
+                local_path=str(gguf_path),
+                ple_path=None,
+                size_bytes=total_bytes,
+                files=(),
+            )
+            with (
+                mock.patch("b70_cli.catalog.resolve_model", return_value=fake_entry),
+                mock.patch("b70_cli.planner.estimate_model_info", return_value={}),
+            ):
+                host_none = doctor.evaluate_hardware_fit(
+                    model=str(gguf_path), slots=1, ctx=4096, kv="q8_0",
+                    gpu_vram_mb=32768, commit_status=fake_commit,
+                )
+                host_explicit = doctor.evaluate_hardware_fit(
+                    model=str(gguf_path), slots=1, ctx=4096, kv="q8_0", ple_vram="host",
+                    gpu_vram_mb=32768, commit_status=fake_commit,
+                )
+                partial = doctor.evaluate_hardware_fit(
+                    model=str(gguf_path), slots=1, ctx=4096, kv="q8_0", ple_vram="partial",
+                    gpu_vram_mb=32768, commit_status=fake_commit,
+                )
+                full = doctor.evaluate_hardware_fit(
+                    model=str(gguf_path), slots=1, ctx=4096, kv="q8_0", ple_vram="full",
+                    gpu_vram_mb=32768, commit_status=fake_commit,
+                )
+
+            self.assertEqual(host_none["ple_vram_mode"], "host")
+            self.assertEqual(host_none["fit"], "ok")
+            self.assertEqual(host_none["required_vram_mb"], host_explicit["required_vram_mb"])
+            self.assertEqual(host_none["host_mapped_ple_mb"], math.ceil(ple_mb_exact))
+            self.assertLess(host_none["required_vram_mb"], 26000)
+            self.assertGreater(host_none["required_vram_mb"], 24000)
+
+            self.assertEqual(partial["ple_vram_mode"], "partial")
+            self.assertEqual(partial["host_mapped_ple_mb"], math.ceil(ple_mb_exact * 0.5))
+            self.assertLess(host_none["required_vram_mb"], partial["required_vram_mb"])
+            self.assertLess(partial["required_vram_mb"], full["required_vram_mb"])
+            self.assertEqual(partial["fit"], "warn")
+
+            self.assertEqual(full["ple_vram_mode"], "full")
+            self.assertEqual(full["host_mapped_ple_mb"], 0)
+            self.assertEqual(full["fit"], "no_fit")
+            self.assertGreater(full["required_vram_mb"], 34000)
+
+            # Live Dell T2 23.50 GiB VRAM commit formula matches 26,353 MiB (~3.2% vs 25,519 MiB delta).
+            self.assertEqual(doctor.compute_win11_commit_budget_mb(23.50 * 1024, 0, 1024), 26353)
+
+        # Synthetic model_gb + ple_mb caller path & invalid ple_vram / HTTP query param forwarding.
+        syn_host = doctor.evaluate_hardware_fit(
+            model_gb=32.77, ple_mb=9.3 * 1024, ple_vram="off",
+            slots=1, ctx=4096, kv="q8_0", gpu_vram_mb=32768, commit_status=fake_commit,
+        )
+        syn_auto = doctor.evaluate_hardware_fit(
+            model_gb=32.77, ple_mb=9.3 * 1024, ple_vram="auto",
+            slots=1, ctx=4096, kv="q8_0", gpu_vram_mb=32768, commit_status=fake_commit,
+        )
+        syn_full = doctor.evaluate_hardware_fit(
+            model_gb=32.77, ple_mb=9.3 * 1024, ple_vram="full",
+            slots=1, ctx=4096, kv="q8_0", gpu_vram_mb=32768, commit_status=fake_commit,
+        )
+        self.assertEqual(syn_host["fit"], "ok")
+        self.assertEqual(syn_host["ple_vram_mode"], "host")
+        self.assertEqual(syn_auto["ple_vram_mode"], "partial")
+        self.assertEqual(syn_full["fit"], "no_fit")
+        self.assertEqual(syn_full["ple_vram_mode"], "full")
+
+        # Real small GGUF verifying engram_kv/engram_gate stay in GPU VRAM while
+        # per_layer_token_embd and engram lookup tables are excluded.
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "mixed_ple.gguf"
+            # F32 (type 0): 4 bytes/elem
+            hdr = self._build_ple_gguf_bytes(
+                "deepseek41",
+                [
+                    ("per_layer_token_embd.weight", [1024 * 1024], 0, 0),    # 4 MiB host-mapped
+                    ("engram_table.weight", [1024 * 1024], 0, 0),            # 4 MiB host-mapped
+                    ("blk.1.engram_kv.weight", [512 * 1024], 0, 0),          # 2 MiB GPU-resident
+                    ("blk.1.engram_gate.weight", [512 * 1024], 0, 0),        # 2 MiB GPU-resident
+                    ("blk.0.attn_q.weight", [1024 * 1024], 0, 0),            # 4 MiB GPU-resident
+                ],
+            )
+            p.write_bytes(hdr + b"\x00" * (16 * 1024 * 1024))
+            low_ram_commit = {"commit_limit_mb": 65536, "commit_avail_mb": 50000, "phys_total_mb": 4}
+            with mock.patch("b70_cli.planner.estimate_model_info", return_value={}):
+                res_host = doctor.evaluate_hardware_fit(
+                    model=str(p), slots=1, ctx=1024, kv="f16", ple_vram="host",
+                    gpu_vram_mb=32768, commit_status=low_ram_commit,
+                )
+                res_full = doctor.evaluate_hardware_fit(
+                    model=str(p), slots=1, ctx=1024, kv="f16", ple_vram="full",
+                    gpu_vram_mb=32768, commit_status=low_ram_commit,
+                )
+            self.assertEqual(res_host["host_mapped_ple_mb"], 8)
+            self.assertEqual(res_full["host_mapped_ple_mb"], 0)
+            self.assertEqual(res_full["required_vram_mb"] - res_host["required_vram_mb"], 8)
+            self.assertTrue(any("exceeds physical RAM" in w for w in res_host["warnings"]))
+
+        with (
+            mock.patch.object(hardware, "detect_intel_gpus", return_value=[_gpu(0, "0xe223", "B70", 32.0, is_b70=True)]),
+            mock.patch.object(doctor, "read_commit_status_mb", return_value=fake_commit),
+        ):
+            port = self._serve()
+            st, body = self._get(port, "/v1/fit?model_gb=32.77&ple_mb=9523.2&ple_vram=host&slots=1&ctx=4096&kv=q8_0")
+            self.assertEqual(st, 200)
+            self.assertEqual(body["fit"], "ok")
+            self.assertEqual(body["ple_vram_mode"], "host")
+            self.assertEqual(body["host_mapped_ple_mb"], 9524)
+            st_full, body_full = self._get(port, "/v1/fit?model_gb=32.77&ple_mb=9523.2&ple_vram=full&slots=1&ctx=4096&kv=q8_0")
+            self.assertEqual(st_full, 200)
+            self.assertEqual(body_full["fit"], "no_fit")
+            st_bad, _ = self._get(port, "/v1/fit?model_gb=10&ple_vram=bogus")
+            self.assertEqual(st_bad, 400)
+
 
 class TestProxyHangIsolation503(unittest.TestCase):
     def _make_daemon(self, upstream_port: int):

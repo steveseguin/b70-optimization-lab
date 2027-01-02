@@ -17845,507 +17845,2140 @@ _WEB_UI_SECURITY_HEADERS: dict[str, str] = {
 }
 
 _BUILTIN_WEB_UI_HTML = r"""<!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-theme="light">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Arcane Engine Web UI</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http://127.0.0.1:* http://localhost:*; base-uri 'none'; form-action 'none'; object-src 'none';">
+<title>Arcane Engine — Oversight Console</title>
 <style>
-  :root {
-    --bg: #0f131a;
-    --panel: #171d27;
-    --panel-alt: #1f2735;
-    --border: #2c3648;
-    --text: #e6ecf5;
-    --muted: #92a0b6;
-    --accent: #4c9aff;
-    --ok: #36c98e;
-    --warn: #f0b429;
-    --err: #f06565;
+  :root,
+  [data-theme="light"] {
+    --bg: #fbfbfa;
+    --surface: #ffffff;
+    --surface-subtle: #f4f4f0;
+    --surface-hover: #ecece6;
+    --border: #e5e5df;
+    --border-strong: #cfcfc7;
+    --text: #161615;
+    --text-muted: #5f5f58;
+    --text-faint: #8a8a82;
+    --ink: #161615;
+    --ink-contrast: #fbfbfa;
+    --code-bg: #f5f5f1;
+    --code-head: #ecece7;
+    --bar-track: #ecece6;
+    --ok: #1d6b46;
+    --ok-bg: #ebf5ef;
+    --ok-border: #c5e3d1;
+    --warn: #875800;
+    --warn-bg: #fbf4e3;
+    --warn-border: #ead5a1;
+    --bad: #962b2b;
+    --bad-bg: #fbeceb;
+    --bad-border: #ecc8c5;
+    --backdrop: rgba(22, 22, 21, 0.28);
+    --shadow-sm: 0 1px 2px rgba(22, 22, 21, 0.04);
+    --shadow-md: 0 12px 32px rgba(22, 22, 21, 0.10), 0 1px 3px rgba(22, 22, 21, 0.05);
+    --font-sans: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, Roboto, "Helvetica Neue", Arial, sans-serif;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+    --radius-sm: 8px;
+    --radius-md: 12px;
+    --radius-lg: 16px;
   }
-  * { box-sizing: border-box; }
-  body {
+
+  [data-theme="dark"] {
+    --bg: #111110;
+    --surface: #181817;
+    --surface-subtle: #20201e;
+    --surface-hover: #282825;
+    --border: #2a2a26;
+    --border-strong: #3d3d38;
+    --text: #eeeeea;
+    --text-muted: #a3a39b;
+    --text-faint: #77776f;
+    --ink: #eeeeea;
+    --ink-contrast: #121211;
+    --code-bg: #161614;
+    --code-head: #22221f;
+    --bar-track: #252522;
+    --ok: #6cc89a;
+    --ok-bg: #162920;
+    --ok-border: #254d39;
+    --warn: #e5b75a;
+    --warn-bg: #2a2212;
+    --warn-border: #4d3c1c;
+    --bad: #e98a86;
+    --bad-bg: #2c1919;
+    --bad-border: #512927;
+    --backdrop: rgba(0, 0, 0, 0.56);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
+    --shadow-md: 0 16px 40px rgba(0, 0, 0, 0.52);
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+
+  html, body {
     margin: 0;
-    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+    padding: 0;
+    min-height: 100%;
     background: var(--bg);
     color: var(--text);
-    line-height: 1.45;
+    font-family: var(--font-sans);
+    font-size: 14.5px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
-  header {
+
+  button, input, select, textarea { font: inherit; color: inherit; }
+
+  .shell {
+    min-height: 100dvh;
     display: flex;
-    flex-wrap: wrap;
-    gap: 12px;
+    flex-direction: column;
+  }
+
+  /* ---------- Top Header ---------- */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 14px 20px;
-    background: var(--panel);
+    gap: 14px;
+    padding: 10px 24px;
+    background: var(--bg);
     border-bottom: 1px solid var(--border);
   }
-  .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
-  .pill {
-    padding: 2px 9px;
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    flex-shrink: 0;
+  }
+  .brand-mark { width: 22px; height: 22px; display: grid; place-items: center; color: var(--ink); }
+  .brand-name { font-weight: 650; font-size: 15px; letter-spacing: -0.02em; }
+  .brand-sub {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 7px;
     border-radius: 999px;
-    font-size: 12px;
-    font-weight: 600;
-    background: var(--panel-alt);
     border: 1px solid var(--border);
-    color: var(--muted);
+    background: var(--surface);
+    color: var(--text-muted);
   }
-  .pill.ok { color: var(--ok); border-color: var(--ok); }
-  .pill.warn { color: var(--warn); border-color: var(--warn); }
-  .pill.err { color: var(--err); border-color: var(--err); }
-  .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-  input, select, textarea, button {
-    background: var(--panel-alt);
-    color: var(--text);
+
+  .nav-tabs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px;
     border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 10px;
-    font: inherit;
-    font-size: 13px;
+    border-radius: 999px;
+    background: var(--surface);
   }
-  button { cursor: pointer; }
-  button.primary { background: var(--accent); color: #081220; border-color: var(--accent); font-weight: 600; }
-  button:disabled { opacity: 0.55; cursor: not-allowed; }
-  main { max-width: 1180px; margin: 0 auto; padding: 18px 20px 32px; display: grid; gap: 16px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
-  .card {
-    background: var(--panel);
+  .nav-tab {
+    height: 28px;
+    padding: 0 12px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .nav-tab:hover { color: var(--text); background: var(--surface-subtle); }
+  .nav-tab:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .nav-tab[aria-selected="true"] { background: var(--ink); color: var(--ink-contrast); }
+
+  .topbar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 32px;
+    padding: 0 11px;
+    font-size: 12.5px;
+    font-weight: 500;
+    background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 120ms ease, border-color 120ms ease;
   }
-  .card h2 {
-    margin: 0 0 8px;
-    font-size: 12px;
+  .btn:hover { background: var(--surface-subtle); border-color: var(--border-strong); }
+  .btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 1px; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-icon { width: 32px; padding: 0; }
+  .btn-xs { height: 26px; padding: 0 9px; font-size: 11.5px; }
+  .btn-primary { background: var(--ink); color: var(--ink-contrast); border-color: var(--ink); }
+  .btn-primary:hover { opacity: 0.88; background: var(--ink); border-color: var(--ink); }
+  .btn-danger { color: var(--bad); border-color: var(--bad-border); background: var(--bad-bg); }
+
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--text-faint);
+    flex-shrink: 0;
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .dot.bad { background: var(--bad); }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+  .pill strong { color: var(--text); font-weight: 600; }
+  .pill-ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-border); }
+  .pill-warn { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-border); }
+  .pill-bad { color: var(--bad); background: var(--bad-bg); border-color: var(--bad-border); }
+
+  /* ---------- Main Container ---------- */
+  .main {
+    flex: 1 1 auto;
+    width: 100%;
+    max-width: 1240px;
+    margin: 0 auto;
+    padding: 26px 24px 40px;
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+  }
+
+  .page-head {
+    display: flex;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 16px;
+    padding-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .eyebrow {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
+    color: var(--text-faint);
+    margin-bottom: 4px;
   }
-  .stat { font-size: 14px; font-weight: 600; word-break: break-word; }
-  .sub { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-word; }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; }
-  th, td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); }
-  th { color: var(--muted); font-weight: 600; }
-  .chat-log {
-    max-height: 360px;
-    overflow-y: auto;
+  .page-title {
+    margin: 0;
+    font-size: clamp(22px, 3vw, 28px);
+    font-weight: 630;
+    letter-spacing: -0.025em;
+    line-height: 1.18;
+  }
+  .page-sub {
+    margin: 5px 0 0;
+    color: var(--text-muted);
+    font-size: 13.5px;
+    max-width: 72ch;
+  }
+  .page-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .view[hidden] { display: none; }
+  .view { display: flex; flex-direction: column; gap: 20px; }
+
+  /* ---------- Cards & Grids ---------- */
+  .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .grid-doc { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 16px 18px;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 10px;
-    background: var(--bg);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    margin-bottom: 10px;
+    box-shadow: var(--shadow-sm);
+    min-width: 0;
   }
-  .msg { padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; word-break: break-word; font-size: 13px; }
-  .msg.user { background: #1e2d44; align-self: flex-end; max-width: 85%; }
-  .msg.assistant { background: var(--panel-alt); align-self: flex-start; max-width: 90%; }
-  .msg .role { font-size: 11px; color: var(--muted); margin-bottom: 2px; font-weight: 600; }
-  .msg .reason { font-size: 12px; color: var(--muted); border-left: 2px solid var(--border); padding-left: 8px; margin-bottom: 6px; }
-  .composer { display: grid; gap: 8px; }
-  textarea { width: 100%; min-height: 76px; resize: vertical; }
-  .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; }
-  .muted { color: var(--muted); font-size: 12px; }
-  .err-banner { color: var(--err); font-size: 12px; min-height: 16px; }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .card-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-faint);
+  }
+  .card-title { margin: 0; font-size: 14.5px; font-weight: 620; letter-spacing: -0.01em; }
+  .card-big {
+    font-size: 24px;
+    font-weight: 620;
+    letter-spacing: -0.03em;
+    font-family: var(--font-mono);
+    line-height: 1.15;
+  }
+  .card-note { font-size: 12px; color: var(--text-muted); line-height: 1.45; }
+
+  .pill-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+
+  /* ---------- Hairline Progress Bars ---------- */
+  .meter { display: flex; flex-direction: column; gap: 5px; }
+  .meter-top {
+    display: flex;
+    justify-content: space-between;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+  .meter-top strong { color: var(--text); font-weight: 600; }
+  .meter-track {
+    height: 6px;
+    border-radius: 999px;
+    background: var(--bar-track);
+    overflow: hidden;
+  }
+  .meter-fill { height: 100%; width: 0%; background: var(--ink); transition: width 180ms ease; }
+  .meter-fill.warn { background: var(--warn); }
+  .meter-fill.bad { background: var(--bad); }
+
+  /* ---------- Tables ---------- */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12.5px;
+    min-width: 560px;
+  }
+  th, td {
+    text-align: left;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-faint);
+    background: var(--surface-subtle);
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  td.mono { font-family: var(--font-mono); font-size: 12px; }
+  .empty-row {
+    padding: 18px 14px;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    text-align: center;
+  }
+  .empty-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+  .empty-box[hidden] { display: none; }
+  .table-wrap[hidden] { display: none; }
+
+  /* ---------- Key-Value List ---------- */
+  .kv-list { display: flex; flex-direction: column; }
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--border);
+    font-size: 12.5px;
+  }
+  .kv-row:last-child { border-bottom: 0; }
+  .kv-k { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); }
+  .kv-v { font-family: var(--font-mono); font-size: 12px; color: var(--text); text-align: right; word-break: break-word; }
+
+  /* ---------- Doctor Check Card ---------- */
+  .doc-card {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+    background: var(--bg);
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .doc-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .doc-name { font-weight: 600; font-size: 13px; }
+  .doc-detail { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-muted); word-break: break-word; }
+
+  /* ---------- Forms & Inputs ---------- */
+  .form-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; align-items: end; }
+  .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+  .field label {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+  .input, .select, .textarea {
+    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-sm);
+    background: var(--bg);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    outline: none;
+    width: 100%;
+  }
+  .input, .select { height: 34px; padding: 0 10px; }
+  .textarea { padding: 10px 12px; resize: vertical; min-height: 74px; line-height: 1.5; }
+  .input:focus, .select:focus, .textarea:focus { border-color: var(--ink); }
+
+  .callout {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-subtle);
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+  .callout.warn { border-color: var(--warn-border); background: var(--warn-bg); color: var(--warn); }
+
+  /* ---------- Code Blocks ---------- */
+  .code-block {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--code-bg);
+    overflow: hidden;
+  }
+  .code-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 10px 6px 12px;
+    background: var(--code-head);
+    border-bottom: 1px solid var(--border);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+  .code-block pre {
+    margin: 0;
+    padding: 12px 14px;
+    overflow-x: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    white-space: pre;
+  }
+
+  .tab-row { display: flex; flex-wrap: wrap; gap: 6px; }
+  .tab-btn {
+    height: 29px;
+    padding: 0 10px;
+    font-size: 12px;
+    font-weight: 500;
+    border-radius: 999px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--text-muted);
+    cursor: pointer;
+  }
+  .tab-btn:hover { color: var(--text); background: var(--surface-subtle); }
+  .tab-btn:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+  .tab-btn[aria-selected="true"] { background: var(--ink); color: var(--ink-contrast); border-color: var(--ink); }
+
+  /* ---------- Slide-Over Drawer & Modal ---------- */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: var(--backdrop);
+    display: flex;
+    justify-content: flex-end;
+  }
+  .backdrop[hidden] { display: none; }
+  .backdrop.center { justify-content: center; align-items: center; padding: 16px; }
+
+  .drawer {
+    width: min(460px, 100vw);
+    height: 100%;
+    background: var(--surface);
+    border-left: 1px solid var(--border);
+    box-shadow: var(--shadow-md);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .modal-card {
+    width: min(440px, 100%);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--shadow-md);
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 15px 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  .panel-title { margin: 0; font-size: 15px; font-weight: 620; }
+  .panel-sub { margin: 2px 0 0; font-size: 12px; color: var(--text-muted); }
+  .panel-body {
+    flex: 1 1 auto;
+    overflow-y: auto;
+    padding: 16px 18px 22px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .smoke-out {
+    min-height: 120px;
+    max-height: 300px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--code-bg);
+    padding: 12px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+
+  .foot {
+    padding: 14px 24px 20px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-faint);
+    max-width: 1240px;
+    width: 100%;
+    margin: 0 auto;
+  }
+
+  /* ---------- Responsive Mobile (390px) ---------- */
+  @media (max-width: 960px) {
+    .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+
+  @media (max-width: 820px) {
+    .topbar { flex-wrap: wrap; padding: 10px 14px; gap: 8px; }
+    .nav-tabs { order: 3; width: 100%; overflow-x: auto; justify-content: flex-start; }
+    .main { padding: 18px 14px 32px; gap: 18px; }
+    .page-head { flex-direction: column; align-items: flex-start; }
+    .grid-3, .grid-2, .grid-doc { grid-template-columns: 1fr; }
+    .foot { padding: 12px 14px 18px; }
+  }
+
+  @media (max-width: 420px) {
+    .grid-4, .form-grid { grid-template-columns: 1fr; }
+    .brand-sub { display: none; }
+    .topbar-actions { gap: 4px; }
+    .topbar-actions .btn { height: 28px; padding: 0 8px; font-size: 11.5px; }
+    .topbar-actions .btn-icon { width: 28px; }
+    .nav-tab { padding: 0 9px; font-size: 11.5px; }
+    .drawer { width: 100vw; border-left: 0; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <span>Arcane Web UI</span>
-    <span id="status-pill" class="pill">connecting</span>
-  </div>
-  <div class="controls">
-    <input id="api-token" type="password" autocomplete="off" placeholder="Bearer token (if enabled)" aria-label="Bearer token">
-    <button id="btn-apply" type="button">Apply &amp; Refresh</button>
-    <select id="model-select" aria-label="Model"></select>
-  </div>
-</header>
-<main>
-  <div id="err-banner" class="err-banner" role="alert"></div>
-  <section class="grid">
-    <div class="card">
-      <h2>Model &amp; Runtime</h2>
-      <div id="model-stat" class="stat">-</div>
-      <div id="runtime-sub" class="sub">-</div>
+<div class="shell">
+  <!-- Sticky Topbar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+          <polygon points="12 2.5 21 19.5 3 19.5"></polygon>
+          <line x1="12" y1="9.5" x2="12" y2="19.5"></line>
+        </svg>
+      </div>
+      <span class="brand-name">Arcane Engine</span>
+      <span class="brand-sub">/ui Console</span>
     </div>
-    <div class="card">
-      <h2>Wide WCB Prefill</h2>
-      <div id="wcb-stat" class="stat">-</div>
-      <div id="wcb-sub" class="sub">-</div>
-    </div>
-    <div class="card">
-      <h2>Wide MTP Decode</h2>
-      <div id="mtp-stat" class="stat">-</div>
-      <div id="mtp-sub" class="sub">-</div>
-    </div>
-    <div class="card">
-      <h2>LoRA Adapters</h2>
-      <div id="lora-stat" class="stat">none</div>
-      <div id="lora-sub" class="sub">-</div>
-    </div>
-  </section>
 
-  <section class="card">
-    <h2>Active Slots (/slots)</h2>
-    <table>
-      <thead>
-        <tr><th>ID</th><th>Phase</th><th>Processing</th><th>Pos</th><th>Ctx</th><th>Generated</th><th>Model</th></tr>
-      </thead>
-      <tbody id="slots-body">
-        <tr><td colspan="7" class="muted">Waiting for telemetry...</td></tr>
-      </tbody>
-    </table>
-  </section>
+    <nav class="nav-tabs" id="mainNav" role="tablist" aria-label="Engine console sections">
+      <button type="button" class="nav-tab" id="tab-overview" role="tab" data-view="overview" aria-selected="true" aria-controls="view-overview" tabindex="0">Overview</button>
+      <button type="button" class="nav-tab" id="tab-diagnostics" role="tab" data-view="diagnostics" aria-selected="false" aria-controls="view-diagnostics" tabindex="-1">Diagnostics &amp; Fit</button>
+      <button type="button" class="nav-tab" id="tab-config" role="tab" data-view="config" aria-selected="false" aria-controls="view-config" tabindex="-1">Config &amp; Connect</button>
+    </nav>
 
-  <section class="card">
-    <h2>Chat (/v1/chat/completions)</h2>
-    <div id="chat-log" class="chat-log"></div>
-    <form id="chat-form" class="composer">
-      <textarea id="prompt-input" placeholder="Send a message (Ctrl+Enter to submit)..."></textarea>
-      <div class="row">
-        <div class="controls">
-          <label class="muted"><input id="chk-stream" type="checkbox" checked> Stream SSE</label>
-          <label class="muted"><input id="chk-think" type="checkbox"> Thinking</label>
-          <span id="chat-meta" class="muted"></span>
+    <div class="topbar-actions">
+      <button type="button" class="btn" id="btnRefreshAll">Refresh</button>
+      <button type="button" class="btn" id="btnOpenSmoke" aria-controls="smokeDrawer" aria-expanded="false">Smoke Test</button>
+      <button type="button" class="btn" id="btnOpenKey">
+        <span class="dot" id="keyDot"></span>
+        <span>API Key</span>
+      </button>
+      <button type="button" class="btn btn-icon" id="btnTheme" title="Toggle light/dark theme" aria-label="Toggle theme">
+        <span id="themeIcon" aria-hidden="true">&#9790;</span>
+      </button>
+    </div>
+  </header>
+
+  <main class="main">
+    <!-- Console Header -->
+    <div class="page-head">
+      <div>
+        <div class="eyebrow">Oversight &middot; Management &middot; Zero-CDN</div>
+        <h1 class="page-title">Engine Operations Console</h1>
+        <p class="page-sub">
+          Live telemetry, active slots, driver/ASPM diagnostics, hardware fit checks, and client configs.
+          Looking for full prompting, workspaces, or Live Omni? Open <strong>Arcane Desktop</strong> (Studio UI).
+        </p>
+      </div>
+      <div class="page-meta">
+        <span class="pill" id="connPill" role="status" aria-live="polite" aria-atomic="true"><span class="dot" id="connDot"></span><span id="connText">Connecting…</span></span>
+        <span class="pill" id="faultPill">FAULT_DELTA <strong id="faultVal">—</strong></span>
+        <span class="pill" id="lastPollPill">Updated <strong id="lastPollVal">—</strong></span>
+      </div>
+    </div>
+
+    <!-- ================= VIEW 1: OVERVIEW (DEFAULT) ================= -->
+    <section class="view" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
+      <!-- Status & Telemetry Strip -->
+      <div class="grid-4">
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Accelerator</span>
+            <span class="pill" id="healthBadge">offline</span>
+          </div>
+          <div class="card-big" id="gpuModelVal" style="font-size:18px;">—</div>
+          <div class="pill-row">
+            <span class="pill" id="driverBadge">NEO / Driver <strong>—</strong></span>
+            <span class="pill" id="aspmBadge">ASPM <strong>—</strong></span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">VRAM &amp; Win11 Commit</span>
+            <span class="pill" id="memBadge">—</span>
+          </div>
+          <div class="meter">
+            <div class="meter-top"><span>VRAM</span><strong id="vramText">—</strong></div>
+            <div class="meter-track"><div class="meter-fill" id="vramBar"></div></div>
+          </div>
+          <div class="meter">
+            <div class="meter-top"><span>Commit</span><strong id="commitText">—</strong></div>
+            <div class="meter-track"><div class="meter-fill" id="commitBar"></div></div>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Active Serving Target</span>
+            <span class="pill" id="modePill">Mode <strong id="modeVal">—</strong></span>
+          </div>
+          <div class="card-big" id="activeModelVal" style="font-size:16px;word-break:break-word;">—</div>
+          <div class="pill-row">
+            <span class="pill" id="kvPill">KV <strong id="kvVal">—</strong></span>
+            <span class="pill" id="loraPill">--lora <strong id="loraVal">none</strong></span>
+            <span class="pill" id="visionPill">--vision <strong id="visionVal">off</strong></span>
+          </div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Live Throughput</span>
+            <span class="pill" id="slotCountPill">Slots <strong id="slotCountVal">0</strong></span>
+          </div>
+          <div style="display:flex;gap:18px;align-items:baseline;flex-wrap:wrap;">
+            <div>
+              <div class="card-big" id="tpsVal">—</div>
+              <div class="card-note">agg tok/s</div>
+            </div>
+            <div>
+              <div class="card-big" id="ttftVal" style="font-size:20px;">—</div>
+              <div class="card-note">TTFT ms</div>
+            </div>
+          </div>
+          <div class="card-note" id="tpsNote">Polls /slots, /health, /props every 5 s while visible.</div>
+        </article>
+      </div>
+
+      <!-- Active Slots Table -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Active Slots (/slots)</h2>
+            <div class="card-note">Per-slot state, context usage, prefix hit rate, and live prefill progress.</div>
+          </div>
+          <span class="pill" id="slotsStatusPill">waiting</span>
         </div>
-        <div class="controls">
-          <button id="btn-clear" type="button">Clear</button>
-          <button id="btn-stop" type="button" disabled>Stop</button>
-          <button id="btn-send" type="submit" class="primary">Send</button>
+        <div class="table-wrap" id="slotsTableWrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>Slot</th>
+                <th>State</th>
+                <th>Model / Request</th>
+                <th>Ctx (Used / Cap)</th>
+                <th>KV Hit</th>
+                <th>tok/s</th>
+                <th>TTFT</th>
+                <th>Progress</th>
+              </tr>
+            </thead>
+            <tbody id="slotsTableBody">
+              <tr><td colspan="8" class="empty-row">Waiting for /slots telemetry…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="empty-row empty-box" id="slotsEmptyMsg">Waiting for /slots telemetry…</div>
+      </article>
+
+      <!-- Snapshot Summary Row -->
+      <div class="grid-3">
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Doctor Health</span>
+            <button type="button" class="btn btn-xs" data-jump="diagnostics">Open</button>
+          </div>
+          <div class="card-note" id="overviewDoctorSum">Run or poll b70 doctor --json to inspect NEO, ze_loader.dll, ASPM, and WHEA 17.</div>
+        </article>
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">P2P Mesh (/v1/p2p/peers)</span>
+            <button type="button" class="btn btn-xs" data-jump="diagnostics">Inspect</button>
+          </div>
+          <div class="card-note" id="overviewPeersSum">No peer snapshot yet. Graceful offline state.</div>
+        </article>
+        <article class="card">
+          <div class="card-head">
+            <span class="card-label">Client Wiring</span>
+            <button type="button" class="btn btn-xs" data-jump="config">Snippets</button>
+          </div>
+          <div class="card-note">1-click configs for Claude Code (no /v1), Codex CLI v0.118+, OpenCode, Cline, Odysseus, and Social Stream Ninja.</div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ================= VIEW 2: DIAGNOSTICS & FIT ================= -->
+    <section class="view" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" hidden>
+      <!-- b70 doctor --json -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Diagnostics (b70 doctor --json)</h2>
+            <div class="card-note">Driver floor (NEO &gt;= 26.44 / Win11 8976 &amp; 9261 WHQL), ze_loader.dll, PCIe/ASPM, WHEA 17, commit formula &amp; cache hygiene.</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;">
+            <span class="pill" id="doctorBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+            <button type="button" class="btn btn-xs" id="btnToggleDoctorPaste">Paste JSON</button>
+          </div>
+        </div>
+        <div id="doctorPasteBox" hidden style="display:none;flex-direction:column;gap:8px;">
+          <textarea id="doctorPasteInput" class="textarea" placeholder='Paste redacted output of "b70 doctor --json" here to inspect offline…'></textarea>
+          <div style="display:flex;gap:6px;justify-content:flex-end;">
+            <button type="button" class="btn btn-xs" id="btnDoctorClear">Clear</button>
+            <button type="button" class="btn btn-xs btn-primary" id="btnDoctorParse">Load JSON</button>
+          </div>
+        </div>
+        <div class="grid-doc" id="doctorCardsGrid"></div>
+      </article>
+
+      <!-- Interactive /v1/fit Checker -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Hardware Fit Checker (/v1/fit)</h2>
+            <div class="card-note">Pre-flight VRAM, RAM, and Win11 WDDM commit estimate before pulling or loading a checkpoint.</div>
+          </div>
+          <span class="pill" id="fitBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+        </div>
+        <form id="fitForm" class="form-grid">
+          <div class="field">
+            <label for="fitModel">Model / Preset</label>
+            <input type="text" id="fitModel" class="input" value="qwen4-35b-a3b-b70">
+          </div>
+          <div class="field">
+            <label for="fitCtx">Context (tokens)</label>
+            <select id="fitCtx" class="select">
+              <option value="8192">8,192</option>
+              <option value="32768" selected>32,768</option>
+              <option value="65536">65,536</option>
+              <option value="131072">131,072</option>
+              <option value="262144">262,144</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fitKv">KV Precision</label>
+            <select id="fitKv" class="select">
+              <option value="fp16" selected>FP16 (Lossless)</option>
+              <option value="q8_0">Q8_0 (Balanced)</option>
+              <option value="fp4">FP4 (Lossy opt-in)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fitSlots">Slots</label>
+            <select id="fitSlots" class="select">
+              <option value="1" selected>1</option>
+              <option value="2">2</option>
+              <option value="4">4</option>
+              <option value="8">8</option>
+            </select>
+          </div>
+          <div class="field">
+            <button type="submit" class="btn btn-primary" style="height:34px;">Check /v1/fit</button>
+          </div>
+        </form>
+        <div id="fitResultBox" class="kv-list"></div>
+        <div class="callout">
+          Win11 WDDM commit calibration (Dell T2 R6): <code>ceil(1.011 * (vram_mib + vmm_reserved_va_mib) + hpc_budget_mib + 1000)</code>.
+          Never mix unverified tok/s claims when offline.
+        </div>
+      </article>
+
+      <!-- P2P Peers Table -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Encrypted P2P Mesh (/v1/p2p/peers)</h2>
+            <div class="card-note">Whole-request ninja-p2p bridge peers (schema: arcane-cap-v1).</div>
+          </div>
+          <span class="pill" id="peersBadge" role="status" aria-live="polite" aria-atomic="true">waiting</span>
+        </div>
+        <div class="table-wrap" id="peersTableWrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>Peer ID</th>
+                <th>Trust Tier</th>
+                <th>RTT</th>
+                <th>Active Models</th>
+                <th>Free VRAM</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="peersTableBody">
+              <tr><td colspan="6" class="empty-row">Waiting for /v1/p2p/peers…</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="empty-row empty-box" id="peersEmptyMsg">Waiting for /v1/p2p/peers…</div>
+        <div class="callout warn">
+          Privacy note: Tier 0 (pinned DTLS / LAN) and Tier 1 (password room) stay private. Tier 2 U-split inference (k=4) enforces <code>uSplitMinK &gt;= 4</code> but can still leak partial tokens/activations — keep secrets on Tier 0.
+        </div>
+      </article>
+    </section>
+
+    <!-- ================= VIEW 3: CONFIG & CONNECT ================= -->
+    <section class="view" id="view-config" role="tabpanel" aria-labelledby="tab-config" hidden>
+      <div class="grid-2">
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Runtime Flags &amp; Environment</h2>
+              <div class="card-note">Read-only snapshot from /props and /health (secrets redacted).</div>
+            </div>
+            <span class="pill" id="propsBadge">waiting</span>
+          </div>
+          <div id="flagsKvList" class="kv-list"></div>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">Loaded Models (/v1/models)</h2>
+              <div class="card-note">Select the target model used inside Connect Apps snippets &amp; smoke tests.</div>
+            </div>
+            <span class="pill" id="modelsBadge">waiting</span>
+          </div>
+          <div id="modelsKvList" class="kv-list"></div>
+        </article>
+      </div>
+
+      <!-- Connect Apps -->
+      <article class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">Connect Apps (1-Click Local Configs)</h2>
+            <div class="card-note">Loopback / Docker-alias presets with zero external URLs or CDN references.</div>
+          </div>
+          <div class="field" style="width:240px;">
+            <label for="connectBaseInput">Server Origin</label>
+            <input type="text" id="connectBaseInput" class="input" value="http://127.0.0.1:8001">
+          </div>
+        </div>
+        <div class="tab-row" id="connectTabs" role="tablist" aria-label="Client apps">
+          <button type="button" class="tab-btn" id="tab-app-claude_code" role="tab" data-app="claude_code" aria-selected="true" aria-controls="connectSnippetPanel" tabindex="0">Claude Code</button>
+          <button type="button" class="tab-btn" id="tab-app-codex" role="tab" data-app="codex" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Codex CLI v0.118+</button>
+          <button type="button" class="tab-btn" id="tab-app-opencode" role="tab" data-app="opencode" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">OpenCode</button>
+          <button type="button" class="tab-btn" id="tab-app-cline" role="tab" data-app="cline" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Cline</button>
+          <button type="button" class="tab-btn" id="tab-app-odysseus" role="tab" data-app="odysseus" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Odysseus</button>
+          <button type="button" class="tab-btn" id="tab-app-ssn" role="tab" data-app="ssn" aria-selected="false" aria-controls="connectSnippetPanel" tabindex="-1">Social Stream Ninja</button>
+        </div>
+        <div id="connectSnippetPanel" role="tabpanel" aria-labelledby="tab-app-claude_code" style="display:flex;flex-direction:column;gap:10px;">
+          <div id="connectCallout" class="callout"></div>
+          <div class="code-block">
+            <div class="code-head">
+              <span id="connectTargetPath">~/.claude/settings.json</span>
+              <button type="button" class="btn btn-xs" id="btnCopyConnect">Copy</button>
+            </div>
+            <pre id="connectSnippet"></pre>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span>Arcane Engine Oversight Console &middot; Zero-CDN &middot; Strict CSP</span>
+    <span id="footOrigin">Same-origin API &middot; Prompting &amp; Studio live in Arcane Desktop</span>
+  </footer>
+</div>
+
+<!-- Secondary Compact Drawer: Quick Smoke Test -->
+<div class="backdrop" id="smokeDrawer" role="dialog" aria-modal="true" aria-labelledby="smokeTitle" hidden>
+  <div class="drawer">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title" id="smokeTitle">Quick Smoke Test</h2>
+        <p class="panel-sub">Minimal endpoint sanity check (POST /v1/chat/completions).</p>
+      </div>
+      <button type="button" class="btn btn-icon" data-close="smokeDrawer" aria-label="Close Quick Smoke Test">&times;</button>
+    </div>
+    <div class="panel-body">
+      <div class="callout">
+        <strong>Note:</strong> This console is for oversight &amp; config only. <strong>Arcane Desktop</strong> is the full prompting, vision, Live Omni, and Studio UI.
+      </div>
+      <div class="field">
+        <label for="smokeModel">Target Model</label>
+        <input type="text" id="smokeModel" class="input" value="default">
+      </div>
+      <div class="field">
+        <label for="smokePrompt">Tiny Prompt</label>
+        <textarea id="smokePrompt" class="textarea">Reply with OK and the active model name.</textarea>
+      </div>
+      <div style="display:flex;gap:10px;align-items:flex-end;">
+        <div class="field" style="width:120px;">
+          <label for="smokeMaxTok">max_tokens</label>
+          <input type="number" id="smokeMaxTok" class="input" value="64" min="1" max="512">
+        </div>
+        <button type="button" class="btn" id="btnSmokeThink" aria-pressed="false" style="height:34px;">Think: off</button>
+        <button type="button" class="btn btn-danger" id="btnSmokeStop" style="height:34px;" hidden>Stop</button>
+        <button type="button" class="btn btn-primary" id="btnSmokeRun" style="height:34px;flex:1;">Run Smoke</button>
+      </div>
+      <div class="pill-row">
+        <span class="pill" id="smokeStatusBadge" role="status" aria-live="polite" aria-atomic="true">idle</span>
+        <span class="pill">TTFT <strong id="smokeTtft">—</strong></span>
+        <span class="pill">Speed <strong id="smokeTps">—</strong></span>
+        <span class="pill">Tokens <strong id="smokeToks">—</strong></span>
+      </div>
+      <div class="smoke-out" id="smokeOutput">Output appears here as plain escaped text.</div>
+    </div>
+  </div>
+</div>
+
+<!-- Modal: --api-key (sessionStorage only) -->
+<div class="backdrop center" id="apiKeyModal" role="dialog" aria-modal="true" aria-labelledby="apiKeyTitle" hidden>
+  <div class="modal-card">
+    <div class="panel-head">
+      <div>
+        <h2 class="panel-title" id="apiKeyTitle">Server API Key (--api-key)</h2>
+        <p class="panel-sub">Stored in sessionStorage for this browser tab only.</p>
+      </div>
+      <button type="button" class="btn btn-icon" data-close="apiKeyModal" aria-label="Close API Key modal">&times;</button>
+    </div>
+    <div class="panel-body">
+      <div class="field">
+        <label for="apiKeyInput">Bearer Token (B70_API_KEY)</label>
+        <div style="display:flex;gap:6px;">
+          <input type="password" id="apiKeyInput" class="input" placeholder="Optional on 127.0.0.1 loopback" autocomplete="off">
+          <button type="button" class="btn" id="btnToggleKeyVis" style="height:34px;">Show</button>
         </div>
       </div>
-    </form>
-  </section>
-</main>
-<script>
-(function () {
-  "use strict";
-  const el = (id) => document.getElementById(id);
-  const statusPill = el("status-pill");
-  const tokenInput = el("api-token");
-  const modelSelect = el("model-select");
-  const errBanner = el("err-banner");
-  const modelStat = el("model-stat");
-  const runtimeSub = el("runtime-sub");
-  const wcbStat = el("wcb-stat");
-  const wcbSub = el("wcb-sub");
-  const mtpStat = el("mtp-stat");
-  const mtpSub = el("mtp-sub");
-  const loraStat = el("lora-stat");
-  const loraSub = el("lora-sub");
-  const slotsBody = el("slots-body");
-  const chatLog = el("chat-log");
-  const chatForm = el("chat-form");
-  const promptInput = el("prompt-input");
-  const chkStream = el("chk-stream");
-  const chkThink = el("chk-think");
-  const chatMeta = el("chat-meta");
-  const btnSend = el("btn-send");
-  const btnStop = el("btn-stop");
-  const btnClear = el("btn-clear");
-  const btnApply = el("btn-apply");
+      <div class="callout">
+        Sent solely as <code>Authorization: Bearer &lt;token&gt;</code> to same-origin endpoints. Never persisted to disk or sent to external origins.
+      </div>
+      <div id="apiKeyTestOut" role="status" aria-live="polite" style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted);"></div>
+      <div style="display:flex;justify-content:space-between;gap:8px;">
+        <button type="button" class="btn" id="btnClearKey">Clear</button>
+        <div style="display:flex;gap:6px;">
+          <button type="button" class="btn" id="btnTestKey">Test /v1/models</button>
+          <button type="button" class="btn btn-primary" id="btnSaveKey">Save</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 
-  let history = [];
-  let activeAbort = null;
-  let activeModel = "";
+<script>
+"use strict";
+
+/* =========================================================================
+ * Arcane Engine Oversight Console — Strict Safe DOM (zero untrusted markup)
+ * ========================================================================= */
+
+const STORAGE_KEY_API = "arcane_engine_console_api_key";
+const STORAGE_KEY_THEME = "arcane_engine_console_theme";
+
+const state = {
+  activeView: "overview",
+  activeAppTab: "claude_code",
+  activeModel: "default",
+  models: [],
+  engineOnline: false,
+  smokeThink: false,
+  smokeAbort: null,
+  pollTimer: null,
+};
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, props, children) {
+  const node = document.createElement(tag);
+  if (props) {
+    for (const [k, v] of Object.entries(props)) {
+      if (v === undefined || v === null || v === false) continue;
+      if (k === "className") node.className = String(v);
+      else if (k === "text") node.textContent = String(v);
+      else if (k === "colSpan") node.setAttribute("colspan", String(v));
+      else if (k === "style" && typeof v === "object") {
+        for (const [sk, sv] of Object.entries(v)) node.style[sk] = String(sv);
+      } else if (k.startsWith("aria-") || k === "role" || k === "title" || k === "type" || k === "id") {
+        node.setAttribute(k, String(v));
+      }
+    }
+  }
+  if (children !== undefined && children !== null) {
+    const arr = Array.isArray(children) ? children : [children];
+    for (const c of arr) {
+      if (c === null || c === undefined || c === false) continue;
+      node.appendChild(typeof c === "string" ? document.createTextNode(c) : c);
+    }
+  }
+  return node;
+}
+
+function getApiKey() {
+  try { return sessionStorage.getItem(STORAGE_KEY_API) || ""; } catch { return ""; }
+}
+function setApiKey(val) {
+  try {
+    if (val) sessionStorage.setItem(STORAGE_KEY_API, val);
+    else sessionStorage.removeItem(STORAGE_KEY_API);
+  } catch { /* ignore */ }
+  $("keyDot").className = "dot" + (getApiKey() ? " ok" : "");
+}
+
+function authHeaders(extra) {
+  const h = Object.assign({}, extra || {});
+  const tok = getApiKey();
+  if (tok) h["Authorization"] = "Bearer " + tok;
+  return h;
+}
+
+function apiOrigin() {
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    return window.location.origin;
+  }
+  return "http://127.0.0.1:8001";
+}
+
+function copyText(text, btn) {
+  const orig = btn ? btn.textContent : "";
+  const done = () => {
+    if (!btn) return;
+    btn.textContent = "Copied";
+    setTimeout(() => { btn.textContent = orig; }, 1400);
+  };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
+  } else {
+    fallbackCopy(text, done);
+  }
+}
+function fallbackCopy(text, cb) {
+  const ta = el("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "readonly");
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch { /* ignore */ }
+  document.body.removeChild(ta);
+  if (cb) cb();
+}
+
+function setPill(id, text, level) {
+  const p = $(id);
+  if (!p) return;
+  p.textContent = text;
+  p.className = "pill" + (level ? " pill-" + level : "");
+}
+
+function statusLevel(raw) {
+  const s = String(raw || "").toLowerCase();
+  if (/fail|critical|error|fatal|bad|red|oom|uncorrected|block|no_fit/.test(s)) return "bad";
+  if (/warn|tight|amber|orange|degrad|missing|offline|stale|capped|stream|nvme/.test(s)) return "warn";
+  if (/ok|pass|ready|green|healthy|clean|full_vram/.test(s)) return "ok";
+  return "";
+}
+
+function fmtBytesMiB(mib) {
+  if (mib === null || mib === undefined || mib === "") return "\u2014";
+  const n = Number(mib);
+  if (!Number.isFinite(n) || n < 0) return "\u2014";
+  if (n >= 1024) return (n / 1024).toFixed(2) + " GiB";
+  return Math.round(n) + " MiB";
+}
+
+function updateMeter(barId, textId, used, total) {
+  const u = Number(used);
+  const t = Number(total);
+  const bar = $(barId);
+  const txt = $(textId);
+  if (!Number.isFinite(u) || !Number.isFinite(t) || t <= 0) {
+    bar.style.width = "0%";
+    bar.className = "meter-fill";
+    txt.textContent = "\u2014";
+    return;
+  }
+  const pct = Math.max(0, Math.min(100, (u / t) * 100));
+  bar.style.width = pct.toFixed(1) + "%";
+  bar.className = "meter-fill" + (pct >= 92 ? " bad" : (pct >= 80 ? " warn" : ""));
+  txt.textContent = fmtBytesMiB(u) + " / " + fmtBytesMiB(t) + " (" + Math.round(pct) + "%)";
+}
+
+/* ---------- Pure Renderers (tested directly in Node XSS harness!) ---------- */
+function renderKvRows(container, rows) {
+  container.replaceChildren();
+  if (!rows || rows.length === 0) {
+    container.appendChild(el("div", { className: "card-note", text: "No fields reported." }));
+    return;
+  }
+  for (const [k, v] of rows) {
+    const valStr = typeof v === "object" && v !== null ? JSON.stringify(v) : String(v ?? "\u2014");
+    container.appendChild(el("div", { className: "kv-row" }, [
+      el("span", { className: "kv-k", text: String(k) }),
+      el("span", { className: "kv-v", text: valStr }),
+    ]));
+  }
+}
+
+function renderSlotsTable(tbody, slots) {
+  tbody.replaceChildren();
+  const isMainSlots = tbody && tbody.id === "slotsTableBody";
+  const wrap = isMainSlots ? $("slotsTableWrap") : null;
+  const emptyBox = isMainSlots ? $("slotsEmptyMsg") : null;
+  if (!Array.isArray(slots) || slots.length === 0) {
+    const msg = "No active slots reported (offline or idle).";
+    tbody.appendChild(el("tr", null, el("td", { colSpan: 8, className: "empty-row", text: msg })));
+    if (wrap) wrap.hidden = true;
+    if (emptyBox) { emptyBox.textContent = msg; emptyBox.hidden = false; }
+    return;
+  }
+  if (wrap) wrap.hidden = false;
+  if (emptyBox) emptyBox.hidden = true;
+  for (const s of slots) {
+    const st = String(s.state || (s.is_processing ? "running" : "idle"));
+    const lv = /error|fault|hang/i.test(st) ? "bad" : (/prefill|decode|run/i.test(st) ? "ok" : "");
+    const used = s.n_ctx_used ?? s.tokens_used ?? s.n_past ?? "\u2014";
+    const cap = s.n_ctx ?? s.ctx_cap ?? "\u2014";
+    const hit = s.kv_hit_pct !== undefined ? Number(s.kv_hit_pct).toFixed(1) + "%" : "\u2014";
+    const tps = s.tok_s !== undefined ? Number(s.tok_s).toFixed(1) : "\u2014";
+    const ttft = s.ttft_ms !== undefined ? Math.round(Number(s.ttft_ms)) + " ms" : "\u2014";
+    const prog = s.prompt_progress && s.prompt_progress.total
+      ? Math.round((Number(s.prompt_progress.processed || 0) / Number(s.prompt_progress.total)) * 100) + "%"
+      : (s.progress_pct !== undefined ? Math.round(Number(s.progress_pct)) + "%" : "\u2014");
+    tbody.appendChild(el("tr", null, [
+      el("td", { className: "mono", text: String(s.id ?? s.slot_id ?? "?") }),
+      el("td", null, el("span", { className: "pill" + (lv ? " pill-" + lv : ""), text: st })),
+      el("td", { className: "mono", text: String(s.model || s.task_id || "\u2014") }),
+      el("td", { className: "mono", text: String(used) + " / " + String(cap) }),
+      el("td", { className: "mono", text: hit }),
+      el("td", { className: "mono", text: tps }),
+      el("td", { className: "mono", text: ttft }),
+      el("td", { className: "mono", text: prog }),
+    ]));
+  }
+}
+
+function renderPeersTable(tbody, peerData) {
+  tbody.replaceChildren();
+  const isMainPeers = tbody && tbody.id === "peersTableBody";
+  const wrap = isMainPeers ? $("peersTableWrap") : null;
+  const emptyBox = isMainPeers ? $("peersEmptyMsg") : null;
+  const peers = peerData && Array.isArray(peerData.peers) ? peerData.peers : [];
+  if (peers.length === 0) {
+    const msg = peerData
+      ? ("Schema " + String(peerData.schema || "arcane-cap-v1") + " \u00B7 " + (peerData.enabled ? "0 remote peers connected." : "P2P bridge disabled."))
+      : "Endpoint /v1/p2p/peers unavailable (offline).";
+    tbody.appendChild(el("tr", null, el("td", { colSpan: 6, className: "empty-row", text: msg })));
+    if (wrap) wrap.hidden = true;
+    if (emptyBox) { emptyBox.textContent = msg; emptyBox.hidden = false; }
+    return;
+  }
+  if (wrap) wrap.hidden = false;
+  if (emptyBox) emptyBox.hidden = true;
+  const privacyLabels = {
+    tier0_pinned_lan: { text: "Tier 0 \u00B7 LAN", lv: "ok" },
+    tier1_trusted_room: { text: "Tier 1 \u00B7 Room", lv: "" },
+    tier2_usplit_swarm: { text: "Tier 2 \u00B7 U-split", lv: "warn" },
+  };
+  for (const p of peers) {
+    let tierText = "\u2014";
+    let tierLv = "";
+    if (p.privacyMode && typeof p.privacyMode === "string") {
+      const mapped = privacyLabels[p.privacyMode];
+      if (mapped) {
+        tierText = mapped.text;
+        tierLv = mapped.lv;
+      } else {
+        tierText = p.privacyMode;
+        tierLv = /tier0/i.test(p.privacyMode) ? "ok" : (/tier2/i.test(p.privacyMode) ? "warn" : "");
+      }
+    } else if (p.trustTier !== undefined && p.trustTier !== null) {
+      tierText = "Tier " + String(p.trustTier);
+      tierLv = String(p.trustTier) === "0" ? "ok" : (String(p.trustTier) === "2" ? "warn" : "");
+    } else if (p.trust_tier !== undefined && p.trust_tier !== null) {
+      tierText = "Tier " + String(p.trust_tier);
+      tierLv = String(p.trust_tier) === "0" ? "ok" : (String(p.trust_tier) === "2" ? "warn" : "");
+    }
+
+    const rttText = p.rttMs !== undefined && p.rttMs !== null
+      ? String(p.rttMs) + " ms"
+      : (p.latencyClass ? String(p.latencyClass) : "\u2014");
+
+    let modelsText = "idle";
+    if (Array.isArray(p.activeModels)) {
+      const names = p.activeModels.map((m) => {
+        if (m && typeof m === "object") return String(m.id || m.name || m.model || "");
+        return String(m ?? "");
+      }).filter(Boolean);
+      modelsText = names.length > 0 ? names.join(", ") : "idle";
+    } else if (p.activeModels && typeof p.activeModels === "object") {
+      modelsText = String(p.activeModels.id || p.activeModels.name || "idle");
+    } else if (p.activeModels) {
+      modelsText = String(p.activeModels);
+    }
+
+    let vramMb = null;
+    if (Array.isArray(p.gpus) && p.gpus.length > 0) {
+      let sum = 0;
+      let found = false;
+      for (const g of p.gpus) {
+        if (g && typeof g === "object" && g.vramFreeMb !== undefined && g.vramFreeMb !== null && Number.isFinite(Number(g.vramFreeMb))) {
+          sum += Number(g.vramFreeMb);
+          found = true;
+        }
+      }
+      if (found) vramMb = sum;
+    }
+    if (vramMb === null) {
+      if (p.vramFreeMb !== undefined && p.vramFreeMb !== null) vramMb = p.vramFreeMb;
+      else if (p.vramFreeMiB !== undefined && p.vramFreeMiB !== null) vramMb = p.vramFreeMiB;
+    }
+
+    const pausedReason = p.quota && typeof p.quota === "object" ? p.quota.pausedReason : null;
+    const statusText = pausedReason
+      ? ("paused: " + String(pausedReason))
+      : String(p.status || "online");
+
+    tbody.appendChild(el("tr", null, [
+      el("td", { className: "mono", text: String(p.peerId || p.id || "peer") }),
+      el("td", null, el("span", { className: "pill" + (tierLv ? " pill-" + tierLv : ""), text: tierText })),
+      el("td", { className: "mono", text: rttText }),
+      el("td", { className: "mono", text: modelsText }),
+      el("td", { className: "mono", text: vramMb !== null ? fmtBytesMiB(vramMb) : "\u2014" }),
+      el("td", { className: "mono", text: statusText }),
+    ]));
+  }
+}
+
+function normalizeDoctorChecks(doc) {
+  if (!doc || typeof doc !== "object") return [];
+  const isV2 = doc.schema_version === "arcane.doctor.v2" || Array.isArray(doc.findings);
+  if (isV2) {
+    const out = [];
+    if (doc.overall_status !== undefined) {
+      const meta = [];
+      if (doc.schema_version) meta.push(String(doc.schema_version));
+      if (doc.arcane_version) meta.push("v" + String(doc.arcane_version));
+      if (doc.recommended_gpu_bdf) meta.push("gpu " + String(doc.recommended_gpu_bdf));
+      if (doc.generated_at_utc) meta.push(String(doc.generated_at_utc));
+      out.push({
+        name: "overall_status",
+        status: String(doc.overall_status),
+        detail: meta.join(" \u00B7 ") || "Doctor v2 report",
+      });
+    }
+    if (doc.runtime && typeof doc.runtime === "object") {
+      if (doc.runtime.neo && typeof doc.runtime.neo === "object") {
+        const neo = doc.runtime.neo;
+        out.push({
+          name: "runtime.neo",
+          status: neo.meets_floor === false ? "fail" : (neo.nemochonk_loop_risk ? "warn" : "ok"),
+          detail: "NEO " + String(neo.version || "\u2014") +
+            (neo.igc_version ? " \u00B7 IGC " + String(neo.igc_version) : "") +
+            (neo.floor_version ? " (floor " + String(neo.floor_version) + ")" : ""),
+        });
+      }
+      if (doc.runtime.win11_driver && typeof doc.runtime.win11_driver === "object") {
+        const drv = doc.runtime.win11_driver;
+        out.push({
+          name: "runtime.win11_driver",
+          status: (drv.meets_floor === false || drv.bsod_0xd1_risk) ? "fail" : (drv.beta_9261_collision_risk ? "warn" : "ok"),
+          detail: String(drv.version || "\u2014") + " (" + String(drv.branch || "unknown") + ")" +
+            (drv.whql_9261_verified === true ? " \u00B7 WHQL verified" : ""),
+        });
+      }
+      if (doc.runtime.ze_loader_check && typeof doc.runtime.ze_loader_check === "object") {
+        const ze = doc.runtime.ze_loader_check;
+        const bad = ze.stale_system32_v123 || ze.openvino_conflict_194267;
+        out.push({
+          name: "runtime.ze_loader_check",
+          status: bad ? "fail" : (ze.bundled_pinned ? "ok" : "warn"),
+          detail: String(ze.version || "\u2014") + " \u00B7 " + String(ze.resolved_path || "\u2014"),
+        });
+      }
+    }
+    if (doc.cache && typeof doc.cache === "object" && doc.cache.status) {
+      out.push({
+        name: "cache",
+        status: String(doc.cache.status),
+        detail: "NEO_CACHE_PERSISTENT=" + String(doc.cache.neo_cache_persistent ?? "\u2014") +
+          ", writable=" + String(Boolean(doc.cache.neo_cache_dir_writable)) +
+          (doc.cache.cold_load_risk ? " (cold-load risk)" : ""),
+      });
+    }
+    if (doc.config_audit && typeof doc.config_audit === "object" && doc.config_audit.predicted_wddm_commit_mib !== undefined) {
+      const ca = doc.config_audit;
+      out.push({
+        name: "config_audit",
+        status: ca.cap_refusal_exit_code && ca.cap_refusal_exit_code >= 1 ? "ok" : "warn",
+        detail: "commit_pred=" + fmtBytesMiB(ca.predicted_wddm_commit_mib) +
+          ", vmm_reserved_va=" + fmtBytesMiB(ca.vmm_reserved_va_mib) +
+          ", hpc_budget=" + fmtBytesMiB(ca.hpc_budget_mib),
+      });
+    }
+    if (doc.hang_isolation && typeof doc.hang_isolation === "object" && doc.hang_isolation.state) {
+      const hi = doc.hang_isolation;
+      out.push({
+        name: "hang_isolation",
+        status: hi.state === "healthy" ? "ok" : (hi.state === "fault_latched_503" ? "fail" : "warn"),
+        detail: String(hi.state) + (hi.last_fault_reason ? " \u00B7 " + String(hi.last_fault_reason) : ""),
+      });
+    }
+    if (Array.isArray(doc.findings)) {
+      for (const f of doc.findings) {
+        if (!f || typeof f !== "object") continue;
+        const header = (f.component ? String(f.component) + ": " : "") + String(f.code || "finding");
+        const parts = [];
+        if (f.gpu_bdf) parts.push("[" + String(f.gpu_bdf) + "]");
+        if (f.message) parts.push(String(f.message));
+        if (f.remediation) parts.push("Remediation: " + String(f.remediation));
+        out.push({
+          name: header,
+          status: String(f.severity || "info"),
+          detail: parts.join(" "),
+        });
+      }
+    }
+    if (out.length === 0 && doc.schema_version) {
+      out.push({ name: "overall_status", status: "info", detail: String(doc.schema_version) + " (0 findings)" });
+    }
+    return out;
+  }
+  if (Array.isArray(doc.checks)) {
+    return doc.checks.map((c) => ({
+      name: String(c.name || c.id || c.code || "check"),
+      status: String(c.status || c.severity || (c.ok === true ? "pass" : (c.ok === false ? "warn" : "info"))),
+      detail: String(c.detail || c.message || c.summary || ""),
+    }));
+  }
+  const out = [];
+  for (const [k, v] of Object.entries(doc)) {
+    if (k === "schema" || k === "schema_version" || k === "timestamp" || k === "generated_at_utc" || k === "redacted") continue;
+    if (Array.isArray(v)) {
+      const items = v.map((item) => (item && typeof item === "object")
+        ? String(item.code || item.name || item.id || item.message || JSON.stringify(item))
+        : String(item));
+      out.push({ name: k, status: "info", detail: items.join(", ") || "(empty)" });
+    } else if (v && typeof v === "object") {
+      out.push({
+        name: k,
+        status: String(v.status || v.severity || (v.ok === true ? "pass" : (v.ok === false ? "warn" : "info"))),
+        detail: String(v.detail || v.message || JSON.stringify(v)),
+      });
+    } else {
+      out.push({ name: k, status: "info", detail: String(v) });
+    }
+  }
+  return out;
+}
+
+function renderDoctorCards(grid, doc) {
+  grid.replaceChildren();
+  const checks = normalizeDoctorChecks(doc);
+  if (checks.length === 0) {
+    const placeholders = [
+      ["Driver / NEO Floor", "offline", "Expected: Linux NEO >= 26.44.40734.8 or Win11 8976 Pro / 9261 WHQL."],
+      ["ze_loader.dll Path", "offline", "Verify bundled loader (>= 1.34) overrides System32 v1.2.3."],
+      ["PCIe Link / ASPM / ReBAR", "offline", "Flag x1/Gen1 downgrade or disabled Resizable BAR."],
+      ["WHEA 17 / Uncorrected", "offline", "Distinguish cold-ramp ID 17 bursts from fatal 18/19/47."],
+      ["WDDM Commit & Pagefile", "offline", "Uses Dell T2 R6 formula incl. VMM reserved VA."],
+      ["NEO Cache & L0 V2 Guard", "offline", "NEO_CACHE_PERSISTENT=1, SYCL_UR_USE_LEVEL_ZERO_V2=0."],
+    ];
+    for (const [name, st, detail] of placeholders) {
+      grid.appendChild(el("div", { className: "doc-card" }, [
+        el("div", { className: "doc-top" }, [
+          el("span", { className: "doc-name", text: name }),
+          el("span", { className: "pill", text: st }),
+        ]),
+        el("div", { className: "doc-detail", text: detail }),
+      ]));
+    }
+    return { pass: 0, warn: 0, fail: 0, offline: true };
+  }
+
+  let pass = 0, warn = 0, fail = 0;
+  for (const c of checks) {
+    const lv = statusLevel(c.status);
+    if (lv === "ok" && String(c.status || "").toLowerCase() !== "info") pass++;
+    else if (lv === "bad") fail++;
+    else if (lv === "warn") warn++;
+    grid.appendChild(el("div", { className: "doc-card" }, [
+      el("div", { className: "doc-top" }, [
+        el("span", { className: "doc-name", text: c.name }),
+        el("span", { className: "pill" + (lv ? " pill-" + lv : ""), text: c.status }),
+      ]),
+      el("div", { className: "doc-detail", text: c.detail }),
+    ]));
+  }
+  return { pass, warn, fail, offline: false };
+}
+
+/* ---------- Connect Apps (Zero External URLs!) ---------- */
+function cleanOriginInput() {
+  const raw = ($("connectBaseInput").value || "").trim().replace(/\/+$/, "");
+  if (/^http:\/\/[A-Za-z0-9._-]+(?::\d+)?$/i.test(raw)) return raw;
+  return apiOrigin();
+}
+
+function buildConnectSpec(appId) {
+  const root = cleanOriginInput();
+  const v1 = root + "/v1";
+  const dockerV1 = root.replace(/127\.0\.0\.1|localhost/i, "host.docker.internal") + "/v1";
+  const model = state.activeModel || "default";
+
+  const specs = {
+    claude_code: {
+      path: "~/.claude/settings.json",
+      warn: true,
+      note: "CRITICAL: Do NOT add /v1 to ANTHROPIC_BASE_URL — Claude Code appends /v1/messages?beta=true itself. Set a dummy non-empty token to avoid falling back to cloud quota.",
+      body: JSON.stringify({
+        env: {
+          ANTHROPIC_BASE_URL: root,
+          ANTHROPIC_AUTH_TOKEN: "${B70_API_KEY}",
+          ANTHROPIC_MODEL: model,
+        },
+      }, null, 2),
+    },
+    codex: {
+      path: "~/.codex/config.toml (user-level only)",
+      warn: false,
+      note: "Codex CLI v0.118+ removed wire_api = \"chat\" and requires POST /v1/responses (MUST include /v1). Only real JSON response.* SSE events reset stream_idle_timeout_ms (not : ping).",
+      body: [
+        "# User-level ~/.codex/config.toml (project .codex ignores providers)",
+        'model = "' + model + '"',
+        'model_provider = "arcane"',
+        "",
+        "[model_providers.arcane]",
+        'name = "Arcane Local"',
+        'base_url = "' + v1 + '"',
+        'wire_api = "responses"',
+        'env_key = "B70_API_KEY"',
+        "stream_idle_timeout_ms = 600000",
+      ].join("\n"),
+    },
+    opencode: {
+      path: "opencode.jsonc",
+      warn: false,
+      note: "Zero-CDN offline preset (external $schema intentionally omitted). Enables reasoning_content replay, finish_reason enforcement, and stream usage.",
+      body: JSON.stringify({
+        update: "disable",
+        provider: {
+          arcane: {
+            npm: "@opencode/ai/providers/openai-compatible",
+            name: "Arcane Local",
+            options: {
+              baseURL: v1,
+              apiKey: "{env:B70_API_KEY}",
+              headerTimeout: 300000,
+              chunkTimeout: 900000,
+            },
+            compatibility: {
+              reasoningField: "reasoning_content",
+              requireReasoning: true,
+              requireFinishReason: true,
+              streamUsage: true,
+            },
+            models: { [model]: { name: model, tools: true, reasoning: true } },
+          },
+        },
+      }, null, 2),
+    },
+    cline: {
+      path: "~/.cline/data/settings/cline_settings.json",
+      warn: false,
+      note: "BYOK preset with compact prompt enabled for local <=64K context windows. Keep MCP entries isolated in cline_mcp_settings.json.",
+      body: JSON.stringify({
+        "cline.apiProvider": "openai",
+        "cline.openAiBaseUrl": v1,
+        "cline.openAiApiKey": "${B70_API_KEY}",
+        "cline.openAiModelId": model,
+        "cline.useCompactPrompt": true,
+        "cline.enableNativeToolCalling": true,
+        "cline.openAiModelInfo": {
+          supportsPromptCache: true,
+          supportsReasoningEffort: true,
+        },
+      }, null, 2),
+    },
+    odysseus: {
+      path: "docker-compose.arcane.yml (Odysseus >= v1.0.9)",
+      warn: false,
+      note: "Dockerized Odysseus connects via host.docker.internal (bind 172.16.0.0/12 + B70_API_KEY). Keep --lora ajax-adapter-f32.gguf (scale 1.0) on Ajax-9B; honors think: false and reasoning_effort: \"none\".",
+      body: [
+        "# COMPOSE_FILE=docker-compose.yml:docker-compose.arcane.yml docker compose up -d",
+        "services:",
+        "  odysseus:",
+        "    environment:",
+        '      APP_BIND: "127.0.0.1"',
+        '      ARCANE_ENDPOINT_URL: "' + dockerV1 + '"',
+        '      OPENAI_API_KEY: "${B70_API_KEY}"',
+        "    extra_hosts:",
+        '      - "host.docker.internal:host-gateway"',
+        "",
+        "# model: ajax-9b | parser: qwen3_coder | co-host slot: ajax-router (0.8B)",
+      ].join("\n"),
+    },
+    ssn: {
+      path: "Social Stream Ninja (PNA / CORS & dock.html TTS)",
+      warn: false,
+      note: "Browser docks hitting loopback require CORS + Private Network Access (PNA) preflight headers from Arcane.",
+      body: [
+        "Required PNA / CORS headers:",
+        "  Access-Control-Allow-Origin: <your-dock-origin>",
+        "  Access-Control-Allow-Private-Network: true",
+        "  Access-Control-Allow-Headers: Content-Type, Authorization",
+        "",
+        "dock.html custom TTS query:",
+        "  dock.html?ttsprovider=customtts",
+        "    &openaiendpoint=" + root + "/v1/audio/speech",
+        "    &openaimodel=tts-1&voiceopenai=af_bella&openaiformat=wav",
+        "",
+        "LLM endpoint: " + v1 + "/chat/completions",
+      ].join("\n"),
+    },
+  };
+  return specs[appId] || specs.claude_code;
+}
+
+function renderConnectTab(appId) {
+  state.activeAppTab = appId;
+  document.querySelectorAll("#connectTabs .tab-btn").forEach((b) => {
+    const active = b.dataset.app === appId;
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
+  });
+  const panel = $("connectSnippetPanel");
+  if (panel && panel.setAttribute) panel.setAttribute("aria-labelledby", "tab-app-" + appId);
+  const spec = buildConnectSpec(appId);
+  $("connectTargetPath").textContent = spec.path;
+  $("connectSnippet").textContent = spec.body;
+  const c = $("connectCallout");
+  c.textContent = spec.note;
+  c.className = "callout" + (spec.warn ? " warn" : "");
+}
+
+/* ---------- Network Polling (Graceful Offline!) ---------- */
+async function safeFetchJson(path) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 3500);
+  try {
+    const resp = await fetch(path, { headers: authHeaders({ Accept: "application/json" }), signal: ctrl.signal });
+    if (!resp.ok) return { ok: false, status: resp.status, error: "HTTP " + resp.status };
+    const data = await resp.json();
+    return { ok: true, status: resp.status, data };
+  } catch (err) {
+    return { ok: false, status: 0, error: (err && err.name === "AbortError") ? "timeout" : "offline" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pollAll() {
+  const [healthR, propsR, slotsR, modelsR, peersR, doctorR] = await Promise.all([
+    safeFetchJson("/health"),
+    safeFetchJson("/props"),
+    safeFetchJson("/slots"),
+    safeFetchJson("/v1/models"),
+    safeFetchJson("/v1/p2p/peers"),
+    safeFetchJson("/v1/doctor"),
+  ]);
+
+  const anyOk = [healthR, propsR, slotsR, modelsR, peersR, doctorR].some((r) => r.ok);
+  state.engineOnline = healthR.ok;
+  $("connDot").className = "dot " + (anyOk ? "ok" : "warn");
+  $("connText").textContent = anyOk ? "Connected" : "Offline preview";
+  const now = new Date();
+  $("lastPollVal").textContent = now.toTimeString().slice(0, 8);
+
+  const health = healthR.ok && healthR.data && typeof healthR.data === "object" ? healthR.data : null;
+  const props = propsR.ok && propsR.data && typeof propsR.data === "object" ? propsR.data : null;
+
+  // Overview Strip
+  if (health || props) {
+    const hStatus = String((health && (health.status || health.state)) || "ready");
+    setPill("healthBadge", hStatus, statusLevel(hStatus) || "ok");
+    $("gpuModelVal").textContent = String((health && (health.gpu || health.device || health.sku)) || (props && props.gpu) || "Unknown GPU");
+    $("driverBadge").textContent = "NEO/Drv " + String((health && (health.neo_version || health.driver_version)) || "\u2014");
+    $("aspmBadge").textContent = "ASPM " + String((health && (health.aspm || health.pcie_link)) || "\u2014");
+    const fd = health && health.fault_delta !== undefined ? health.fault_delta : "\u2014";
+    $("faultVal").textContent = String(fd);
+    $("faultPill").className = "pill" + (Number(fd) > 0 ? " pill-bad" : (fd === 0 ? " pill-ok" : ""));
+
+    const vUsed = (health && health.vram_used_mib) ?? (props && props.vram_used_mib);
+    const vTot = (health && health.vram_total_mib) ?? (props && props.vram_total_mib);
+    const cUsed = (health && health.commit_used_mib) ?? (health && health.wddm_commit_mib);
+    const cTot = (health && health.commit_limit_mib);
+    updateMeter("vramBar", "vramText", vUsed, vTot);
+    updateMeter("commitBar", "commitText", cUsed, cTot);
+    setPill("memBadge", (health && health.pressure_state) ? String(health.pressure_state) : "ok", statusLevel(health && health.pressure_state));
+
+    const mode = String((health && health.quality_mode) || (props && props.quality_mode) || "Lossless");
+    $("modeVal").textContent = mode;
+    $("modePill").className = "pill" + (/speed|lossy|fp4/i.test(mode) ? " pill-warn" : " pill-ok");
+    const kv = String((health && health.kv_mode) || (props && props.kv_mode) || "FP16");
+    $("kvVal").textContent = kv;
+    $("kvPill").className = "pill" + (/fp4|lossy/i.test(kv) ? " pill-warn" : "");
+    $("loraVal").textContent = String((health && health.active_lora) || (props && props.lora) || "none");
+    const vis = (health && health.vision_enabled) || (props && props.vision_enabled);
+    $("visionVal").textContent = vis ? "on" : "off";
+
+    const tps = (health && (health.agg_tok_s ?? health.tok_s));
+    const ttft = (health && health.ttft_ms);
+    $("tpsVal").textContent = tps !== undefined ? Number(tps).toFixed(1) : "\u2014";
+    $("ttftVal").textContent = ttft !== undefined ? String(Math.round(Number(ttft))) : "\u2014";
+  } else {
+    setPill("healthBadge", "offline", "warn");
+    $("gpuModelVal").textContent = "No engine connected";
+    updateMeter("vramBar", "vramText", NaN, NaN);
+    updateMeter("commitBar", "commitText", NaN, NaN);
+    setPill("memBadge", "offline", "warn");
+    $("faultVal").textContent = "\u2014";
+  }
+
+  // Active Slots
+  const slotsArr = slotsR.ok ? (Array.isArray(slotsR.data) ? slotsR.data : (Array.isArray(slotsR.data && slotsR.data.slots) ? slotsR.data.slots : [])) : null;
+  renderSlotsTable($("slotsTableBody"), slotsArr || []);
+  $("slotCountVal").textContent = slotsArr ? String(slotsArr.length) : "0";
+  setPill("slotsStatusPill", slotsR.ok ? ((slotsArr ? slotsArr.length : 0) + " tracked") : slotsR.error, slotsR.ok ? "ok" : "warn");
+
+  // Models
+  const modelsArr = modelsR.ok && modelsR.data && Array.isArray(modelsR.data.data) ? modelsR.data.data : [];
+  state.models = modelsArr;
+  if (modelsArr.length > 0) {
+    if (!modelsArr.some((m) => m.id === state.activeModel)) state.activeModel = String(modelsArr[0].id || "default");
+    $("activeModelVal").textContent = state.activeModel;
+    $("smokeModel").value = state.activeModel;
+    setPill("modelsBadge", modelsArr.length + " loaded", "ok");
+    const listEl = $("modelsKvList");
+    listEl.replaceChildren();
+    for (const m of modelsArr) {
+      const id = String(m.id || "unnamed");
+      const btn = el("button", { type: "button", className: "btn btn-xs", text: id === state.activeModel ? "Active" : "Select" });
+      btn.addEventListener("click", () => {
+        state.activeModel = id;
+        $("activeModelVal").textContent = id;
+        $("smokeModel").value = id;
+        renderConnectTab(state.activeAppTab);
+      });
+      listEl.appendChild(el("div", { className: "kv-row", style: { alignItems: "center" } }, [
+        el("span", { className: "kv-k", text: id + (m.context_length ? " (ctx=" + m.context_length + ")" : "") }),
+        btn,
+      ]));
+    }
+  } else {
+    setPill("modelsBadge", modelsR.ok ? "0 loaded" : modelsR.error, modelsR.ok ? "" : "warn");
+    $("activeModelVal").textContent = (health && health.model) || (props && props.model) || "\u2014";
+    renderKvRows($("modelsKvList"), [[modelsR.ok ? "models" : "status", modelsR.ok ? "none loaded" : modelsR.error]]);
+  }
+  renderConnectTab(state.activeAppTab);
+
+  // Runtime Flags & Env (/props + /health)
+  const flagRows = [];
+  const srcFlags = Object.assign({}, health || {}, props || {});
+  const allowedFlagKeys = [
+    "version", "bind", "auth_enabled", "zero_archive", "kv_mode", "quality_mode",
+    "max_images_per_request", "responses_api", "messages_api", "json_schema",
+    "prefill_layer_slice", "arc_batch", "sycl_ur_use_level_zero_v2",
+    "neo_cache_persistent", "active_lora", "vision_enabled",
+  ];
+  for (const k of allowedFlagKeys) {
+    if (srcFlags[k] !== undefined) flagRows.push([k, srcFlags[k]]);
+  }
+  if (flagRows.length === 0) {
+    flagRows.push(["SYCL_UR_USE_LEVEL_ZERO_V2", "0 (recommended)"]);
+    flagRows.push(["NEO_CACHE_PERSISTENT", "1 (recommended)"]);
+    flagRows.push(["ARC_BATCH", "64 (Win11 0xD1 guard)"]);
+    flagRows.push(["/props & /health", "offline — showing defaults"]);
+  }
+  renderKvRows($("flagsKvList"), flagRows);
+  setPill("propsBadge", propsR.ok ? "live" : propsR.error, propsR.ok ? "ok" : "warn");
+
+  // P2P Peers
+  renderPeersTable($("peersTableBody"), peersR.ok ? peersR.data : null);
+  if (peersR.ok && peersR.data) {
+    const cnt = Array.isArray(peersR.data.peers) ? peersR.data.peers.length : 0;
+    setPill("peersBadge", peersR.data.enabled ? (cnt + " peers") : "disabled", peersR.data.enabled ? "ok" : "");
+    $("overviewPeersSum").textContent = peersR.data.enabled
+      ? (cnt + " peer(s) on " + String(peersR.data.schema || "arcane-cap-v1") + ".")
+      : "P2P bridge disabled on this server.";
+  } else {
+    setPill("peersBadge", peersR.error, "warn");
+    $("overviewPeersSum").textContent = "Endpoint /v1/p2p/peers unavailable (" + peersR.error + ").";
+  }
+
+  // Doctor (/v1/doctor live unless user pasted offline JSON)
+  if (doctorR.ok && doctorR.data) {
+    const sum = renderDoctorCards($("doctorCardsGrid"), doctorR.data);
+    const overall = doctorR.data.overall_status ? String(doctorR.data.overall_status) : "";
+    const lvl = sum.fail ? "bad" : (sum.warn ? "warn" : (overall ? (statusLevel(overall) || "ok") : "ok"));
+    const label = (overall ? overall + " \u00B7 " : "") + sum.pass + " pass / " + sum.warn + " warn / " + sum.fail + " fail";
+    setPill("doctorBadge", label, lvl);
+    $("overviewDoctorSum").textContent = "Live doctor" + (overall ? " (" + overall + ")" : "") + ": " + sum.pass + " pass, " + sum.warn + " warn, " + sum.fail + " fail.";
+  } else if (!$("doctorCardsGrid").dataset.manual) {
+    renderDoctorCards($("doctorCardsGrid"), null);
+    setPill("doctorBadge", doctorR.error, "warn");
+  }
+}
+
+/* ---------- Interactive /v1/fit Query ---------- */
+async function runFitCheck(e) {
+  if (e) e.preventDefault();
+  const model = ($("fitModel").value || "").trim() || "default";
+  const ctx = $("fitCtx").value;
+  const kv = $("fitKv").value;
+  const slots = $("fitSlots").value;
+  const qs = "?model=" + encodeURIComponent(model) + "&ctx=" + encodeURIComponent(ctx) + "&kv=" + encodeURIComponent(kv) + "&slots=" + encodeURIComponent(slots);
+  setPill("fitBadge", "checking…", "");
+  const r = await safeFetchJson("/v1/fit" + qs);
+  if (r.ok && r.data && typeof r.data === "object") {
+    const d = r.data;
+    const isCanonical = d.schema_version === "arcane.fit.v1" || d.fit_tier !== undefined || d.badge_label !== undefined || (d.memory_mib && typeof d.memory_mib === "object");
+    if (isCanonical) {
+      const badgeText = String(d.badge_label || d.fit_tier || d.badge || d.status || d.verdict || d.fit || "ok");
+      const badgeLevel = (d.badge === "green" ? "ok"
+        : (d.badge === "red" ? "bad"
+          : (d.badge === "amber" || d.badge === "orange" ? "warn"
+            : (d.badge === "cyan" ? "" : statusLevel(d.fit_tier || badgeText)))));
+      setPill("fitBadge", badgeText, badgeLevel);
+      const rows = [];
+      if (d.schema_version) rows.push(["schema_version", d.schema_version]);
+      if (d.model) rows.push(["model", String(d.model) + (d.quant ? " (" + String(d.quant) + ")" : "")]);
+      if (d.fit_tier) rows.push(["fit_tier", d.fit_tier]);
+      if (d.badge_label) rows.push(["badge_label", d.badge_label + (d.badge ? " [" + String(d.badge) + "]" : "")]);
+      if (d.win11_pagefile_warning !== undefined) rows.push(["win11_pagefile_warning", d.win11_pagefile_warning ? "WARN \u2014 check pagefile" : "false"]);
+      if (d.hardware && typeof d.hardware === "object") {
+        rows.push(["hardware", String(d.hardware.gpu_summary || "\u2014") + " (" + String(d.hardware.os || "\u2014") + ", src=" + String(d.hardware.hardware_source || "\u2014") + ")"]);
+      }
+      if (d.memory_mib && typeof d.memory_mib === "object") {
+        const m = d.memory_mib;
+        rows.push(["vram_usage", fmtBytesMiB(m.total_vram_mib) + " / " + fmtBytesMiB(m.usable_vram_mib) + " (headroom " + fmtBytesMiB(m.headroom_vram_mib) + ")"]);
+        rows.push(["kv_at_ctx_mib", fmtBytesMiB(m.kv_at_ctx_mib)]);
+        if (m.offloaded_ram_mib !== undefined) rows.push(["offloaded_ram_mib", fmtBytesMiB(m.offloaded_ram_mib)]);
+        if (m.wddm_predicted_commit_mib !== undefined && m.wddm_predicted_commit_mib !== null) rows.push(["wddm_predicted_commit_mib", fmtBytesMiB(m.wddm_predicted_commit_mib)]);
+        if (m.vmm_reserved_va_mib !== undefined && m.vmm_reserved_va_mib !== null) rows.push(["vmm_reserved_va_mib", fmtBytesMiB(m.vmm_reserved_va_mib)]);
+        if (m.hpc_budget_mib !== undefined && m.hpc_budget_mib !== null) rows.push(["hpc_budget_mib", fmtBytesMiB(m.hpc_budget_mib)]);
+        if (m.disk_required_mib !== undefined) rows.push(["disk_required / free", fmtBytesMiB(m.disk_required_mib) + " / " + fmtBytesMiB(m.disk_free_mib)]);
+      }
+      if (d.recommended_preset && typeof d.recommended_preset === "object") {
+        const rp = d.recommended_preset;
+        rows.push(["recommended_preset", String(rp.quant || "") + " ctx=" + String(rp.ctx ?? "") + " slots=" + String(rp.slots ?? "") + " kv=" + String(rp.kv || "") + " mode=" + String(rp.quality_mode || "")]);
+      }
+      if (d.speed_estimate && typeof d.speed_estimate === "object") {
+        const se = d.speed_estimate;
+        const range = Array.isArray(se.decode_range) ? " [" + se.decode_range.join("-") + "]" : "";
+        rows.push(["speed_estimate", String(se.decode_tok_s ?? "\u2014") + " tok/s" + range + " (" + String(se.estimate_source || "heuristic") + ", " + String(se.confidence || "low") + ", " + String(se.sampling || "") + ")"]);
+      }
+      if (Array.isArray(d.warnings) && d.warnings.length > 0) {
+        rows.push(["warnings", d.warnings.map((w) => (w && typeof w === "object") ? ("[" + String(w.severity || "info") + "] " + String(w.code || "") + ": " + String(w.message || "")) : String(w)).join(" | ")]);
+      }
+      renderKvRows($("fitResultBox"), rows);
+    } else {
+      const st = String(d.status || d.verdict || d.fit || "ok");
+      setPill("fitBadge", st, statusLevel(st) || "ok");
+      renderKvRows($("fitResultBox"), Object.entries(d).slice(0, 14));
+    }
+  } else {
+    setPill("fitBadge", r.error || "offline", "warn");
+    renderKvRows($("fitResultBox"), [
+      ["endpoint", "/v1/fit" + qs],
+      ["status", r.error || "offline"],
+      ["note", "Connect to a live Arcane server (or run b70 fit --json) for hardware-exact VRAM/commit fit."],
+    ]);
+  }
+}
+
+/* ---------- Secondary Compact Quick Smoke Test ---------- */
+async function runSmokeTest() {
+  if (state.smokeAbort) return;
+  const out = $("smokeOutput");
+  const model = ($("smokeModel").value || state.activeModel || "default").trim();
+  const prompt = ($("smokePrompt").value || "").trim() || "Reply with OK.";
+  const maxTokens = Math.max(1, Math.min(512, Number($("smokeMaxTok").value || 64)));
+
+  out.textContent = "";
+  setPill("smokeStatusBadge", "running…", "");
+  $("smokeTtft").textContent = "\u2014";
+  $("smokeTps").textContent = "\u2014";
+  $("smokeToks").textContent = "\u2014";
+  $("btnSmokeRun").hidden = true;
+  $("btnSmokeStop").hidden = false;
+  state.smokeAbort = new AbortController();
+
+  const t0 = performance.now();
+  let tFirst = null;
+  let toks = 0;
+  let text = "";
+
+  const payload = {
+    model,
+    messages: [{ role: "user", content: prompt }],
+    max_tokens: maxTokens,
+    stream: true,
+    return_progress: true,
+    stream_options: { include_usage: true },
+  };
+  if (!state.smokeThink) {
+    payload.think = false;
+    payload.reasoning_effort = "none";
+  }
 
   try {
-    const saved = sessionStorage.getItem("arcane_ui_token");
-    if (saved) tokenInput.value = saved;
-  } catch (_) {}
-
-  function authHeaders(extra) {
-    const h = Object.assign({}, extra || {});
-    const tok = (tokenInput.value || "").trim();
-    if (tok) h["Authorization"] = "Bearer " + tok;
-    return h;
-  }
-
-  function setError(msg) {
-    errBanner.textContent = msg || "";
-  }
-
-  function setStatus(label, kind) {
-    statusPill.textContent = label;
-    statusPill.className = "pill" + (kind ? " " + kind : "");
-  }
-
-  function formatLora(lora) {
-    if (!Array.isArray(lora) || lora.length === 0) return { head: "none", sub: "0 adapters loaded" };
-    const names = lora.map((item) => {
-      if (item && typeof item === "object") {
-        const sc = (item.scale === undefined || item.scale === null) ? 1.0 : item.scale;
-        return String(item.name || item.path || "adapter") + ":" + String(sc);
-      }
-      return String(item);
+    const resp = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json", Accept: "text/event-stream" }),
+      body: JSON.stringify(payload),
+      signal: state.smokeAbort.signal,
     });
-    return { head: String(lora.length) + " loaded", sub: names.join(", ") };
-  }
-
-  function renderSlots(slots) {
-    slotsBody.replaceChildren();
-    if (!Array.isArray(slots) || slots.length === 0) {
-      const tr = document.createElement("tr");
-      const td = document.createElement("td");
-      td.colSpan = 7;
-      td.className = "muted";
-      td.textContent = "No slots reported";
-      tr.appendChild(td);
-      slotsBody.appendChild(tr);
-      return;
-    }
-    for (const s of slots) {
-      const tr = document.createElement("tr");
-      const cols = [
-        s.id,
-        s.phase || (s.is_processing ? "processing" : "idle"),
-        s.is_processing ? "yes" : "no",
-        s.pos ?? 0,
-        s.n_ctx ?? 0,
-        s.generated_tokens ?? 0,
-        s.model || "-",
-      ];
-      for (const val of cols) {
-        const td = document.createElement("td");
-        td.textContent = String(val);
-        tr.appendChild(td);
+    if (!resp.ok) {
+      if (resp.status === 501 || (!state.engineOnline && (resp.status === 404 || resp.status === 405))) {
+        const offlineErr = new Error("Engine unreachable (offline preview)");
+        offlineErr.offlinePreview = true;
+        throw offlineErr;
       }
-      slotsBody.appendChild(tr);
+      throw new Error("HTTP " + resp.status);
     }
-  }
+    if (!resp.body) throw new Error("empty stream");
 
-  function renderModels(list, fallback) {
-    const ids = [];
-    if (Array.isArray(list)) {
-      for (const m of list) {
-        if (m && m.id) ids.push(String(m.id));
-      }
-    }
-    if (ids.length === 0 && fallback) ids.push(String(fallback));
-    const prev = modelSelect.value || activeModel;
-    modelSelect.replaceChildren();
-    for (const id of ids) {
-      const opt = document.createElement("option");
-      opt.value = id;
-      opt.textContent = id;
-      modelSelect.appendChild(opt);
-    }
-    if (prev && ids.includes(prev)) {
-      modelSelect.value = prev;
-    } else if (ids.length > 0) {
-      modelSelect.value = ids[0];
-    }
-    activeModel = modelSelect.value || "";
-  }
-
-  async function refresh() {
-    try {
-      const hRes = await fetch("/health", { headers: authHeaders() });
-      if (hRes.status === 401) {
-        setStatus("unauthorized", "err");
-        setError("Enter a valid Bearer token and click Apply & Refresh.");
-        return;
-      }
-      const health = await hRes.json();
-      const st = String(health.status || (hRes.ok ? "ready" : "error"));
-      setStatus(st, st === "ready" ? "ok" : st === "degraded" ? "warn" : "err");
-      setError("");
-      modelStat.textContent = String(health.model || "-");
-      runtimeSub.textContent =
-        "arch=" + String(health.arch || "-") +
-        " kv=" + String(health.kv || "-") +
-        " ctx=" + String(health.max_context ?? "-") +
-        " slots=" + String(health.total_slots ?? health.slots ?? "-") +
-        " in_flight=" + String(health.in_flight ?? 0);
-
-      const wcbOn = Boolean(health.wide_wcb);
-      wcbStat.textContent = wcbOn ? "enabled" : "off";
-      wcbSub.textContent =
-        "steps=" + String(health.wide_wcb_steps ?? 0) +
-        " slots=" + String(health.wide_wcb_slots ?? 0) +
-        " tokens=" + String(health.wide_wcb_tokens ?? 0);
-
-      const mtpOn = Boolean(health.wide_mtp);
-      mtpStat.textContent = mtpOn ? "enabled" : "off";
-      mtpSub.textContent =
-        "steps=" + String(health.wide_mtp_steps ?? 0) +
-        " rows=" + String(health.wide_mtp_rows ?? 0) +
-        " tokens=" + String(health.wide_mtp_tokens ?? 0);
-
-      const loraInfo = formatLora(health.lora);
-      loraStat.textContent = loraInfo.head;
-      loraSub.textContent = loraInfo.sub;
-
-      const [sRes, mRes] = await Promise.all([
-        fetch("/slots", { headers: authHeaders() }),
-        fetch("/v1/models", { headers: authHeaders() }),
-      ]);
-      if (sRes.ok) renderSlots(await sRes.json());
-      else if (sRes.status === 401) setError("Token rejected by /slots");
-      if (mRes.ok) {
-        const mDoc = await mRes.json();
-        renderModels(mDoc && mDoc.data, health.model);
-      } else {
-        renderModels([], health.model);
-      }
-    } catch (err) {
-      setStatus("offline", "err");
-      setError("Telemetry error: " + String(err && err.message ? err.message : err));
-    }
-  }
-
-  function appendMessage(role, content, reasoning) {
-    const wrap = document.createElement("div");
-    wrap.className = "msg " + (role === "user" ? "user" : "assistant");
-    const roleEl = document.createElement("div");
-    roleEl.className = "role";
-    roleEl.textContent = role;
-    wrap.appendChild(roleEl);
-    const reasonEl = document.createElement("div");
-    reasonEl.className = "reason";
-    reasonEl.textContent = reasoning || "";
-    reasonEl.hidden = !reasoning;
-    wrap.appendChild(reasonEl);
-    const bodyEl = document.createElement("div");
-    bodyEl.textContent = content || "";
-    wrap.appendChild(bodyEl);
-    chatLog.appendChild(wrap);
-    chatLog.scrollTop = chatLog.scrollHeight;
-    return { wrap, reasonEl, bodyEl };
-  }
-
-  async function sendChat(ev) {
-    ev.preventDefault();
-    const text = (promptInput.value || "").trim();
-    if (!text || activeAbort) return;
-    promptInput.value = "";
-    history.push({ role: "user", content: text });
-    appendMessage("user", text, "");
-    const outNodes = appendMessage("assistant", "", "");
-
-    const payload = {
-      model: modelSelect.value || activeModel || "default",
-      messages: history.slice(),
-      stream: Boolean(chkStream.checked),
-      enable_thinking: Boolean(chkThink.checked),
-    };
-    if (!chkThink.checked) payload.think = false;
-
-    activeAbort = new AbortController();
-    btnSend.disabled = true;
-    btnStop.disabled = false;
-    chatMeta.textContent = "generating...";
-    let accContent = "";
-    let accReason = "";
-
-    try {
-      const res = await fetch("/v1/chat/completions", {
-        method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
-        body: JSON.stringify(payload),
-        signal: activeAbort.signal,
-      });
-      if (!res.ok) {
-        const errText = await res.text();
-        outNodes.bodyEl.textContent = "HTTP " + String(res.status) + ": " + errText;
-        chatMeta.textContent = "error";
-        history.pop();
-        return;
-      }
-      if (!payload.stream) {
-        const doc = await res.json();
-        const msg = doc && doc.choices && doc.choices[0] && doc.choices[0].message;
-        accContent = msg && msg.content ? String(msg.content) : "";
-        accReason = msg && msg.reasoning_content ? String(msg.reasoning_content) : "";
-        outNodes.bodyEl.textContent = accContent;
-        if (accReason) {
-          outNodes.reasonEl.textContent = accReason;
-          outNodes.reasonEl.hidden = false;
-        }
-        history.push({ role: "assistant", content: accContent });
-        chatMeta.textContent = "done";
-        return;
-      }
-      const reader = res.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "";
-      while (true) {
-        const step = await reader.read();
-        if (step.done) break;
-        buf += dec.decode(step.value, { stream: true });
-        let nl;
-        while ((nl = buf.indexOf("\n")) !== -1) {
-          const line = buf.slice(0, nl).trim();
-          buf = buf.slice(nl + 1);
-          if (!line || line.startsWith(":")) continue;
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder("utf-8");
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const frames = buf.split(/\r?\n\r?\n/);
+      buf = frames.pop() || "";
+      for (const frame of frames) {
+        for (const rawLine of frame.split(/\r?\n/)) {
+          const line = rawLine.trim();
           if (!line.startsWith("data:")) continue;
-          const raw = line.slice(5).trim();
-          if (raw === "[DONE]") continue;
-          let chunk;
-          try { chunk = JSON.parse(raw); } catch (_) { continue; }
-          const delta = chunk && chunk.choices && chunk.choices[0] && chunk.choices[0].delta;
-          if (delta) {
-            if (delta.reasoning_content) {
-              accReason += String(delta.reasoning_content);
-              outNodes.reasonEl.textContent = accReason;
-              outNodes.reasonEl.hidden = false;
-            }
-            if (delta.content) {
-              accContent += String(delta.content);
-              outNodes.bodyEl.textContent = accContent;
-            }
-            chatLog.scrollTop = chatLog.scrollHeight;
+          const ds = line.slice(5).trim();
+          if (ds === "[DONE]") continue;
+          let evt;
+          try { evt = JSON.parse(ds); } catch { continue; }
+          const ch = evt.choices && evt.choices[0];
+          if (ch && ch.delta && typeof ch.delta.content === "string") {
+            if (tFirst === null) tFirst = performance.now();
+            text += ch.delta.content;
+            toks++;
+            out.textContent = text;
           }
-          if (chunk && chunk.timings && typeof chunk.timings.predicted_per_second === "number") {
-            chatMeta.textContent = chunk.timings.predicted_per_second.toFixed(1) + " tok/s";
-          }
+          if (evt.usage && typeof evt.usage.completion_tokens === "number") toks = evt.usage.completion_tokens;
         }
       }
-      history.push({ role: "assistant", content: accContent });
-      if (chatMeta.textContent === "generating...") chatMeta.textContent = "done";
-    } catch (err) {
-      if (err && err.name === "AbortError") {
-        chatMeta.textContent = "stopped";
-      } else {
-        outNodes.bodyEl.textContent = "Request failed: " + String(err && err.message ? err.message : err);
-        chatMeta.textContent = "error";
-        history.pop();
-      }
-    } finally {
-      activeAbort = null;
-      btnSend.disabled = false;
-      btnStop.disabled = true;
-      refresh();
     }
+    const tEnd = performance.now();
+    const ttft = tFirst !== null ? Math.round(tFirst - t0) + " ms" : "\u2014";
+    const tps = (tFirst !== null && toks > 0) ? (toks / Math.max((tEnd - tFirst) / 1000, 0.001)).toFixed(1) + " t/s" : "\u2014";
+    $("smokeTtft").textContent = ttft;
+    $("smokeTps").textContent = tps;
+    $("smokeToks").textContent = String(toks);
+    setPill("smokeStatusBadge", "200 OK", "ok");
+    if (!text) out.textContent = "(stream completed with empty content)";
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      setPill("smokeStatusBadge", "stopped", "warn");
+    } else if ((err && err.offlinePreview) || !state.engineOnline || (err && err.name === "TypeError")) {
+      setPill("smokeStatusBadge", "offline", "warn");
+      out.textContent = "Engine unreachable (offline preview)";
+    } else {
+      setPill("smokeStatusBadge", "error", "bad");
+      out.textContent = "Smoke test failed: " + (err && err.message ? err.message : "Engine unreachable (offline preview)");
+    }
+  } finally {
+    state.smokeAbort = null;
+    $("btnSmokeRun").hidden = false;
+    $("btnSmokeStop").hidden = true;
   }
+}
 
-  btnApply.addEventListener("click", () => {
+/* ---------- Navigation & Theme ---------- */
+function switchView(viewId) {
+  state.activeView = viewId;
+  document.querySelectorAll("#mainNav .nav-tab").forEach((b) => {
+    const active = b.dataset.view === viewId;
+    b.setAttribute("aria-selected", active ? "true" : "false");
+    b.setAttribute("tabindex", active ? "0" : "-1");
+  });
+  ["overview", "diagnostics", "config"].forEach((v) => {
+    $("view-" + v).hidden = (v !== viewId);
+  });
+}
+
+function bindRovingTablist(tablistId, tabSelector, onActivate) {
+  const list = $(tablistId);
+  if (!list) return;
+  list.addEventListener("keydown", (e) => {
+    const tabs = Array.from(list.querySelectorAll(tabSelector));
+    if (tabs.length === 0) return;
+    const curIdx = tabs.indexOf(document.activeElement);
+    if (curIdx < 0) return;
+    let nextIdx = -1;
+    if (e.key === "ArrowRight") nextIdx = (curIdx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (curIdx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    if (nextIdx < 0) return;
+    e.preventDefault();
+    const target = tabs[nextIdx];
+    target.focus();
+    onActivate(target);
+  });
+}
+
+function setTheme(theme, persist = true) {
+  const t = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", t);
+  $("themeIcon").textContent = t === "dark" ? "\u2600" : "\u263E";
+  if (persist) {
+    try { localStorage.setItem(STORAGE_KEY_THEME, t); } catch { /* ignore */ }
+  }
+}
+
+function openOverlay(id) {
+  $(id).hidden = false;
+  if (id === "smokeDrawer") $("btnOpenSmoke").setAttribute("aria-expanded", "true");
+  if (id === "apiKeyModal") {
+    $("apiKeyInput").value = getApiKey();
+    $("apiKeyTestOut").textContent = "";
+    setTimeout(() => $("apiKeyInput").focus(), 20);
+  }
+}
+function closeOverlay(id) {
+  $(id).hidden = true;
+  if (id === "smokeDrawer") $("btnOpenSmoke").setAttribute("aria-expanded", "false");
+}
+
+function init() {
+  let savedTheme = null;
+  try { savedTheme = localStorage.getItem(STORAGE_KEY_THEME); } catch { /* ignore */ }
+  if (savedTheme === "dark" || savedTheme === "light") {
+    setTheme(savedTheme, false);
+  } else {
+    const prefersDark = Boolean(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+    setTheme(prefersDark ? "dark" : "light", false);
+  }
+  $("keyDot").className = "dot" + (getApiKey() ? " ok" : "");
+
+  const orig = apiOrigin();
+  $("connectBaseInput").value = orig;
+  $("footOrigin").textContent = "Origin: " + orig + " \u00B7 Prompting & Studio live in Arcane Desktop";
+
+  renderDoctorCards($("doctorCardsGrid"), null);
+  renderConnectTab("claude_code");
+  switchView("overview");
+
+  // Nav & quick jump buttons
+  document.querySelectorAll("#mainNav .nav-tab").forEach((b) => {
+    b.addEventListener("click", () => switchView(b.dataset.view));
+  });
+  bindRovingTablist("mainNav", ".nav-tab", (tab) => switchView(tab.dataset.view));
+  document.querySelectorAll("[data-jump]").forEach((b) => {
+    b.addEventListener("click", () => switchView(b.dataset.jump));
+  });
+
+  // Theme, refresh, overlays
+  $("btnTheme").addEventListener("click", () => {
+    setTheme((document.documentElement.getAttribute("data-theme") || "light") === "dark" ? "light" : "dark", true);
+  });
+  $("btnRefreshAll").addEventListener("click", () => pollAll());
+  $("btnOpenSmoke").addEventListener("click", () => openOverlay("smokeDrawer"));
+  $("btnOpenKey").addEventListener("click", () => openOverlay("apiKeyModal"));
+
+  document.querySelectorAll("[data-close]").forEach((b) => {
+    b.addEventListener("click", () => closeOverlay(b.dataset.close));
+  });
+  document.querySelectorAll(".backdrop").forEach((bd) => {
+    bd.addEventListener("click", (e) => { if (e.target === bd) closeOverlay(bd.id); });
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") ["smokeDrawer", "apiKeyModal"].forEach(closeOverlay);
+  });
+
+  // Doctor offline paste
+  $("btnToggleDoctorPaste").addEventListener("click", () => {
+    const box = $("doctorPasteBox");
+    const show = box.hidden;
+    box.hidden = !show;
+    box.style.display = show ? "flex" : "none";
+  });
+  $("btnDoctorClear").addEventListener("click", () => {
+    $("doctorPasteInput").value = "";
+    delete $("doctorCardsGrid").dataset.manual;
+    renderDoctorCards($("doctorCardsGrid"), null);
+    setPill("doctorBadge", "cleared", "");
+  });
+  $("btnDoctorParse").addEventListener("click", () => {
     try {
-      const tok = (tokenInput.value || "").trim();
-      if (tok) sessionStorage.setItem("arcane_ui_token", tok);
-      else sessionStorage.removeItem("arcane_ui_token");
-    } catch (_) {}
-    refresh();
-  });
-  btnClear.addEventListener("click", () => {
-    history = [];
-    chatLog.replaceChildren();
-    chatMeta.textContent = "";
-  });
-  btnStop.addEventListener("click", () => {
-    if (activeAbort) activeAbort.abort();
-  });
-  chatForm.addEventListener("submit", sendChat);
-  promptInput.addEventListener("keydown", (ev) => {
-    if (ev.key === "Enter" && (ev.ctrlKey || ev.metaKey)) sendChat(ev);
+      const doc = JSON.parse($("doctorPasteInput").value || "{}");
+      $("doctorCardsGrid").dataset.manual = "1";
+      const sum = renderDoctorCards($("doctorCardsGrid"), doc);
+      setPill("doctorBadge", "pasted: " + sum.pass + "p/" + sum.warn + "w/" + sum.fail + "f", sum.fail ? "bad" : (sum.warn ? "warn" : "ok"));
+      $("overviewDoctorSum").textContent = "Loaded pasted doctor JSON: " + sum.pass + " pass, " + sum.warn + " warn, " + sum.fail + " fail.";
+    } catch {
+      setPill("doctorBadge", "invalid JSON", "bad");
+    }
   });
 
-  refresh();
-  setInterval(refresh, 3000);
-})();
+  // Fit form
+  $("fitForm").addEventListener("submit", runFitCheck);
+
+  // Connect Apps tabs
+  document.querySelectorAll("#connectTabs .tab-btn").forEach((b) => {
+    b.addEventListener("click", () => renderConnectTab(b.dataset.app));
+  });
+  bindRovingTablist("connectTabs", ".tab-btn", (tab) => renderConnectTab(tab.dataset.app));
+  $("connectBaseInput").addEventListener("input", () => renderConnectTab(state.activeAppTab));
+  $("btnCopyConnect").addEventListener("click", () => copyText($("connectSnippet").textContent || "", $("btnCopyConnect")));
+
+  // Quick Smoke Test
+  $("btnSmokeThink").addEventListener("click", () => {
+    state.smokeThink = !state.smokeThink;
+    $("btnSmokeThink").setAttribute("aria-pressed", state.smokeThink ? "true" : "false");
+    $("btnSmokeThink").textContent = "Think: " + (state.smokeThink ? "on" : "off");
+  });
+  $("btnSmokeRun").addEventListener("click", runSmokeTest);
+  $("btnSmokeStop").addEventListener("click", () => { if (state.smokeAbort) state.smokeAbort.abort(); });
+
+  // API key modal
+  $("btnToggleKeyVis").addEventListener("click", () => {
+    const inp = $("apiKeyInput");
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    $("btnToggleKeyVis").textContent = isPw ? "Hide" : "Show";
+  });
+  $("btnSaveKey").addEventListener("click", () => {
+    setApiKey($("apiKeyInput").value.trim());
+    closeOverlay("apiKeyModal");
+    pollAll();
+  });
+  $("btnClearKey").addEventListener("click", () => {
+    $("apiKeyInput").value = "";
+    setApiKey("");
+    $("apiKeyTestOut").textContent = "Key cleared.";
+  });
+  $("btnTestKey").addEventListener("click", async () => {
+    setApiKey($("apiKeyInput").value.trim());
+    $("apiKeyTestOut").textContent = "Probing /v1/models…";
+    const r = await safeFetchJson("/v1/models");
+    $("apiKeyTestOut").textContent = r.ok ? ("OK — HTTP " + r.status) : ("Failed — " + r.error);
+  });
+
+  if (window.location.protocol === "http:" || window.location.protocol === "https:") {
+    pollAll();
+    state.pollTimer = setInterval(() => { if (!document.hidden) pollAll(); }, 5000);
+  } else {
+    $("connDot").className = "dot warn";
+    $("connText").textContent = "Offline file preview";
+    renderKvRows($("flagsKvList"), [
+      ["SYCL_UR_USE_LEVEL_ZERO_V2", "0 (recommended)"],
+      ["NEO_CACHE_PERSISTENT", "1 (recommended)"],
+      ["ARC_BATCH", "64 (Win11 0xD1 guard)"],
+      ["mode", "file:// preview — start b70 serve for live telemetry"],
+    ]);
+    renderKvRows($("modelsKvList"), [["status", "offline file preview"]]);
+    renderSlotsTable($("slotsTableBody"), []);
+    renderPeersTable($("peersTableBody"), null);
+    setPill("slotsStatusPill", "offline", "warn");
+    setPill("peersBadge", "offline", "warn");
+    setPill("propsBadge", "offline", "warn");
+    setPill("modelsBadge", "offline", "warn");
+    setPill("doctorBadge", "offline", "warn");
+    setPill("fitBadge", "offline", "warn");
+    renderKvRows($("fitResultBox"), [["status", "Click Check /v1/fit once connected to a running server."]]);
+  }
+}
+
+init();
 </script>
 </body>
 </html>
@@ -18457,6 +20090,16 @@ def _fit_read_commit_status_fallback() -> dict[str, int | str | None] | None:
     return None
 
 
+def _ensure_b70_cli_on_sys_path() -> None:
+    """Ensure adjacent ../cli or repo cli directory is on sys.path when present."""
+    here = Path(__file__).resolve()
+    for cand in (here.parents[1] / "cli", here.parents[2] / "cli"):
+        if (cand / "b70_cli" / "doctor.py").is_file() or (cand / "b70_cli" / "hardware.py").is_file():
+            cand_str = str(cand)
+            if cand_str not in sys.path:
+                sys.path.insert(0, cand_str)
+
+
 def _import_b70_doctor_module() -> Any | None:
     """Import b70_cli.doctor if available on sys.path or adjacent ../cli / repo cli directories."""
     try:
@@ -18464,18 +20107,205 @@ def _import_b70_doctor_module() -> Any | None:
         return b70_doctor
     except ImportError:
         pass
-    here = Path(__file__).resolve()
-    for cand in (here.parents[1] / "cli", here.parents[2] / "cli"):
-        if (cand / "b70_cli" / "doctor.py").is_file():
-            cand_str = str(cand)
-            if cand_str not in sys.path:
-                sys.path.insert(0, cand_str)
-            try:
-                from b70_cli import doctor as b70_doctor
-                return b70_doctor
-            except ImportError:
-                continue
-    return None
+    _ensure_b70_cli_on_sys_path()
+    try:
+        from b70_cli import doctor as b70_doctor
+        return b70_doctor
+    except ImportError:
+        return None
+
+
+def _import_b70_hardware_module() -> Any | None:
+    """Import b70_cli.hardware if available on sys.path or adjacent ../cli / repo cli directories."""
+    try:
+        from b70_cli import hardware as b70_hardware
+        return b70_hardware
+    except ImportError:
+        pass
+    _ensure_b70_cli_on_sys_path()
+    try:
+        from b70_cli import hardware as b70_hardware
+        return b70_hardware
+    except ImportError:
+        return None
+
+
+_DOCTOR_CACHE_LOCK = threading.Lock()
+_DOCTOR_CACHE_TTL_S = 15.0
+_DOCTOR_PROBE_TIMEOUT_S = 2.5
+_DOCTOR_CACHE: dict[str, Any] = {"key": None, "ts": 0.0, "data": None}
+_DOCTOR_INFLIGHT: dict[str, Any] = {"event": None, "key": None, "error": None}
+
+
+def _host_cache_env_fallback() -> dict[str, Any]:
+    """Pure-stdlib host cache env summary matching schemas/doctor-v2.schema.json."""
+    b70_flag = os.environ.get("B70_HOST_CACHE")
+    b70_mb = os.environ.get("B70_HOST_CACHE_MB")
+    ink_flag = os.environ.get("INK_SNAP")
+    ink_mb = os.environ.get("INK_SNAP_MAX_MB")
+    b70_disabled = b70_flag is not None and str(b70_flag).lower() in ("0", "false", "off")
+    ink_disabled = False
+    if ink_flag is not None and str(ink_flag) != "":
+        m = re.match(r"^[ \t\n\v\f\r]*([+-]?[0-9]+)", str(ink_flag))
+        ink_disabled = (int(m.group(1)) if m else 0) == 0
+    if ink_disabled:
+        ink_knob, ink_eff = "INK_SNAP", "disabled (INK_SNAP=0)"
+    elif ink_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{ink_mb} MiB (explicit INK_SNAP_MAX_MB)"
+    elif b70_disabled or b70_mb == "0":
+        ink_knob, ink_eff = "INK_SNAP", "disabled (forwarded from B70_HOST_CACHE)"
+    elif b70_mb not in (None, ""):
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", f"{b70_mb} MiB (forwarded from B70_HOST_CACHE_MB)"
+    else:
+        ink_knob, ink_eff = "INK_SNAP_MAX_MB", "1024 MiB default (clamped downward on multi-replica low-RAM hosts)"
+    return {
+        "b70_host_cache": b70_flag if b70_flag not in (None, "") else None,
+        "b70_host_cache_mb": b70_mb if b70_mb not in (None, "") else None,
+        "ink_snap": ink_flag if ink_flag not in (None, "") else None,
+        "ink_snap_max_mb": ink_mb if ink_mb not in (None, "") else None,
+        "inkling_effective_knob": ink_knob,
+        "inkling_effective_summary": ink_eff,
+    }
+
+
+def _doctor_fallback_v2(reason: str) -> dict[str, Any]:
+    """Lightweight pure-stdlib Doctor v2 fallback conforming to schemas/doctor-v2.schema.json."""
+    import platform
+
+    os_label = f"{platform.system()} {platform.release()} ({platform.machine()})".strip() or "unknown"
+    glibc_ver = "n/a"
+    glibc_ok = False
+    if sys.platform.startswith("linux"):
+        lib_name, lib_ver = platform.libc_ver()
+        if lib_name.lower() == "glibc" and lib_ver:
+            glibc_ver = lib_ver
+            parts = [int(p) for p in re.findall(r"\d+", lib_ver)[:2]]
+            if len(parts) == 2:
+                glibc_ok = (parts[0], parts[1]) >= (2, 39)
+
+    mem = _fit_read_commit_status_fallback() or {}
+    phys_total_mb = mem.get("phys_total_mb")
+    phys_avail_mb = mem.get("phys_avail_mb")
+    ram_total_gib = round(float(phys_total_mb) / 1024.0, 1) if isinstance(phys_total_mb, int) and phys_total_mb >= 0 else 0.0
+    ram_avail_gib = round(float(phys_avail_mb) / 1024.0, 1) if isinstance(phys_avail_mb, int) and phys_avail_mb >= 0 else 0.0
+
+    try:
+        disk_free_gib = round(shutil.disk_usage(Path.home()).free / (1024**3), 1)
+    except OSError:
+        disk_free_gib = 0.0
+
+    ffmpeg_path = shutil.which("ffmpeg")
+    ffprobe_path = shutil.which("ffprobe")
+    return {
+        "schema_version": 2,
+        "os": os_label,
+        "glibc": {"version": glibc_ver, "ok": glibc_ok},
+        "gpus": [],
+        "b70_count": 0,
+        "free_b70_cards": [],
+        "supported_arc_count": 0,
+        "free_supported_arc_cards": [],
+        "sycl_runtime": {
+            "ok": False,
+            "path": None,
+            "provenance": "missing",
+            "selected_engine_root": None,
+            "selected_engine_error": None,
+            "selected_bundle_ok": False,
+            "selected_bundle_path": None,
+            "host_ok": False,
+            "host_path": None,
+        },
+        "level_zero": {
+            "ok": False,
+            "loader": None,
+            "intel_gpu": None,
+            "neo_version": None,
+        },
+        "ram_gib": {"total": ram_total_gib, "available": ram_avail_gib},
+        "swap_gib": {"total": None, "free": None},
+        "host_cache_env": _host_cache_env_fallback(),
+        "ffmpeg": {"ok": bool(ffmpeg_path), "path": ffmpeg_path, "ffprobe": ffprobe_path},
+        "asr_helper": None,
+        "tts_helper": None,
+        "disk_free_gib": disk_free_gib,
+        "server_python": sys.executable or None,
+        "llama_server": None,
+        "ctxkeeper": None,
+        "warnings": [reason],
+        "fixes": [],
+        "checks_v2": [
+            {
+                "id": "standalone_fallback",
+                "status": "warn",
+                "summary": reason,
+                "remediation": "Install b70_cli or run `b70 doctor --json` for full hardware and driver checks.",
+                "details": {"mode": "standalone_fallback"},
+            }
+        ],
+    }
+
+
+def _evaluate_doctor_http() -> dict[str, Any]:
+    """Handle GET /v1/doctor with TTL caching, bounded <=2.5s wait, and schemas/doctor-v2.schema.json fallback."""
+    b70_hw = _import_b70_hardware_module()
+    if b70_hw is None:
+        return _doctor_fallback_v2("b70_cli.hardware unavailable; using standalone doctor-v2 fallback.")
+
+    cache_key = (b70_hw, getattr(b70_hw, "run_doctor", None), getattr(b70_hw, "report_to_dict", None))
+    now = time.monotonic()
+    wait_event: threading.Event | None = None
+    with _DOCTOR_CACHE_LOCK:
+        if (
+            _DOCTOR_CACHE["key"] == cache_key
+            and _DOCTOR_CACHE["data"] is not None
+            and _DOCTOR_CACHE_TTL_S > 0.0
+            and (now - _DOCTOR_CACHE["ts"]) < _DOCTOR_CACHE_TTL_S
+        ):
+            return _DOCTOR_CACHE["data"]
+        if _DOCTOR_INFLIGHT["event"] is not None and _DOCTOR_INFLIGHT["key"] == cache_key:
+            wait_event = _DOCTOR_INFLIGHT["event"]
+        elif _DOCTOR_INFLIGHT["event"] is None:
+            wait_event = threading.Event()
+            _DOCTOR_INFLIGHT["event"] = wait_event
+            _DOCTOR_INFLIGHT["key"] = cache_key
+            _DOCTOR_INFLIGHT["error"] = None
+
+            def _probe() -> None:
+                err_msg: str | None = None
+                payload: dict[str, Any] | None = None
+                try:
+                    rep = b70_hw.run_doctor()
+                    payload = b70_hw.report_to_dict(rep, verbose=False)
+                except Exception as exc:
+                    err_msg = f"b70 doctor probe error: {exc}"
+                finally:
+                    with _DOCTOR_CACHE_LOCK:
+                        if payload is not None:
+                            _DOCTOR_CACHE["key"] = cache_key
+                            _DOCTOR_CACHE["ts"] = time.monotonic()
+                            _DOCTOR_CACHE["data"] = payload
+                        if _DOCTOR_INFLIGHT["event"] is wait_event:
+                            _DOCTOR_INFLIGHT["error"] = err_msg
+                            _DOCTOR_INFLIGHT["event"] = None
+                            _DOCTOR_INFLIGHT["key"] = None
+                    wait_event.set()
+
+            threading.Thread(target=_probe, name="arcane-doctor-probe", daemon=True).start()
+        else:
+            # Another unrelated probe is still running; do not block behind it beyond our bound.
+            return _doctor_fallback_v2("b70 doctor probe already in progress; returning standalone doctor-v2 fallback.")
+
+    finished = wait_event.wait(timeout=_DOCTOR_PROBE_TIMEOUT_S)
+    with _DOCTOR_CACHE_LOCK:
+        if _DOCTOR_CACHE["key"] == cache_key and _DOCTOR_CACHE["data"] is not None:
+            return _DOCTOR_CACHE["data"]
+        err_msg = _DOCTOR_INFLIGHT["error"]
+    if finished and err_msg:
+        return _doctor_fallback_v2(err_msg)
+    return _doctor_fallback_v2(
+        f"b70 doctor probe timed out after {_DOCTOR_PROBE_TIMEOUT_S:g}s; returning standalone doctor-v2 fallback."
+    )
 
 
 def _fit_nonneg_float(value: Any, name: str) -> float:
@@ -18503,6 +20333,135 @@ def _fit_pos_int(value: Any, name: str) -> int:
     return num
 
 
+def _normalize_ple_vram_param(raw: str | None) -> str | None:
+    """Normalize ple_vram query param to full|partial|host|default (or None when omitted)."""
+    if raw is None:
+        return None
+    norm = str(raw).strip().lower()
+    if norm == "":
+        return None
+    if norm == "default":
+        return "default"
+    if norm in ("full", "1", "true"):
+        return "full"
+    if norm == "partial":
+        return "partial"
+    if norm in ("host", "off", "0", "false"):
+        return "host"
+    raise ValueError(f"Unsupported ple_vram {raw!r}; expected one of: default, full, partial, host, off")
+
+
+def _apply_ple_vram_fit_adjustment(
+    res: dict[str, Any],
+    ple_vram: str | None,
+    ple_mb: float | None,
+) -> dict[str, Any]:
+    """Apply PLE VRAM residency sizing when b70_cli.doctor.evaluate_hardware_fit lacks ple_vram support."""
+    if ple_vram is None:
+        if ple_mb is not None and ple_mb > 0.0:
+            res.setdefault("warnings", []).append(
+                f"ple_mb={int(math.ceil(ple_mb))} MiB supplied without ple_vram=full|partial; assuming host/NVMe residency."
+            )
+        return res
+    if ple_vram in ("default", "host"):
+        if ple_mb is not None and ple_mb > 0.0:
+            res.setdefault("warnings", []).append(
+                f"ple_vram={ple_vram}: {int(math.ceil(ple_mb))} MiB PLE table kept on host/NVMe (0 MiB VRAM reserved)."
+            )
+        return res
+
+    warnings: list[str] = list(res.get("warnings") or [])
+    remediation: list[str] = list(res.get("remediation") or [])
+    if ple_mb is None or ple_mb <= 0.0:
+        if ple_vram == "partial":
+            warnings.append(
+                "ple_vram=partial requested; whole PLE heads that fit VRAM headroom stay resident, remaining stay on host/NVMe."
+            )
+        else:
+            warnings.append(
+                "ple_vram=full requested; pass ple_mb to include PLE table size in VRAM/commit sizing."
+            )
+        res["warnings"] = warnings
+        res["remediation"] = remediation
+        return res
+
+    ple_mb_int = int(math.ceil(ple_mb))
+    base_req = int(res.get("required_vram_mb", 0))
+    gpu_vram = int(res.get("gpu_vram_mb", 0))
+    if ple_vram == "full":
+        add_vram = ple_mb_int
+        warnings.append(f"ple_vram=full: +{add_vram} MiB PLE table reserved in VRAM.")
+    else:
+        if gpu_vram > 0:
+            headroom = max(0, gpu_vram - base_req)
+            add_vram = min(ple_mb_int, headroom)
+            if add_vram < ple_mb_int:
+                warnings.append(
+                    f"ple_vram=partial: +{add_vram} of {ple_mb_int} MiB PLE fits in VRAM headroom; "
+                    f"remaining {ple_mb_int - add_vram} MiB stays on host/NVMe."
+                )
+            else:
+                warnings.append(f"ple_vram=partial: full {add_vram} MiB PLE fits in VRAM headroom.")
+        else:
+            add_vram = 0
+            warnings.append(
+                f"ple_vram=partial: GPU VRAM unknown; keeping {ple_mb_int} MiB PLE estimate unreserved on host/NVMe."
+            )
+
+    if add_vram > 0:
+        new_req = base_req + add_vram
+        old_commit = int(res.get("required_commit_mb", 0))
+        vmm_mb = int(res.get("vmm_reserved_va_mb", 0))
+        hpc_mb = int(res.get("hpc_budget_mb", 0))
+        new_commit = int(math.ceil(1.011 * (new_req + vmm_mb) + hpc_mb + 1000.0))
+        res["required_vram_mb"] = new_req
+        res["required_commit_mb"] = new_commit
+
+        fit_rank = {"ok": 0, "warn": 1, "no_fit": 2}
+        fit_val = str(res.get("fit", "ok"))
+
+        def _escalate(target: str) -> None:
+            nonlocal fit_val
+            if fit_rank.get(target, 0) > fit_rank.get(fit_val, 0):
+                fit_val = target
+
+        if gpu_vram > 0 and new_req > gpu_vram and base_req <= gpu_vram:
+            _escalate("no_fit")
+            warnings.append(
+                f"Required VRAM {new_req} MiB (including +{add_vram} MiB PLE) exceeds GPU VRAM {gpu_vram} MiB "
+                f"by {new_req - gpu_vram} MiB."
+            )
+            remediation.append("Use ple_vram=partial or ple_vram=host, or reduce --ctx/--slots.")
+        elif gpu_vram > 0 and new_req > int(gpu_vram * 0.90) and base_req <= int(gpu_vram * 0.90):
+            _escalate("warn")
+            warnings.append(
+                f"Tight VRAM headroom with PLE: {new_req} MiB required of {gpu_vram} MiB detected (>90%)."
+            )
+            remediation.append("Use ple_vram=partial or ple_vram=host if runtime allocations hit OOM.")
+
+        commit_limit_mb = res.get("commit_limit_mb")
+        commit_avail_mb = res.get("commit_avail_mb")
+        if commit_limit_mb is not None and new_commit > commit_limit_mb and old_commit <= commit_limit_mb:
+            _escalate("no_fit")
+            warnings.append(
+                f"Required OS commit {new_commit} MiB (including +{add_vram} MiB PLE) exceeds commit limit "
+                f"{commit_limit_mb} MiB by {new_commit - commit_limit_mb} MiB."
+            )
+            remediation.append(f"Increase OS pagefile/swap so commit limit >= {new_commit} MiB or use ple_vram=host.")
+        elif commit_avail_mb is not None and new_commit > commit_avail_mb and old_commit <= commit_avail_mb:
+            _escalate("warn")
+            warnings.append(
+                f"Required OS commit {new_commit} MiB (including +{add_vram} MiB PLE) exceeds available commit "
+                f"{commit_avail_mb} MiB by {new_commit - commit_avail_mb} MiB."
+            )
+            remediation.append("Close memory-heavy apps, increase OS pagefile/swap, or use ple_vram=host.")
+        res["fit"] = fit_val
+
+    res["warnings"] = warnings
+    res["remediation"] = remediation
+    return res
+
+
 def _evaluate_hardware_fit_http(qs: Mapping[str, list[str]]) -> dict[str, Any]:
     """Handle GET /v1/fit matching daemon.py query params and schemas/fit-v1.schema.json."""
     fit_kwargs: dict[str, Any] = {}
@@ -18517,6 +20476,11 @@ def _evaluate_hardware_fit_http(qs: Mapping[str, list[str]]) -> dict[str, Any]:
         vram_mib = qs.get("vram_mib")
         if vram_mib and vram_mib[0] != "":
             fit_kwargs["vram_mb"] = vram_mib[0]
+
+    ple_vram_vals = qs.get("ple_vram")
+    ple_vram_norm = _normalize_ple_vram_param(ple_vram_vals[0] if ple_vram_vals else None)
+    ple_mb_vals = qs.get("ple_mb")
+    ple_mb_val = _fit_nonneg_float(ple_mb_vals[0], "ple_mb") if (ple_mb_vals and ple_mb_vals[0] != "") else None
 
     b70_doctor = _import_b70_doctor_module()
     host_ram_raw = qs.get("host_ram_mib", [""])[0]
@@ -18542,7 +20506,19 @@ def _evaluate_hardware_fit_http(qs: Mapping[str, list[str]]) -> dict[str, Any]:
         fit_kwargs["commit_status"] = commit_status
 
     if b70_doctor is not None:
-        return b70_doctor.evaluate_hardware_fit(**fit_kwargs)
+        import inspect
+
+        sig_params = inspect.signature(b70_doctor.evaluate_hardware_fit).parameters
+        forwarded_ple = False
+        if ple_vram_norm is not None and "ple_vram" in sig_params:
+            fit_kwargs["ple_vram"] = ple_vram_norm
+            forwarded_ple = True
+        if ple_mb_val is not None and "ple_mb" in sig_params:
+            fit_kwargs["ple_mb"] = ple_mb_val
+        res = b70_doctor.evaluate_hardware_fit(**fit_kwargs)
+        if not forwarded_ple and (ple_vram_norm is not None or ple_mb_val is not None):
+            res = _apply_ple_vram_fit_adjustment(dict(res), ple_vram_norm, ple_mb_val)
+        return res
 
     # Pure-stdlib fallback matching schemas/fit-v1.schema.json when b70_cli is unavailable.
     kv_bpe = {
@@ -18592,7 +20568,7 @@ def _evaluate_hardware_fit_http(qs: Mapping[str, list[str]]) -> dict[str, Any]:
         warnings.append(f"Required OS commit {required_commit_mb} MiB exceeds available commit {commit_avail_mb} MiB by {deficit} MiB.")
         remediation.append("Close memory-heavy apps or increase OS pagefile/swap before loading.")
 
-    return {
+    res = {
         "object": "hardware_fit",
         "fit": fit,
         "gpu_vram_mb": 0,
@@ -18611,6 +20587,9 @@ def _evaluate_hardware_fit_http(qs: Mapping[str, list[str]]) -> dict[str, Any]:
         "warnings": warnings,
         "remediation": remediation,
     }
+    if ple_vram_norm is not None or ple_mb_val is not None:
+        res = _apply_ple_vram_fit_adjustment(res, ple_vram_norm, ple_mb_val)
+    return res
 
 
 def make_http_handler(
@@ -19424,10 +21403,16 @@ def make_http_handler(
                 qs = parse_qs(urlsplit(self.path).query)
                 try:
                     self._json(200, _evaluate_hardware_fit_http(qs))
-                except FileNotFoundError as exc:
+                except (FileNotFoundError, KeyError) as exc:
                     self._json(404, {"error": {"type": "not_found", "message": str(exc)}})
                 except ValueError as exc:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                return
+            if path == "/v1/doctor":
+                self._json(200, _evaluate_doctor_http())
+                return
+            if path == "/v1/p2p/peers":
+                self._json(200, {"schema": "arcane-cap-v1", "enabled": False, "peers": []})
                 return
             if path == "/props":
                 if registry is not None:

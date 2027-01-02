@@ -19,6 +19,7 @@ import os
 import re
 import struct
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -191,6 +192,20 @@ _CODEC_MODULES = frozenset({
 _ATTR_SELECTING_FILTERS = frozenset({
     "map", "selectattr", "rejectattr", "groupby", "sort", "unique", "min", "max",
 })
+_FILTER_ARG_FILTERS = frozenset({"map", "select", "reject", "apply"})
+_FORBIDDEN_INTERNALS = frozenset({
+    "mro",
+    "gi_frame", "gi_code", "gi_yieldfrom",
+    "cr_frame", "cr_code", "cr_origin",
+    "ag_frame", "ag_code",
+    "f_globals", "f_builtins", "f_locals", "f_code", "f_back",
+    "tb_frame", "tb_next",
+    "func_globals", "func_code", "func_closure", "func_defaults",
+    "im_func", "im_self", "im_class",
+})
+_MATCHING_CLOSE: dict[str, str] = {"(": ")", "[": "]", "{": "}"}
+_CLOSE_TO_OPEN: dict[str, str] = {v: k for k, v in _MATCHING_CLOSE.items()}
+_RAW_END_RE = re.compile(r"\{%([-+]?)\s*endraw\s*(-?)%\}")
 _ALLOWED_SCHEMA_RECURSIVE_MACROS = frozenset({
     "format_parameters",
     "format_argument",
@@ -377,53 +392,15 @@ class _JTok:
     pos: int
 
 
+def _norm_nfkc(text: str) -> str:
+    return unicodedata.normalize("NFKC", text)
+
+
 def _split_jinja_segments(template: str, findings: list[Finding], key: str) -> list[_Segment]:
     segments: list[_Segment] = []
     n = len(template)
     i = 0
     buf_start = 0
-
-    def _find_tag_end(start: int, closer: str) -> int:
-        if closer == "#}":
-            # Jinja2 comments do not parse string literals; apostrophes like {# don't #} must not swallow #}.
-            pos = template.find("#}", start)
-            if pos < 0:
-                return -1
-            if pos > start and template[pos - 1] == "-":
-                return pos - 1
-            return pos
-        j = start
-        quote: str | None = None
-        while j < n:
-            ch = template[j]
-            if quote is not None:
-                if ch == "\\":
-                    j += 2
-                    continue
-                if len(quote) == 3 and template.startswith(quote, j):
-                    quote = None
-                    j += 3
-                    continue
-                if len(quote) == 1 and ch == quote:
-                    quote = None
-                    j += 1
-                    continue
-                j += 1
-                continue
-            if ch in ("'", '"'):
-                if template.startswith(ch * 3, j):
-                    quote = ch * 3
-                    j += 3
-                else:
-                    quote = ch
-                    j += 1
-                continue
-            if closer != "#}" and ch == "-" and template.startswith(closer, j + 1):
-                return j
-            if template.startswith(closer, j):
-                return j
-            j += 1
-        return -1
 
     while i < n:
         ch = template[i]
@@ -431,29 +408,135 @@ def _split_jinja_segments(template: str, findings: list[Finding], key: str) -> l
             if i > buf_start:
                 segments.append(_Segment("text", template[buf_start:i], buf_start))
             opener = template[i + 1]
-            if opener == "{":
-                kind, closer = "expr", "}}"
-            elif opener == "%":
-                kind, closer = "block", "%}"
-            else:
-                kind, closer = "comment", "#}"
+            if opener == "#":
+                # Jinja2 comments are flat, non-nesting, and never parse quotes/braces/backslashes.
+                inner_start = i + 2
+                if inner_start < n and template[inner_start] == "-":
+                    inner_start += 1
+                close_pos = template.find("#}", inner_start)
+                if close_pos < 0:
+                    findings.append(Finding(
+                        "ERROR",
+                        "JINJA_UNCLOSED_TAG",
+                        f"Unclosed Jinja '#' tag in {key} at offset {i}",
+                        {"key": key, "offset": i},
+                    ))
+                    segments.append(_Segment("comment", template[inner_start:], i))
+                    return segments
+                # Guard close_pos > inner_start so {#-#} consumes '-' as opening trim, not closing.
+                trim_right = close_pos > inner_start and template[close_pos - 1] == "-"
+                end = close_pos - 1 if trim_right else close_pos
+                segments.append(_Segment("comment", template[inner_start:end], i))
+                i = close_pos + 2
+                buf_start = i
+                continue
+
+            kind, closer = ("expr", "}}") if opener == "{" else ("block", "%}")
             inner_start = i + 2
-            if kind != "comment" and inner_start < n and template[inner_start] in ("-", "+"):
+            if inner_start < n and template[inner_start] in ("-", "+"):
                 inner_start += 1
-            end = _find_tag_end(inner_start, closer)
-            if end < 0:
+            j = inner_start
+            quote: str | None = None
+            stack: list[str] = []
+            closed = False
+            content_end = n
+            end_pos = n
+            while j < n:
+                cj = template[j]
+                if quote is not None:
+                    if cj == "\\":
+                        j += 2
+                        continue
+                    if len(quote) == 3 and template.startswith(quote, j):
+                        quote = None
+                        j += 3
+                        continue
+                    if len(quote) == 1 and cj == quote:
+                        quote = None
+                        j += 1
+                        continue
+                    j += 1
+                    continue
+                if cj in ("'", '"'):
+                    if template.startswith(cj * 3, j):
+                        quote = cj * 3
+                        j += 3
+                    else:
+                        quote = cj
+                        j += 1
+                    continue
+                if not stack:
+                    if cj == "-" and template.startswith(closer, j + 1):
+                        content_end = j
+                        end_pos = j + 3
+                        closed = True
+                        break
+                    if template.startswith(closer, j):
+                        content_end = j
+                        end_pos = j + 2
+                        closed = True
+                        break
+                if cj in _MATCHING_CLOSE:
+                    stack.append(cj)
+                    j += 1
+                    continue
+                if cj in _CLOSE_TO_OPEN:
+                    expected_open = _CLOSE_TO_OPEN[cj]
+                    if not stack:
+                        findings.append(Finding(
+                            "ERROR",
+                            "JINJA_ERR_PARSE",
+                            f"Unexpected closing {cj!r} inside {kind} tag in {key} at offset {j}",
+                            {"key": key, "offset": j},
+                        ))
+                    elif stack[-1] != expected_open:
+                        open_ch = stack.pop()
+                        findings.append(Finding(
+                            "ERROR",
+                            "JINJA_ERR_PARSE",
+                            f"Mismatched delimiter {cj!r} for open {open_ch!r} inside {kind} tag in {key} at offset {j}",
+                            {"key": key, "offset": j},
+                        ))
+                    else:
+                        stack.pop()
+                    j += 1
+                    continue
+                j += 1
+            if not closed:
+                detail = ""
+                if quote is not None:
+                    detail = f" (unclosed {quote} string)"
+                elif stack:
+                    detail = f" (unclosed {stack[-1]!r})"
                 findings.append(Finding(
                     "ERROR",
                     "JINJA_UNCLOSED_TAG",
-                    f"Unclosed Jinja '{opener}' tag in {key} at offset {i}",
+                    f"Unclosed Jinja '{opener}' tag in {key} at offset {i}{detail}",
                     {"key": key, "offset": i},
                 ))
                 segments.append(_Segment(kind, template[inner_start:], i))
                 return segments
-            segments.append(_Segment(kind, template[inner_start:end], i))
-            close_skip = 3 if template[end:end + 1] == "-" else 2
-            i = end + close_skip
+            content = template[inner_start:content_end]
+            segments.append(_Segment(kind, content, i))
+            i = end_pos
             buf_start = i
+
+            if kind == "block" and content.strip() == "raw":
+                raw_match = _RAW_END_RE.search(template, i)
+                if raw_match is None:
+                    findings.append(Finding(
+                        "ERROR",
+                        "JINJA_UNCLOSED_TAG",
+                        f"Unclosed Jinja raw block (missing {{% endraw %}}) in {key} at offset {i}",
+                        {"key": key, "offset": i},
+                    ))
+                    if i < n:
+                        segments.append(_Segment("raw", template[i:], i))
+                    return segments
+                if raw_match.start() > i:
+                    segments.append(_Segment("raw", template[i:raw_match.start()], i))
+                i = raw_match.end()
+                buf_start = i
             continue
         i += 1
     if buf_start < n:
@@ -587,11 +670,17 @@ def _lex_jinja_expr(src: str, max_tokens: int) -> tuple[list[_JTok], bool]:
             toks.append(_JTok("NUM", val, i))
             i = j
             continue
-        if ch.isalpha() or ch == "_":
-            j = i
-            while j < n and (src[j].isalnum() or src[j] == "_"):
-                j += 1
-            word = src[i:j]
+        norm_ch = _norm_nfkc(ch)
+        if ch == "_" or ch.isalpha() or (len(norm_ch) == 1 and (norm_ch == "_" or norm_ch.isalpha())):
+            j = i + 1
+            while j < n:
+                nc = src[j]
+                norm_nc = _norm_nfkc(nc)
+                if nc == "_" or nc.isalnum() or (norm_nc and all(p == "_" or p.isalnum() for p in norm_nc)):
+                    j += 1
+                else:
+                    break
+            word = _norm_nfkc(src[i:j])
             if word in ("and", "or", "not", "in", "is"):
                 toks.append(_JTok("OP", word, i))
             else:
@@ -1042,12 +1131,30 @@ def _fold_const(node: _Node, env: dict[str, Any]) -> Any:
     return _UNDEF
 
 
-def _is_dangerous_attr_name(name: str) -> bool:
-    return name in _FORBIDDEN_DUNDERS or bool(_DUNDER_RE.match(name))
+def _is_dangerous_dunder_name(name: str) -> bool:
+    norm = _norm_nfkc(name)
+    return (
+        norm in _FORBIDDEN_DUNDERS
+        or norm.startswith("_TemplateReference__")
+        or bool(_DUNDER_RE.match(norm))
+    )
+
+
+def _is_dangerous_attr_name(name: str, *, allow_mro: bool = False) -> bool:
+    norm = _norm_nfkc(name)
+    if _is_dangerous_dunder_name(norm):
+        return True
+    if norm in _FORBIDDEN_INTERNALS and not (allow_mro and norm == "mro"):
+        return True
+    return False
 
 
 def _is_dangerous_name_value(val: Any) -> bool:
-    return isinstance(val, str) and (val in _FORBIDDEN_DUNDERS or bool(_DUNDER_RE.match(val)))
+    return isinstance(val, str) and _is_dangerous_dunder_name(val)
+
+
+def _is_dangerous_attr_value(val: Any) -> bool:
+    return isinstance(val, str) and _is_dangerous_attr_name(val)
 
 
 def _detect_macro_recursion(call_graph: dict[str, set[str]]) -> list[str]:
@@ -1151,70 +1258,91 @@ def analyze_jinja_template(
             return
 
         if isinstance(node, _Name):
+            norm_name = _norm_nfkc(node.name)
             if macro_stack:
                 cur_macro = macro_stack[-1]
-                macro_calls[cur_macro].add(node.name)
-                if node.name == cur_macro and not is_call_callee:
+                macro_calls[cur_macro].add(norm_name)
+                if norm_name == cur_macro and not is_call_callee:
                     macro_unguarded_self_calls.add(cur_macro)
-            if node.name in _FORBIDDEN_GLOBALS:
-                add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Forbidden global '{node.name}' referenced in {key}", name=node.name)
-            elif node.name.lower() in _CODEC_MODULES:
-                add("ERROR", "JINJA_DANGEROUS_CODEC", f"Forbidden encoder/codec module '{node.name}' referenced in {key}", name=node.name)
-            elif _is_dangerous_attr_name(node.name):
-                add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden dunder identifier '{node.name}' in {key}", name=node.name)
+            if norm_name in _FORBIDDEN_GLOBALS:
+                add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Forbidden global '{norm_name}' referenced in {key}", name=norm_name)
+            elif norm_name.lower() in _CODEC_MODULES:
+                add("ERROR", "JINJA_DANGEROUS_CODEC", f"Forbidden encoder/codec module '{norm_name}' referenced in {key}", name=norm_name)
+            elif _is_dangerous_attr_name(norm_name, allow_mro=True):
+                add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden dunder identifier '{norm_name}' in {key}", name=norm_name)
             return
 
         if isinstance(node, _Attr):
-            if _is_dangerous_attr_name(node.attr):
-                add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden dunder attribute '.{node.attr}' in {key}", attr=node.attr)
-            if isinstance(node.obj, _Name) and node.obj.name == "namespace" and node.attr.startswith("_"):
-                add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Forbidden attribute access on namespace: '.{node.attr}' in {key}", attr=node.attr)
-            if node.attr in ("format", "format_map"):
+            norm_attr = _norm_nfkc(node.attr)
+            if _is_dangerous_attr_name(norm_attr):
+                add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden dunder attribute '.{norm_attr}' in {key}", attr=norm_attr)
+            if isinstance(node.obj, _Name) and _norm_nfkc(node.obj.name) == "namespace" and norm_attr.startswith("_"):
+                add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Forbidden attribute access on namespace: '.{norm_attr}' in {key}", attr=norm_attr)
+            if norm_attr in ("format", "format_map"):
                 base_val = _fold_const(node.obj, env)
                 if isinstance(base_val, str) and _FORMAT_TRAVERSAL_RE.search(base_val):
-                    add("ERROR", "JINJA_FORMAT_ABUSE", f"Format-string attribute traversal via '.{node.attr}()' in {key}", attr=node.attr)
+                    add("ERROR", "JINJA_FORMAT_ABUSE", f"Format-string attribute traversal via '.{norm_attr}()' in {key}", attr=norm_attr)
                 elif base_val is _UNDEF:
-                    add("WARN", "JINJA_FORMAT_ABUSE", f"Dynamic '.{node.attr}()' call in {key}", attr=node.attr)
+                    add("WARN", "JINJA_FORMAT_ABUSE", f"Dynamic '.{norm_attr}()' call in {key}", attr=norm_attr)
             walk(node.obj, in_default_context=in_default_context)
             return
 
         if isinstance(node, _Subscript):
             key_val = _fold_const(node.key, env)
-            if _is_dangerous_name_value(key_val):
-                add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden dunder subscript ['{key_val}'] in {key}", attr=key_val)
-            elif isinstance(key_val, str) and key_val in _FORBIDDEN_GLOBALS and (
+            norm_key = _norm_nfkc(key_val) if isinstance(key_val, str) else key_val
+            if _is_dangerous_attr_value(norm_key):
+                add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden dunder subscript ['{norm_key}'] in {key}", attr=norm_key)
+            elif isinstance(norm_key, str) and norm_key in _FORBIDDEN_GLOBALS and (
                 (isinstance(node.obj, _Attr) and (
-                    _is_dangerous_attr_name(node.obj.attr) or node.obj.attr in ("globals", "builtins", "__dict__")
+                    _is_dangerous_attr_name(node.obj.attr) or _norm_nfkc(node.obj.attr) in ("globals", "builtins", "__dict__")
                 ))
-                or (isinstance(node.obj, _Name) and node.obj.name in _FORBIDDEN_GLOBALS)
+                or (isinstance(node.obj, _Name) and _norm_nfkc(node.obj.name) in _FORBIDDEN_GLOBALS)
             ):
-                add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Forbidden global key subscript ['{key_val}'] in {key}", name=key_val)
+                add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Forbidden global key subscript ['{norm_key}'] in {key}", name=norm_key)
             walk(node.obj, in_default_context=in_default_context)
             walk(node.key, in_default_context=in_default_context)
             return
 
         if isinstance(node, _Filter):
-            fname = node.name
+            fname = _norm_nfkc(node.name)
             if fname == "attr":
                 attr_arg = _fold_const(node.args[0], env) if node.args else _UNDEF
-                if _is_dangerous_name_value(attr_arg):
-                    add("ERROR", "JINJA_ATTR_FILTER", f"Forbidden '|attr({attr_arg!r})' dunder access in {key}", attr=attr_arg)
-                elif attr_arg is _UNDEF:
+                norm_arg = _norm_nfkc(attr_arg) if isinstance(attr_arg, str) else attr_arg
+                if _is_dangerous_attr_value(norm_arg):
+                    add("ERROR", "JINJA_ATTR_FILTER", f"Forbidden '|attr({norm_arg!r})' dunder access in {key}", attr=norm_arg)
+                elif norm_arg is _UNDEF:
                     add("ERROR", "JINJA_ATTR_FILTER", f"Dynamic '|attr(...)' filter call in {key}")
-                elif isinstance(attr_arg, str) and attr_arg.startswith("_"):
-                    add("ERROR", "JINJA_ATTR_FILTER", f"Private attribute '|attr({attr_arg!r})' in {key}", attr=attr_arg)
+                elif isinstance(norm_arg, str) and norm_arg.startswith("_"):
+                    add("ERROR", "JINJA_ATTR_FILTER", f"Private attribute '|attr({norm_arg!r})' in {key}", attr=norm_arg)
                 else:
-                    add("WARN", "JINJA_ATTR_FILTER", f"Use of '|attr({attr_arg!r})' filter in {key}", attr=attr_arg)
-            elif fname in _ATTR_SELECTING_FILTERS:
+                    add("WARN", "JINJA_ATTR_FILTER", f"Use of '|attr({norm_arg!r})' filter in {key}", attr=norm_arg)
+            elif fname in _ATTR_SELECTING_FILTERS or fname in _FILTER_ARG_FILTERS:
+                if fname in _FILTER_ARG_FILTERS and node.args:
+                    first_arg = _fold_const(node.args[0], env)
+                    norm_first = _norm_nfkc(first_arg) if isinstance(first_arg, str) else None
+                    if norm_first == "attr":
+                        target_arg = _fold_const(node.args[1], env) if len(node.args) >= 2 else _UNDEF
+                        norm_target = _norm_nfkc(target_arg) if isinstance(target_arg, str) else target_arg
+                        if _is_dangerous_attr_value(norm_target):
+                            add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden '|{fname}('attr', {norm_target!r})' in {key}", filter=fname, attr=norm_target)
+                        elif norm_target is _UNDEF:
+                            add("ERROR", "JINJA_ATTR_FILTER", f"Dynamic '|{fname}('attr', ...)' in {key}", filter=fname)
+                        elif isinstance(norm_target, str) and norm_target.startswith("_"):
+                            add("ERROR", "JINJA_DUNDER_ACCESS", f"Private '|{fname}('attr', {norm_target!r})' in {key}", filter=fname, attr=norm_target)
+                        else:
+                            add("WARN", "JINJA_ATTR_FILTER", f"Use of '|{fname}('attr', {norm_target!r})' in {key}", filter=fname, attr=norm_target)
+                    elif norm_first is not None and (norm_first in ("eval", "exec", "format") or norm_first.lower() in _CODEC_MODULES):
+                        add("ERROR", "JINJA_DANGEROUS_CODEC", f"Forbidden dynamic filter '{norm_first}' passed to '|{fname}' in {key}", filter=fname, name=norm_first)
                 attr_node = node.kwargs.get("attribute")
                 if attr_node is not None:
                     attr_val = _fold_const(attr_node, env)
-                    if _is_dangerous_name_value(attr_val):
-                        add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden '|{fname}(attribute={attr_val!r})' in {key}", filter=fname, attr=attr_val)
-                    elif attr_val is _UNDEF:
+                    norm_val = _norm_nfkc(attr_val) if isinstance(attr_val, str) else attr_val
+                    if _is_dangerous_attr_value(norm_val):
+                        add("ERROR", "JINJA_DUNDER_ACCESS", f"Forbidden '|{fname}(attribute={norm_val!r})' in {key}", filter=fname, attr=norm_val)
+                    elif norm_val is _UNDEF:
                         add("ERROR", "JINJA_ATTR_FILTER", f"Dynamic '|{fname}(attribute=...)' in {key}", filter=fname)
-                    elif isinstance(attr_val, str) and attr_val.startswith("_"):
-                        add("ERROR", "JINJA_DUNDER_ACCESS", f"Private '|{fname}(attribute={attr_val!r})' in {key}", filter=fname, attr=attr_val)
+                    elif isinstance(norm_val, str) and norm_val.startswith("_"):
+                        add("ERROR", "JINJA_DUNDER_ACCESS", f"Private '|{fname}(attribute={norm_val!r})' in {key}", filter=fname, attr=norm_val)
             elif fname == "format":
                 fmt_val = _fold_const(node.expr, env)
                 if isinstance(fmt_val, str) and _FORMAT_TRAVERSAL_RE.search(fmt_val):
@@ -1298,14 +1426,16 @@ def analyze_jinja_template(
                     add("ERROR", "JINJA_DOS_ALLOC", f"Sequence repetition DoS ({len(rv) * lv} chars) in {key}")
             elif node.op == "~":
                 folded = _fold_const(node, env)
-                if _is_dangerous_name_value(folded):
-                    add("ERROR", "JINJA_DUNDER_ACCESS", f"Obfuscated dunder via string concat '{folded}' in {key}", value=folded)
-                elif isinstance(folded, str) and (folded in _FORBIDDEN_GLOBALS or folded.lower() in _CODEC_MODULES):
-                    add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Obfuscated forbidden symbol via concat '{folded}' in {key}", name=folded)
+                norm_folded = _norm_nfkc(folded) if isinstance(folded, str) else folded
+                if _is_dangerous_name_value(norm_folded):
+                    add("ERROR", "JINJA_DUNDER_ACCESS", f"Obfuscated dunder via string concat '{norm_folded}' in {key}", value=norm_folded)
+                elif isinstance(norm_folded, str) and (norm_folded in _FORBIDDEN_GLOBALS or norm_folded.lower() in _CODEC_MODULES):
+                    add("ERROR", "JINJA_FORBIDDEN_GLOBAL", f"Obfuscated forbidden symbol via concat '{norm_folded}' in {key}", name=norm_folded)
             elif node.op == "+":
                 folded = _fold_const(node, env)
-                if _is_dangerous_name_value(folded):
-                    add("ERROR", "JINJA_DUNDER_ACCESS", f"Obfuscated dunder via string concat '{folded}' in {key}", value=folded)
+                norm_folded = _norm_nfkc(folded) if isinstance(folded, str) else folded
+                if _is_dangerous_name_value(norm_folded):
+                    add("ERROR", "JINJA_DUNDER_ACCESS", f"Obfuscated dunder via string concat '{norm_folded}' in {key}", value=norm_folded)
             walk(node.left, in_default_context=in_default_context)
             walk(node.right, in_default_context=in_default_context)
             return
@@ -1354,7 +1484,7 @@ def analyze_jinja_template(
             if not stripped:
                 continue
             parts = stripped.split(None, 1)
-            kw = parts[0]
+            kw = _norm_nfkc(parts[0])
             rest = parts[1] if len(parts) > 1 else ""
 
             if kw in _UNSAFE_BLOCK_KEYWORDS:

@@ -58,6 +58,27 @@ _KV_BYTES_PER_ELEM: dict[str, float] = {
     "q4_0": 0.5625,
     "q4": 0.5625,
 }
+_PLE_VRAM_GPU_FRACTION: dict[str, float] = {
+    "host": 0.0,
+    "partial": 0.5,
+    "full": 1.0,
+}
+_PLE_VRAM_ALIASES: dict[str, str] = {
+    "host": "host",
+    "off": "host",
+    "0": "host",
+    "false": "host",
+    "no": "host",
+    "partial": "partial",
+    "auto": "partial",
+    "hybrid": "partial",
+    "2": "partial",
+    "full": "full",
+    "on": "full",
+    "1": "full",
+    "true": "full",
+    "yes": "full",
+}
 _WHEA_CACHE_TTL_S = 60.0
 _whea_cache_lock = threading.Lock()
 _whea_cache: tuple[float, dict[str, Any]] | None = None
@@ -1706,6 +1727,58 @@ def _resolve_model_arch(model_str: str | None) -> str:
     return ""
 
 
+def _normalize_ple_vram_mode(ple_vram: str | None) -> str:
+    if ple_vram is None or str(ple_vram).strip() == "":
+        return "host"
+    norm = _PLE_VRAM_ALIASES.get(str(ple_vram).strip().lower())
+    if norm is None:
+        raise ValueError(f"Unsupported ple_vram mode {ple_vram!r}; expected one of: host, partial, full")
+    return norm
+
+
+def _is_host_ple_tensor_name(name: str) -> bool:
+    low = name.lower()
+    if "per_layer_token_embd" in low:
+        return True
+    # DeepSeek-V4.1 keeps small per-block engram_kv/engram_gate tensors in GPU VRAM;
+    # larger Engram lookup tables remain host/NVMe-mapped.
+    if "engram" in low and not low.endswith(("engram_kv.weight", "engram_gate.weight")):
+        return True
+    return False
+
+
+def _inspect_ple_bytes(entry: Any) -> tuple[int, bool]:
+    """Return (ple_bytes, included_in_local_weights) from GGUF headers or catalog files."""
+    ple_bytes = 0
+    local_path = getattr(entry, "local_path", None)
+    if local_path:
+        p = Path(local_path)
+        if p.is_file() and p.suffix.lower() in (".gguf", ".gguf_file"):
+            try:
+                from .planner import _gguf_tables, _split_shards
+
+                paths = [s for s in _split_shards(p) if s.is_file()]
+                sidecar = getattr(entry, "ple_path", None)
+                if sidecar:
+                    sp = Path(sidecar)
+                    if sp.is_file() and sp.resolve() not in {s.resolve() for s in paths}:
+                        paths.append(sp)
+                if paths:
+                    _, ts = _gguf_tables(paths, frozenset())
+                    ple_bytes = sum(
+                        int(v[2])
+                        for k, v in ts.items()
+                        if _is_host_ple_tensor_name(k) and v[2]
+                    )
+            except Exception:
+                ple_bytes = 0
+        return max(0, ple_bytes), True
+    for fspec in getattr(entry, "files", ()) or ():
+        if getattr(fspec, "role", None) == "engram" or getattr(fspec, "is_embedding", False):
+            ple_bytes += max(0, int(getattr(fspec, "bytes_size", 0) or 0))
+    return max(0, ple_bytes), False
+
+
 def _estimate_weights_and_kv_mb(
     model: str,
     *,
@@ -1713,8 +1786,9 @@ def _estimate_weights_and_kv_mb(
     ctx: int,
     kv: str,
     warnings: list[str],
-) -> tuple[float, float]:
-    """Estimate model weights + KV cache (MiB) from catalog or local checkpoint metadata."""
+    ple_vram_mode: str = "host",
+) -> tuple[float, float, int]:
+    """Estimate GPU weights, KV cache, and host-mapped PLE (MiB) from catalog or local metadata."""
     from .catalog import resolve_model
 
     entry = resolve_model(model)
@@ -1731,7 +1805,19 @@ def _estimate_weights_and_kv_mb(
         for fspec in getattr(entry, "files", ()) or ():
             if fspec.role in ("main", "shard") and not getattr(fspec, "is_embedding", False):
                 weights_bytes += max(0, int(getattr(fspec, "bytes_size", 0) or 0))
-    weights_mb = weights_bytes / (1024.0 * 1024.0)
+
+    ple_bytes, ple_included = _inspect_ple_bytes(entry)
+    gpu_frac = _PLE_VRAM_GPU_FRACTION[ple_vram_mode]
+    if ple_included:
+        eff_ple_bytes = min(ple_bytes, weights_bytes)
+        gpu_weights_bytes = (weights_bytes - eff_ple_bytes) + eff_ple_bytes * gpu_frac
+        host_ple_bytes = eff_ple_bytes * (1.0 - gpu_frac)
+    else:
+        gpu_weights_bytes = weights_bytes + ple_bytes * gpu_frac
+        host_ple_bytes = ple_bytes * (1.0 - gpu_frac)
+    weights_mb = gpu_weights_bytes / (1024.0 * 1024.0)
+    host_mapped_ple_mb = int(math.ceil(host_ple_bytes / (1024.0 * 1024.0))) if host_ple_bytes > 0 else 0
+
     kv_bpe = _KV_BYTES_PER_ELEM[kv]
     kv_mb: float | None = None
     try:
@@ -1751,7 +1837,7 @@ def _estimate_weights_and_kv_mb(
         # Conservative fallback: 32 layers x 8 KV heads x 128 head_dim x 2 (K+V) = 65536 elems/token.
         kv_mb = (ctx * slots * 65536 * kv_bpe) / (1024.0 * 1024.0)
         warnings.append("KV cache estimated with conservative 32L/8KVH/128D heuristic.")
-    return weights_mb, kv_mb
+    return weights_mb, kv_mb, host_mapped_ple_mb
 
 
 def _nonneg_float(value: Any, name: str) -> float:
@@ -1791,6 +1877,8 @@ def evaluate_hardware_fit(
     kv: str = "q8_0",
     mode: str | None = None,
     quality: str | None = None,
+    ple_vram: str | None = None,
+    ple_mb: float | str | None = None,
     gpu_vram_mb: float | None = None,
     commit_status: dict[str, int | str | None] | None = None,
 ) -> dict[str, Any]:
@@ -1806,26 +1894,49 @@ def evaluate_hardware_fit(
     mode_norm = str(raw_mode).strip().lower() if raw_mode not in (None, "") else None
     if mode_norm is not None and mode_norm not in ("lossless", "balanced", "speed"):
         raise ValueError(f"Unsupported mode/quality {raw_mode!r}; expected one of: lossless, balanced, speed")
+    ple_vram_norm = _normalize_ple_vram_mode(ple_vram)
+    ple_mb_val = (
+        _nonneg_float(ple_mb, "ple_mb")
+        if ple_mb is not None and str(ple_mb).strip() != ""
+        else None
+    )
 
     warnings: list[str] = []
     remediation: list[str] = []
     model_str = str(model).strip() if model is not None and str(model).strip() else None
     model_arch = _resolve_model_arch(model_str)
+    host_mapped_ple_mb = 0
 
     if vram_mb is not None and str(vram_mb).strip() != "":
         req_vram_mb = int(math.ceil(_nonneg_float(vram_mb, "vram_mb")))
     elif model_gb is not None and str(model_gb).strip() != "":
-        weights_mb = _nonneg_float(model_gb, "model_gb") * 1024.0
+        total_weights_mb = _nonneg_float(model_gb, "model_gb") * 1024.0
+        eff_ple_mb = min(ple_mb_val or 0.0, total_weights_mb)
+        gpu_frac = _PLE_VRAM_GPU_FRACTION[ple_vram_norm]
+        weights_mb = total_weights_mb - eff_ple_mb * (1.0 - gpu_frac)
+        host_mapped_ple_mb = int(math.ceil(eff_ple_mb * (1.0 - gpu_frac))) if eff_ple_mb > 0 and gpu_frac < 1.0 else 0
         kv_mb = (ctx_i * slots_i * 65536 * _KV_BYTES_PER_ELEM[kv_norm]) / (1024.0 * 1024.0)
         req_vram_mb = int(math.ceil(weights_mb + kv_mb + 768.0))
         warnings.append("KV cache estimated from model_gb using conservative 32L/8KVH/128D heuristic.")
     elif model_str:
-        weights_mb, kv_mb = _estimate_weights_and_kv_mb(
-            model_str, slots=slots_i, ctx=ctx_i, kv=kv_norm, warnings=warnings,
+        weights_mb, kv_mb, host_mapped_ple_mb = _estimate_weights_and_kv_mb(
+            model_str, slots=slots_i, ctx=ctx_i, kv=kv_norm, warnings=warnings, ple_vram_mode=ple_vram_norm,
         )
         req_vram_mb = int(math.ceil(weights_mb + kv_mb + 768.0))
     else:
         req_vram_mb = 0
+
+    if host_mapped_ple_mb > 0:
+        if ple_vram_norm == "partial":
+            warnings.append(
+                f"Host-mapped PLE/Engram: {host_mapped_ple_mb} MiB excluded from GPU VRAM "
+                "(ple_vram=partial; 50% GPU / 50% host estimate because runtime packs whole PLE heads greedily)."
+            )
+        else:
+            warnings.append(
+                f"Host-mapped PLE/Engram: {host_mapped_ple_mb} MiB excluded from GPU VRAM "
+                f"(ple_vram={ple_vram_norm}; file-backed mmap in host RAM)."
+            )
 
     if model_arch == "qwen35" and (mode_norm == "balanced" or kv_norm in ("q8_0", "q8")):
         reasons = []
@@ -1864,6 +1975,12 @@ def evaluate_hardware_fit(
     commit_limit_mb = int(commit["commit_limit_mb"]) if commit and commit.get("commit_limit_mb") is not None else None
     commit_avail_mb = int(commit["commit_avail_mb"]) if commit and commit.get("commit_avail_mb") is not None else None
     phys_total_mb = int(commit["phys_total_mb"]) if commit and commit.get("phys_total_mb") is not None else None
+
+    if host_mapped_ple_mb > 0 and phys_total_mb is not None and host_mapped_ple_mb > phys_total_mb:
+        warnings.append(
+            f"Host-mapped PLE/Engram ({host_mapped_ple_mb} MiB) exceeds physical RAM "
+            f"({phys_total_mb} MiB); NVMe paging may slow token lookups."
+        )
 
     required_commit_mb = compute_win11_commit_budget_mb(req_vram_mb, vmm_mb, hpc_mb)
 
@@ -1921,6 +2038,8 @@ def evaluate_hardware_fit(
         "ctx": ctx_i,
         "kv": kv_norm,
         "mode": mode_norm,
+        "ple_vram_mode": ple_vram_norm,
+        "host_mapped_ple_mb": host_mapped_ple_mb,
         "model": model_str,
         "warnings": warnings,
         "remediation": remediation,

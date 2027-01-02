@@ -255,11 +255,27 @@ class TestBuiltinWebUiAndBanner(unittest.TestCase):
             self.assertEqual(hdrs.get("x-frame-options"), "DENY")
             self.assertEqual(hdrs.get("x-content-type-options"), "nosniff")
             html = raw.decode("utf-8")
-            self.assertNotIn("http://", html)
-            self.assertNotIn("https://", html)
+            urls = re.findall(r"https?://[^\s\"'<>]+", html)
+            for url in urls:
+                self.assertTrue(
+                    url.startswith("http://127.0.0.1") or url.startswith("http://localhost"),
+                    f"Unexpected non-loopback URL in /ui HTML: {url}",
+                )
             for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
                 self.assertNotIn(bad, html)
-            for needle in ("api-token", "wide_wcb", "wide_mtp", "lora", "/slots", "/v1/chat/completions", "textContent", "createElement"):
+            for needle in (
+                "Arcane Engine — Oversight Console",
+                "apiKeyModal",
+                "smokeDrawer",
+                "connectSnippet",
+                "/slots",
+                "/v1/chat/completions",
+                "/v1/doctor",
+                "/v1/fit",
+                "/v1/p2p/peers",
+                "textContent",
+                "createElement",
+            ):
                 self.assertIn(needle, html)
 
             status2, hdrs2, raw2 = _req(port, "GET", "/ui/")
@@ -786,9 +802,20 @@ class TestSafetyAndLoraP1(unittest.TestCase):
             self.assertEqual(st0, 200, raw0)
             self.assertEqual(vs.validate_instance(json.loads(raw0), schema), [], raw0)
 
-            # Invalid parameter returns HTTP 400
+            # Invalid parameter returns HTTP 400; unknown model returns clean HTTP 404 (not empty reply)
             st_bad, _hdrs_bad, _raw_bad = _req(port, "GET", "/v1/fit?kv=invalid_kv")
             self.assertEqual(st_bad, 400)
+            st_miss, _hdrs_miss, raw_miss = _req(port, "GET", "/v1/fit?model=nonexistent-model-xyz-2027")
+            self.assertEqual(st_miss, 404, raw_miss)
+            self.assertEqual(json.loads(raw_miss)["error"]["type"], "not_found")
+
+            # Disabled P2P peer snapshot returns honest 200 JSON so /ui has zero 404 console errors
+            st_p2p, _hdrs_p2p, raw_p2p = _req(port, "GET", "/v1/p2p/peers")
+            self.assertEqual(st_p2p, 200, raw_p2p)
+            self.assertEqual(
+                json.loads(raw_p2p),
+                {"schema": "arcane-cap-v1", "enabled": False, "peers": []},
+            )
 
             # Pure-stdlib fallback still returns valid fit-v1 JSON when b70_cli.doctor is absent
             with mock.patch.object(srv, "_import_b70_doctor_module", return_value=None):
@@ -802,6 +829,184 @@ class TestSafetyAndLoraP1(unittest.TestCase):
             self.assertEqual(vs.validate_instance(fb_body, schema), [], fb_body)
             self.assertEqual(fb_body["model"], "gemma4")
             self.assertEqual(fb_body["fit"], "ok")
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+    def test_get_v1_fit_ple_vram_modes_and_forwarding(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        schema = json.loads((repo_root / "schemas" / "fit-v1.schema.json").read_text(encoding="utf-8"))
+        tools_dir = str(repo_root / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import validate_schemas as vs
+
+        eng = _MockEngine(arch="qwen4exp", slots=1, ctx=4096)
+        server, port, th, _pool = _start_server(eng)
+        try:
+            # Standalone fallback handles full, partial, host, default, and invalid values.
+            with mock.patch.object(srv, "_import_b70_doctor_module", return_value=None):
+                st_h, _, raw_h = _req(
+                    port, "GET",
+                    "/v1/fit?vram_mib=16000&ple_vram=host&ple_mb=4096&commit_limit_mib=90000&commit_used_mib=4096",
+                )
+                self.assertEqual(st_h, 200, raw_h)
+                bh = json.loads(raw_h)
+                self.assertEqual(vs.validate_instance(bh, schema), [], bh)
+                self.assertEqual(bh["required_vram_mb"], 16000)
+
+                st_f, _, raw_f = _req(
+                    port, "GET",
+                    "/v1/fit?vram_mib=16000&ple_vram=full&ple_mb=4096&commit_limit_mib=90000&commit_used_mib=4096",
+                )
+                self.assertEqual(st_f, 200, raw_f)
+                bf = json.loads(raw_f)
+                self.assertEqual(vs.validate_instance(bf, schema), [], bf)
+                self.assertEqual(bf["required_vram_mb"], 20096)
+                self.assertGreater(bf["required_commit_mb"], bh["required_commit_mb"])
+
+                st_p, _, raw_p = _req(
+                    port, "GET",
+                    "/v1/fit?vram_mib=16000&ple_vram=partial&ple_mb=4096&commit_limit_mib=90000&commit_used_mib=4096",
+                )
+                self.assertEqual(st_p, 200, raw_p)
+                bp = json.loads(raw_p)
+                self.assertEqual(vs.validate_instance(bp, schema), [], bp)
+                self.assertEqual(bp["required_vram_mb"], 16000)
+
+                st_d, _, raw_d = _req(port, "GET", "/v1/fit?vram_mib=16000&ple_vram=default")
+                self.assertEqual(st_d, 200, raw_d)
+                self.assertEqual(vs.validate_instance(json.loads(raw_d), schema), [], raw_d)
+
+                st_bad, _, _ = _req(port, "GET", "/v1/fit?ple_vram=invalid_mode")
+                self.assertEqual(st_bad, 400)
+                st_neg, _, _ = _req(port, "GET", "/v1/fit?ple_vram=full&ple_mb=-5")
+                self.assertEqual(st_neg, 400)
+
+            # When b70_cli.doctor.evaluate_hardware_fit does NOT accept ple_vram, partial caps to headroom.
+            def _legacy_fit(**kwargs):
+                self.assertNotIn("ple_vram", kwargs)
+                return {
+                    "object": "hardware_fit",
+                    "fit": "ok",
+                    "gpu_vram_mb": 18000,
+                    "required_vram_mb": 16000,
+                    "vmm_reserved_va_mb": 0,
+                    "hpc_budget_mb": 1024,
+                    "required_commit_mb": 18200,
+                    "commit_limit_mb": 90000,
+                    "commit_avail_mb": 80000,
+                    "formula": "ceil(1.011*(vram+vmm_reserved_va)+hpc_budget+1000)",
+                    "slots": 1,
+                    "ctx": 4096,
+                    "kv": "q8_0",
+                    "mode": "lossless",
+                    "model": "qwen4exp",
+                    "warnings": [],
+                    "remediation": [],
+                }
+
+            fake_legacy_doc = SimpleNamespace(evaluate_hardware_fit=_legacy_fit)
+            with mock.patch.object(srv, "_import_b70_doctor_module", return_value=fake_legacy_doc):
+                st_lp, _, raw_lp = _req(port, "GET", "/v1/fit?vram_mib=16000&ple_vram=partial&ple_mb=4096")
+                self.assertEqual(st_lp, 200, raw_lp)
+                blp = json.loads(raw_lp)
+                self.assertEqual(vs.validate_instance(blp, schema), [], blp)
+                self.assertEqual(blp["required_vram_mb"], 18000)
+
+                st_lf, _, raw_lf = _req(port, "GET", "/v1/fit?vram_mib=16000&ple_vram=full&ple_mb=4096")
+                self.assertEqual(st_lf, 200, raw_lf)
+                blf = json.loads(raw_lf)
+                self.assertEqual(vs.validate_instance(blf, schema), [], blf)
+                self.assertEqual(blf["required_vram_mb"], 20096)
+                self.assertEqual(blf["fit"], "no_fit")
+
+            # When b70_cli.doctor.evaluate_hardware_fit accepts ple_vram/ple_mb, forward them directly.
+            captured: dict = {}
+
+            def _ple_aware_fit(model=None, ple_vram=None, ple_mb=None, **_kwargs):
+                captured["model"] = model
+                captured["ple_vram"] = ple_vram
+                captured["ple_mb"] = ple_mb
+                return _legacy_fit()
+
+            fake_new_doc = SimpleNamespace(evaluate_hardware_fit=_ple_aware_fit)
+            with mock.patch.object(srv, "_import_b70_doctor_module", return_value=fake_new_doc):
+                st_fw, _, raw_fw = _req(port, "GET", "/v1/fit?model=qwen4exp&ple_vram=partial&ple_mb=2048")
+                self.assertEqual(st_fw, 200, raw_fw)
+            self.assertEqual(captured, {"model": "qwen4exp", "ple_vram": "partial", "ple_mb": 2048.0})
+        finally:
+            server.shutdown()
+            server.server_close()
+            th.join(timeout=2)
+
+    def test_get_v1_doctor_schema_conformance_auth_timeout_and_fallback(self) -> None:
+        repo_root = Path(__file__).resolve().parents[2]
+        schema = json.loads((repo_root / "schemas" / "doctor-v2.schema.json").read_text(encoding="utf-8"))
+        tools_dir = str(repo_root / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import validate_schemas as vs
+
+        secret = "doctor-bearer-secret-2027"
+        eng = _MockEngine(arch="gemma4", slots=1, ctx=4096)
+        server, port, th, _pool = _start_server(eng, auth_token=secret)
+        auth = {"Authorization": f"Bearer {secret}"}
+        try:
+            # Auth guard enforced on /v1/doctor.
+            self.assertEqual(_req(port, "GET", "/v1/doctor")[0], 401)
+
+            # Pure-stdlib fallback validates strictly against doctor-v2 schema.
+            with mock.patch.object(srv, "_import_b70_hardware_module", return_value=None):
+                st_fb, _, raw_fb = _req(port, "GET", "/v1/doctor", headers=auth)
+            self.assertEqual(st_fb, 200, raw_fb)
+            fb_body = json.loads(raw_fb)
+            self.assertEqual(fb_body["schema_version"], 2)
+            self.assertEqual(vs.validate_instance(fb_body, schema), [], fb_body)
+
+            # b70_cli.hardware path calls report_to_dict(rep, verbose=False) and validates.
+            calls: list[bool] = []
+            sample_v2 = srv._doctor_fallback_v2("mocked b70_cli.hardware report")
+
+            def _fake_report_to_dict(_rep, *, verbose=False):
+                calls.append(verbose)
+                return sample_v2
+
+            fake_hw = SimpleNamespace(
+                run_doctor=lambda: SimpleNamespace(),
+                report_to_dict=_fake_report_to_dict,
+            )
+            with mock.patch.object(srv, "_import_b70_hardware_module", return_value=fake_hw):
+                st_ok, _, raw_ok = _req(port, "GET", "/v1/doctor", headers=auth)
+                st_cached, _, _ = _req(port, "GET", "/v1/doctor", headers=auth)
+            self.assertEqual(st_ok, 200, raw_ok)
+            self.assertEqual(st_cached, 200)
+            self.assertEqual(calls, [False])
+            self.assertEqual(vs.validate_instance(json.loads(raw_ok), schema), [])
+
+            # Bounded timeout: slow probe returns valid doctor-v2 fallback without blocking.
+            release = threading.Event()
+
+            def _slow_run_doctor():
+                release.wait(timeout=2.0)
+                return SimpleNamespace()
+
+            slow_hw = SimpleNamespace(
+                run_doctor=_slow_run_doctor,
+                report_to_dict=lambda _rep, *, verbose=False: sample_v2,
+            )
+            t0 = time.monotonic()
+            with mock.patch.object(srv, "_import_b70_hardware_module", return_value=slow_hw), \
+                    mock.patch.object(srv, "_DOCTOR_PROBE_TIMEOUT_S", 0.15):
+                st_to, _, raw_to = _req(port, "GET", "/v1/doctor", headers=auth)
+            elapsed = time.monotonic() - t0
+            release.set()
+            self.assertEqual(st_to, 200, raw_to)
+            self.assertLess(elapsed, 2.0)
+            to_body = json.loads(raw_to)
+            self.assertEqual(to_body["schema_version"], 2)
+            self.assertEqual(vs.validate_instance(to_body, schema), [], to_body)
         finally:
             server.shutdown()
             server.server_close()
