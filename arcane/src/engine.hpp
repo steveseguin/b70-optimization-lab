@@ -228,6 +228,9 @@ public:
                                         " with " + std::to_string(cfg.expert_count) + " experts)");
         if ((cfg.arch == "gemma4" || cfg.arch == "lfm2" || cfg.arch == "muse-glimmer") && wide_slots != 1)
             throw std::invalid_argument("Xe-LPG " + cfg.arch + " requires --slots 1");
+        if (ctx_limit > cfg.max_ctx_train)
+            std::fprintf(stderr, "[b70_engine] WARN: --ctx %d clamped to model context_length=%d\n",
+                         ctx_limit, cfg.max_ctx_train);
         max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
         if (cfg.arch == "gemma4") graph = make_gemma4_graph(gguf, cards, max_ctx, q8_kv, wide_slots);
 #ifdef _WIN32
@@ -262,6 +265,9 @@ public:
             cfg = sf.cfg;
             if (want_fp4_kv)
                 throw std::invalid_argument("--kv fp4 is supported only on deepseek41 GGUF models");
+            if (ctx_limit > cfg.max_ctx_train)
+                std::fprintf(stderr, "[b70_engine] WARN: --ctx %d clamped to model context_length=%d\n",
+                             ctx_limit, cfg.max_ctx_train);
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch == "qwen4exp") {
 #ifdef ARCANE_DYNAMIC_PACKS
@@ -287,7 +293,7 @@ public:
 #endif
             // Qwen35 VMM, DeepSeek41 and Muse preflight free memory before committing pages.
             // Request Sysman before TP discovery, honoring an explicit caller setting.
-            if ((cfg.arch == "qwen35" && !q8_kv && cards.size() <= 2 && cfg.n_embd == 5120) ||
+            if (((cfg.arch == "qwen35" || is_qwen35_alias_arch(cfg.arch)) && !q8_kv && cards.size() <= 2 && cfg.n_embd == 5120) ||
                 cfg.arch == "deepseek41" || cfg.arch == "muse-glimmer")
                 b70::set_env_if_unset("ZES_ENABLE_SYSMAN", "1");
             const bool dense = cfg.arch == "llama" || cfg.arch == "qwen2" || cfg.arch == "qwen3" ||
@@ -302,6 +308,9 @@ public:
             // Qwen4 configures its own TP kernels in both standalone loaders.
             // The other graphs share the BF16 decode launchers as well.
             if (cfg.arch != "qwen4exp") ARCANE_ENGINE_OP(engine_set_shared_multi_gpu)(cards);
+            if (ctx_limit > cfg.max_ctx_train)
+                std::fprintf(stderr, "[b70_engine] WARN: --ctx %d clamped to model context_length=%d\n",
+                             ctx_limit, cfg.max_ctx_train);
             max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
             if (cfg.arch != "qwen4exp" && cfg.arch != "muse-glimmer") reject_dflash(cfg.arch);
 
@@ -330,7 +339,7 @@ public:
                 if (mtp_draft > 0 || mtp_adaptive.enabled)
                     throw std::invalid_argument("nemochonk has no MTP drafting yet (Wave-NC3)");
                 graph = ARCANE_ENGINE_OP(make_nemochonk_graph)(gguf, cards, max_ctx, q8_kv, num_slots);
-            } else if (cfg.arch == "qwen35" || cfg.arch == "qwen35moe") {
+            } else if (is_qwen35_family_arch(cfg.arch)) {
                 graph = ARCANE_ENGINE_OP(make_qwen35_graph)(gguf, cards, max_ctx, q8_kv);
             } else if (cfg.arch == "deepseek2" || cfg.arch == "glm4moelite") {
                 graph = ARCANE_ENGINE_OP(make_mla_moe_graph)(gguf, cards, max_ctx, q8_kv, wide_slots);

@@ -3350,6 +3350,29 @@ public:
         for (int r = 0; r < int(devs.size()); ++r) sum += rank_vram_bytes(r);
         return sum;
     }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t rank = 0) const override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (rank >= ranks.size() || !ranks[rank] || !ranks[rank]->vmm_kv) return 0;
+        const auto& rk = *ranks[rank];
+        const size_t rows = static_cast<size_t>(std::max(1, std::min(rk.capacity, 256)));
+        const size_t row_bytes = rk.vmm_channels() * sizeof(sycl::half);
+        const size_t page = rk.vmm_kv->page_size();
+        if (row_bytes > 0 && rows > std::numeric_limits<size_t>::max() / row_bytes)
+            return std::numeric_limits<size_t>::max();
+        const size_t raw = rows * row_bytes;
+        const size_t plane = page > 0
+            ? (raw > std::numeric_limits<size_t>::max() - (page - 1)
+                   ? std::numeric_limits<size_t>::max()
+                   : ((raw + page - 1) / page) * page)
+            : raw;
+        const size_t n = static_cast<size_t>(Inkling2Rank::full_buffers);
+        if (n > 0 && plane > std::numeric_limits<size_t>::max() / n) return std::numeric_limits<size_t>::max();
+        return plane * n;
+#else
+        (void)rank;
+        return 0;
+#endif
+    }
     size_t rank_vram_bytes(int r) const {
         size_t bytes = devs.at(size_t(r)).total_vram_bytes;
         if (size_t(r) < ranks.size()) {

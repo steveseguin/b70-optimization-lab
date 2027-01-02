@@ -1137,11 +1137,17 @@ private:
 
     bool is_qwen_chat_arch() const {
         return arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe" ||
-               arch == "qwen3" || arch == "qwen3moe" || arch == "qwen2";
+               arch == "qwen3" || arch == "qwen3moe" || arch == "qwen2" ||
+               arch == "minicpmo5_5" || arch == "zyxt";
     }
 
     bool is_thinking_qwen_arch() const {
-        return arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe";
+        if (arch == "qwen4exp" || arch == "qwen35" || arch == "qwen35moe") return true;
+        if (arch == "qwen3" || arch == "qwen3moe") {
+            return chat_template.find("<think>") != std::string::npos ||
+                   chat_template.find("enable_thinking") != std::string::npos;
+        }
+        return false;
     }
 
     bool is_minicpm5_chat() const {

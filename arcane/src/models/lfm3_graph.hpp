@@ -1187,6 +1187,27 @@ public:
 #endif
         return bytes;
     }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t rank = 0) const override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (rank != 0 || !vmm_kv || vmm_slots <= 0) return 0;
+        const size_t rows = static_cast<size_t>(std::max(1, std::min(max_ctx, 256)));
+        const size_t page = vmm_kv->page_size();
+        if (vmm_row_bytes > 0 && rows > std::numeric_limits<size_t>::max() / vmm_row_bytes)
+            return std::numeric_limits<size_t>::max();
+        const size_t raw = rows * vmm_row_bytes;
+        const size_t plane = page > 0
+            ? (raw > std::numeric_limits<size_t>::max() - (page - 1)
+                   ? std::numeric_limits<size_t>::max()
+                   : ((raw + page - 1) / page) * page)
+            : raw;
+        const size_t n = static_cast<size_t>(vmm_slots);
+        if (plane > std::numeric_limits<size_t>::max() / n) return std::numeric_limits<size_t>::max();
+        return plane * n;
+#else
+        (void)rank;
+        return 0;
+#endif
+    }
 
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
 #if defined(B70_HAS_L0_BCS_INTEROP)

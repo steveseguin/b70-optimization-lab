@@ -30,7 +30,9 @@ G4_PATH = MODELS / "gemma4_graph.hpp"
 MTP_PATH = MODELS / "gemma4_mtp.hpp"
 
 GRAPH_METHODS = [
+    "static int parse_wide_mtp_max_batch(const char* env)",
     "bool supports_wide_mtp() const override",
+    "int supports_host_cache() const override",
     "void init_wide_mtp()",
     "void forward_wide_batch_mtp(",
     "void forward_wide_batch_masked(",
@@ -100,6 +102,7 @@ CPP_PRE = r'''
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -117,6 +120,7 @@ inline void free(void*, void*) noexcept {}
 
 namespace b70 {
 
+inline int sampler_plan() { return 0; }
 static long g_checks = 0;
 #define CHECK(c) do { ++g_checks; if (!(c)) { std::fprintf(stderr, "CHECK FAILED line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
 
@@ -152,7 +156,12 @@ static uint64_t mix(uint64_t h, int32_t t) {
 static uint64_t load_u64(const float* p) { uint64_t v; std::memcpy(&v, p, 8); return v; }
 static void store_u64(float* p, uint64_t v) { std::memcpy(p, &v, 8); }
 
-namespace sampler { struct SamplingParams { int tag = 0; }; }
+namespace sampler {
+struct SamplingParams { int tag = 0; };
+inline constexpr uint32_t kNoToken = ~uint32_t(0);
+template <class... A> void sample_rows_tp(A&&...) {}
+template <class... A> void sample_rows_1rank(A&&...) {}
+}
 
 struct Queue {
     int waits = 0, wait_and_throw_calls = 0;
@@ -244,7 +253,7 @@ struct Mtp {
     Gemma4Graph* g = nullptr;
     bool init_wide_ok = true, throw_in_draft = false, throw_in_init = false;
     int wide_max_b = 0, init_calls = 0, reset_wide_calls = 0, last_init_max_b = -1, last_init_slot_ctx = -1;
-    int calls = 0, maxB = 0, last_k_arg = -1, last_B_arg = -1, draft_mode = 0;
+    int calls = 0, maxB = 0, last_k_arg = -1, last_B_arg = -1, draft_mode = 0, serial_draft_calls = 0;
     std::vector<int32_t> last_slots, last_P;
 
 __MTP_WS__
@@ -268,14 +277,20 @@ __MTP_WS__
     }
     void draft_wide(Queue&, const Weight&, const int32_t* slots, const int32_t* P, const int32_t* tok,
                     const float* hh, int B, int k, int32_t* out, void*);
+    void draft(Queue&, const Weight&, int32_t cur_tok, int P, int k, int32_t* out, void*);
 };
 
 struct Gemma4Graph {
     static constexpr int MAX_WIDE_BATCH = 64, MAX_PREFILL_CHUNK = CHUNK_CAP, MAX_BATCH = 64, kMaxMtpDraft = 4;
+    static constexpr int kDefaultWideMtpMaxBatch = 2;
     using WideRowInts = std::array<int32_t, MAX_PREFILL_CHUNK>;
     int tp = 1, wide_slots = 4, slot_ctx = 4096, cur_pos = 0, mtp_k_ = 4;
     int view_slot = 0, prof_decode_ = 0, prof_prefill_ = 0;
-    bool wide_mtp_enabled_, mtp_h_valid_ = false, has_ple = false, serial_moe_rows_ = false;
+    enum class QualityMode { Balanced, Speed, Lossless };
+    QualityMode quality_mode = QualityMode::Balanced;
+    bool wide_mtp_enabled_, mtp_h_valid_ = false, has_ple = false, serial_moe_rows_ = false, wide_dma_guarded_ = false;
+    int wide_mtp_max_batch_ = parse_wide_mtp_max_batch(std::getenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH"));
+    bool mtp_budget_cap_ = true;
     bool fused_softcap_argmax = true, samp = false, json = false, lm_shard = false, skip_kv_shared_suffix = false;
     bool tp_p2p_req = false, vmm_stats_ = false, fail_score = false;
     int64_t ple_n_rows = kVocab;
@@ -302,7 +317,11 @@ struct Gemma4Graph {
     struct { int vocab_size = kVocab, n_embd = 2, swa_window = 1024; float rms_eps = 0.0f, final_logit_softcap = 30.0f; } cfg;
     struct Layer { int head_dim = 256, n_heads = 16, n_kv_heads = 8; bool is_swa = false; };
     std::vector<Layer> layers{Layer{256, 16, 8, false}};
-    struct Hc { int n = 0; void invalidate() { ++n; } void on_reset() { ++n; } void on_tokens(int, const int32_t*, int) {} } hc;
+    struct Hc {
+        int n = 0; bool on = false;
+        void invalidate() { ++n; } void on_reset() { ++n; } void on_tokens(int, const int32_t*, int) {}
+        bool active(int ws) const { return on && ws == 1; }
+    } hc;
     struct { float d_norm[16]{}, d_x[2048]{}, output_norm[16]{}; } peer_storage;
     int hc_wide_slots() const { return 1; }
     auto& peer(int) { return peer_storage; }
@@ -324,6 +343,8 @@ struct Gemma4Graph {
     int32_t d_tokens[1024]{}, d_argmax[1024]{};
     float logits[2048]{}, vlogits[2048]{};
     float *d_logits = logits, *d_vlogits = vlogits;
+    int32_t d_vids_storage[64]{}; int32_t* d_vids = d_vids_storage;
+    int sampler_scratch_ = 0;
     float* d_argmax_part_vals = nullptr;
     int32_t* d_argmax_part_ids = nullptr;
     int32_t* d_wide_mtp_p = nullptr;
@@ -334,7 +355,7 @@ struct Gemma4Graph {
 
     std::mt19937 rng{1};
     std::vector<std::vector<uint64_t>> kv = std::vector<std::vector<uint64_t>>(MAX_WIDE_BATCH, std::vector<uint64_t>(16384, 0));
-    std::vector<std::pair<int, int>> pass_log;
+    std::vector<std::pair<int, int>> pass_log, vmm_log;
     std::vector<int32_t> pass_tok;
 
     Gemma4Graph() : wide_mtp_enabled_(env_flag("B70_GEMMA4_WIDE_MTP", true)) { mtp_->g = this; }
@@ -345,7 +366,26 @@ struct Gemma4Graph {
     bool supports_prefill_slots_batch() const noexcept { return supports_slot_prefill(); }
     void report_swa_ring_vmm(const char*) const {}
     struct ProfStep { int tokens; ProfStep(Gemma4Graph*, int&, int n) : tokens(n) {} ~ProfStep() {} };
-    void ensure_vmm_kv(int s, int e) { CHECK(s >= 0 && s < MAX_WIDE_BATCH && e <= slot_ctx); }
+    void ensure_vmm_kv(int s, int e) { CHECK(s >= 0 && s < MAX_WIDE_BATCH && e <= slot_ctx); vmm_log.emplace_back(s, e); }
+    void shard_lm_head(int, bool, int, bool) {}
+    float* shard_logits(bool) { return d_vlogits; }
+    void sharded_argmax(bool, int, int32_t*) {}
+    std::vector<int32_t> sampling_row_history(const int32_t*, size_t) const { return {}; }
+    int32_t forward_chunk(const int32_t* tok, int n, bool) {
+        CHECK(n == 1);
+        const int pos = wide_slot_len[0];
+        run_layers(tok, nullptr, &pos, 1, false, false);
+        launch_rmsnorm(dev.q, d_x, output_norm, d_norm, 1, cfg.n_embd, cfg.rms_eps);
+        const int32_t next = nxt(load_u64(d_norm));
+        cur_pos = pos + 1;
+        wide_slot_len[0] = cur_pos;
+        if (mtp_) {
+            std::memcpy(mtp_->d_h, d_norm, size_t(cfg.n_embd) * sizeof(float));
+            mtp_h_valid_ = true;
+            share_serial_mtp_h();
+        }
+        return next;
+    }
 
     void run_layers(const int32_t* t, const int32_t* slots, const int32_t* p, int R, bool wide, bool kv_only = false) {
         (void)kv_only;
@@ -357,6 +397,7 @@ struct Gemma4Graph {
             const int s = sl[static_cast<size_t>(m)], pos = ps[static_cast<size_t>(m)];
             CHECK(s >= 0 && s < wide_slots && pos >= 0 && pos < slot_ctx);
             CHECK(wide_slot_len[s] <= pos);
+            if (wide) ensure_vmm_kv(s, pos + 1);
             pass_log.emplace_back(s, pos);
             pass_tok.push_back(t[m]);
         }
@@ -425,6 +466,21 @@ void Mtp::draft_wide(Queue&, const Weight&, const int32_t* slots, const int32_t*
     }
 }
 
+void Mtp::draft(Queue&, const Weight&, int32_t cur_tok, int P, int k, int32_t* out, void*) {
+    ++serial_draft_calls;
+    if (k <= 0) return;
+    uint64_t h = load_u64(d_h);
+    CHECK(P > 0 && h == g->kv[0][static_cast<size_t>(P - 1)]);
+    int32_t t = cur_tok;
+    for (int s = 0; s < k; ++s) {
+        h = mix(h, t);
+        t = nxt(h);
+        if (draft_mode == 1 && s == 0) t = (t + 1) % kVocab;
+        else if (draft_mode == 0 && g->rng() % 5 == 0) t = static_cast<int32_t>(g->rng() % uint32_t(kVocab));
+        out[s] = t;
+    }
+}
+
 namespace {
 
 static void enable_wide(Gemma4Graph& g) {
@@ -455,6 +511,7 @@ static WmSummary check_wm_call(Gemma4Graph& g, const std::vector<int32_t>& tok, 
     const int B = int(tok.size());
     CHECK(int(slots.size()) == B && int(pos.size()) == B && int(budget.size()) == B);
 
+    const bool plain_fallback = B > g.wide_mtp_max_batch_;
     int k_cap = std::min({g.mtp_k_, g.kMaxMtpDraft, g.MAX_PREFILL_CHUNK / B - 1});
     if (g.swa_ring_.active) k_cap = std::min(k_cap, std::max(0, g.swa_ring_.cap - g.swa_ring_.window));
 
@@ -464,7 +521,7 @@ static WmSummary check_wm_call(Gemma4Graph& g, const std::vector<int32_t>& tok, 
     for (int i = 0; i < B; ++i) {
         const int s = slots[static_cast<size_t>(i)], p = pos[static_cast<size_t>(i)];
         CHECK(s >= 0 && s < g.wide_slots && p >= 0 && p < g.slot_ctx && p <= g.wide_slot_len[s]);
-        if (p > 0 && g.slot_mtp_h_ready(s, p))
+        if (!plain_fallback && p > 0 && g.slot_mtp_h_ready(s, p))
             exp_depth[static_cast<size_t>(i)] = std::min({k_cap, budget[static_cast<size_t>(i)] - 1, g.slot_ctx - 1 - p});
         const int d = exp_depth[static_cast<size_t>(i)];
         if (d > 0) { ++exp_n_draft; exp_kmax = std::max(exp_kmax, d); }
@@ -476,6 +533,7 @@ static WmSummary check_wm_call(Gemma4Graph& g, const std::vector<int32_t>& tok, 
     const int draft_calls_before = g.mtp_->calls;
     g.pass_log.clear();
     g.pass_tok.clear();
+    g.vmm_log.clear();
     g.mtp_->last_k_arg = -1;
     g.mtp_->last_B_arg = -1;
 
@@ -489,6 +547,14 @@ static WmSummary check_wm_call(Gemma4Graph& g, const std::vector<int32_t>& tok, 
         CHECK(g.mtp_->last_k_arg == exp_kmax && g.mtp_->last_B_arg == exp_n_draft);
     } else {
         CHECK(g.mtp_->calls == draft_calls_before);
+    }
+    if (plain_fallback) {
+        CHECK(drafted == 0 && accepted == 0);
+        CHECK(g.vmm_log.size() == static_cast<size_t>(B));
+        for (int i = 0; i < B; ++i) {
+            CHECK(g.vmm_log[static_cast<size_t>(i)].first == slots[static_cast<size_t>(i)]);
+            CHECK(g.vmm_log[static_cast<size_t>(i)].second == pos[static_cast<size_t>(i)] + 1);
+        }
     }
 
     std::vector<int> row0(static_cast<size_t>(B), 0);
@@ -583,6 +649,38 @@ static void test_supports_and_init_gating() {
     g.wide_slots = 1; CHECK(!g.supports_wide_mtp()); g.wide_slots = 4;
     g.mtp_k_ = 0; CHECK(!g.supports_wide_mtp()); g.mtp_k_ = 4;
     g.wide_mtp_enabled_ = false; CHECK(!g.supports_wide_mtp()); g.wide_mtp_enabled_ = true;
+    CHECK(g.wide_mtp_max_batch_ == 2);
+    g.wide_mtp_max_batch_ = 0; CHECK(!g.supports_wide_mtp()); g.wide_mtp_max_batch_ = 2;
+
+    setenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH", "0", 1);
+    Gemma4Graph gcap0;
+    gcap0.wide_slots = 4;
+    CHECK(gcap0.wide_mtp_max_batch_ == 0);
+    gcap0.init_wide_mtp();
+    CHECK(gcap0.mtp_->init_calls == 0 && gcap0.d_wide_mtp_h == nullptr && gcap0.slot_mtp_h_valid_.empty());
+    CHECK(!gcap0.supports_wide_mtp());
+    unsetenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH");
+
+    // B70_GEMMA4_WIDE_MTP=0 still overrides a positive B70_GEMMA4_WIDE_MTP_MAX_BATCH.
+    setenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH", "4", 1);
+    setenv("B70_GEMMA4_WIDE_MTP", "0", 1);
+    Gemma4Graph gcap4_off;
+    gcap4_off.wide_slots = 4;
+    CHECK(gcap4_off.wide_mtp_max_batch_ == 4 && !gcap4_off.wide_mtp_enabled_);
+    gcap4_off.init_wide_mtp();
+    CHECK(gcap4_off.mtp_->init_calls == 0 && !gcap4_off.supports_wide_mtp());
+    unsetenv("B70_GEMMA4_WIDE_MTP");
+    unsetenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH");
+
+    // supports_host_cache() reflects hc.active() and the ring guard (tri-state int: exact 1/0 here).
+    CHECK(g.supports_host_cache() == 0);
+    g.hc.on = true;
+    CHECK(g.supports_host_cache() == 1);
+    g.swa_ring_.active = true;
+    CHECK(g.supports_host_cache() == 0);
+    g.swa_ring_.active = false;
+    g.hc.on = false;
+    CHECK(g.supports_host_cache() == 0);
 
     setenv("B70_GEMMA4_WIDE_MTP", "0", 1);
     Gemma4Graph g0;
@@ -741,7 +839,7 @@ static void test_lifecycle_validity() {
 static void test_wm_serial_parity_mixed_and_reject() {
     for (int mode = 0; mode < 3; ++mode) {
         Gemma4Graph g;
-        g.wide_slots = 16; g.slot_ctx = 2048; g.mtp_k_ = 4;
+        g.wide_slots = 16; g.slot_ctx = 2048; g.mtp_k_ = 4; g.wide_mtp_max_batch_ = 64;
         g.mtp_->draft_mode = mode;
         enable_wide(g);
         const std::vector<int> slot_ids = {11, 0, 5, 3, 15, 7, 2};
@@ -777,10 +875,10 @@ static void test_wm_serial_parity_mixed_and_reject() {
         if (mode == 2) CHECK(agg.full_acc > 50);
     }
 
-    // Pre-validation refusals mutate nothing.
+    // Pre-validation refusals mutate nothing (also when B > max_batch would otherwise fall back).
     {
         Gemma4Graph g;
-        g.wide_slots = 8; g.slot_ctx = 512;
+        g.wide_slots = 8; g.slot_ctx = 512; g.wide_mtp_max_batch_ = 1;
         enable_wide(g);
         seed_slot_scored_w(g, 1, 1);
         seed_slot_scored_w(g, 2, 1);
@@ -802,7 +900,7 @@ static void test_wm_serial_parity_mixed_and_reject() {
 
 static void test_wm_b64_saturation() {
     Gemma4Graph g;
-    g.wide_slots = 64; g.slot_ctx = 8192; g.mtp_k_ = 4;
+    g.wide_slots = 64; g.slot_ctx = 8192; g.mtp_k_ = 4; g.wide_mtp_max_batch_ = 64;
     enable_wide(g);
     std::vector<int32_t> tok(64), out(64);
     std::vector<int> sl(64), po(64, 0);
@@ -838,7 +936,7 @@ static void test_wm_b64_saturation() {
 
 static void test_wm_swa_ring_wrap_highwater() {
     Gemma4Graph g;
-    g.wide_slots = 8; g.slot_ctx = 8192; g.mtp_k_ = 4;
+    g.wide_slots = 8; g.slot_ctx = 8192; g.mtp_k_ = 4; g.wide_mtp_max_batch_ = 8;
     g.swa_ring_.active = true; g.swa_ring_.window = 1024; g.swa_ring_.cap = 1280; g.swa_ring_.slots = 8;
     enable_wide(g);
 
@@ -914,7 +1012,7 @@ static void test_wm_image_refusal_and_pos0_restart() {
 static void test_exception_validity_non_leak_and_dma_guard() {
     for (bool double_fault : {false, true}) {
         Gemma4Graph g;
-        g.wide_slots = 6; g.slot_ctx = 1024; g.mtp_k_ = 4;
+        g.wide_slots = 6; g.slot_ctx = 1024; g.mtp_k_ = 4; g.wide_mtp_max_batch_ = 8;
         enable_wide(g);
         for (int s = 0; s < 6; ++s) for (int j = 0; j < 3; ++j) seed_slot_scored_w(g, s, 1);
         g.dev.q.fail_next_wait_and_throw = true;
@@ -1071,7 +1169,7 @@ static void test_p11_hd128_refusal_zero_leaks() {
 static void test_p12_wide_host_owner_retain_and_recreate() {
     for (int mode : {1, 2}) {   // 1: retained by simulated quarantine; 2: released immediately
         Gemma4Graph g;
-        g.wide_slots = 4; g.slot_ctx = 1024; g.mtp_k_ = 4;
+        g.wide_slots = 4; g.slot_ctx = 1024; g.mtp_k_ = 4; g.wide_mtp_max_batch_ = 8;
         enable_wide(g);
         for (int s = 0; s < 4; ++s) for (int j = 0; j < 3; ++j) seed_slot_scored_w(g, s, 1);
 
@@ -1101,7 +1199,7 @@ static void test_p12_wide_host_owner_retain_and_recreate() {
 static void test_p25_late_copy_throw_atomic_commit() {
     for (bool exact_pos : {true, false}) {
         Gemma4Graph g;
-        g.wide_slots = 6; g.slot_ctx = 1024; g.mtp_k_ = 4;
+        g.wide_slots = 6; g.slot_ctx = 1024; g.mtp_k_ = 4; g.wide_mtp_max_batch_ = 8;
         enable_wide(g);
         for (int s : {0, 2, 3}) for (int j = 0; j < 3; ++j) seed_slot_scored_w(g, s, 1);
 
@@ -1149,6 +1247,240 @@ static void test_p25_late_copy_throw_atomic_commit() {
     }
 }
 
+static void test_parse_wide_mtp_max_batch_values() {
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch(nullptr) == 2);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("") == 2);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("0") == 0);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("1") == 1);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("2") == 2);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("4") == 4);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("12") == 12);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("64") == 64);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("999") == 64);
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("-1") == 2);    // stderr warning
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("abc") == 2);   // stderr warning
+    CHECK(Gemma4Graph::parse_wide_mtp_max_batch("4x") == 2);    // stderr warning
+}
+
+static void test_wide_mtp_max_batch_dispatch_boundaries() {
+    Gemma4Graph g;
+    g.wide_slots = 16; g.slot_ctx = 2048; g.mtp_k_ = 4;
+    CHECK(g.wide_mtp_max_batch_ == 2);
+    enable_wide(g);
+    for (int s = 0; s < 12; ++s) for (int j = 0; j < 3; ++j) seed_slot_scored_w(g, s, 1);
+
+    for (int B : {1, 2}) {
+        std::vector<int32_t> tok(B), budget(B, 4), pos(B);
+        std::vector<int> sl(B);
+        for (int i = 0; i < B; ++i) { sl[i] = (i * 5) % 12; pos[i] = g.wide_slot_len[sl[i]]; tok[i] = 10 + i; }
+        const int dc = g.mtp_->calls;
+        check_wm_call(g, tok, sl, pos, budget);
+        CHECK(g.mtp_->calls == dc + 1);
+        CHECK(g.mtp_->last_B_arg == B);
+    }
+    for (int B : {3, 4, 12}) {
+        std::vector<int32_t> tok(B), budget(B, 5), pos(B);
+        std::vector<int> sl(B);
+        for (int i = 0; i < B; ++i) { sl[i] = (i * 7 + 1) % 12; pos[i] = g.wide_slot_len[sl[i]]; tok[i] = 20 + i; }
+        g.mtp_->draft_mode = 2;  // drafts would all be accepted if run; fallback must never draft
+        const int dc = g.mtp_->calls;
+        check_wm_call(g, tok, sl, pos, budget);
+        CHECK(g.mtp_->calls == dc);
+        CHECK(!g.serial_moe_rows_);
+        CHECK(g.pass_log.size() == static_cast<size_t>(B));
+        g.mtp_->draft_mode = 0;
+    }
+
+    setenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH", "64", 1);
+    {
+        Gemma4Graph g64;
+        g64.wide_slots = 16; g64.slot_ctx = 2048; g64.mtp_k_ = 4;
+        CHECK(g64.wide_mtp_max_batch_ == 64);
+        enable_wide(g64);
+        for (int s = 0; s < 12; ++s) for (int j = 0; j < 2; ++j) seed_slot_scored_w(g64, s, 1);
+        std::vector<int32_t> tok(12), pos(12), budget(12, 5);
+        std::vector<int> sl(12);
+        for (int i = 0; i < 12; ++i) { sl[i] = i; pos[i] = g64.wide_slot_len[i]; tok[i] = 30 + i; }
+        const int dc = g64.mtp_->calls;
+        check_wm_call(g64, tok, sl, pos, budget);
+        CHECK(g64.mtp_->calls == dc + 1 && g64.mtp_->last_B_arg == 12);
+    }
+    unsetenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH");
+}
+
+static void check_serial_mtp_call(Gemma4Graph& g, int32_t tok, int max_new) {
+    const int P = g.cur_pos;
+    CHECK(g.wide_slot_len[0] == P);
+    const uint64_t pre_h = P > 0 ? g.kv[0][static_cast<size_t>(P - 1)] : 99u;
+    std::vector<int32_t> out;
+    int od = -1, oa = -1;
+    g.decode_step_mtp(tok, max_new, out, &od, &oa);
+    CHECK(!out.empty() && int(out.size()) <= max_new);
+    CHECK(od >= 0 && oa == int(out.size()) - 1);
+    uint64_t replay = pre_h;
+    int32_t feed = tok;
+    for (size_t j = 0; j < out.size(); ++j) {
+        replay = mix(replay, feed);
+        CHECK(out[j] == nxt(replay));
+        CHECK(g.kv[0][static_cast<size_t>(P) + j] == replay);
+        feed = out[j];
+    }
+    CHECK(g.cur_pos == P + int(out.size()) && g.wide_slot_len[0] == g.cur_pos);
+    CHECK(!g.serial_moe_rows_ && g_verify == 0);
+    CHECK(g.mtp_h_valid_ && g.slot_mtp_h_valid_[0] == 1 && g.slot_mtp_h_ready(0, g.wide_slot_len[0]));
+    const uint64_t last_h = g.kv[0][static_cast<size_t>(g.wide_slot_len[0] - 1)];
+    CHECK(load_u64(g.mtp_->d_h) == last_h);
+    CHECK(load_u64(g.d_wide_mtp_h) == last_h);
+}
+
+static void run_slot_list_wm(Gemma4Graph& g, const std::vector<int>& sl, bool restart0, int seed) {
+    const size_t B = sl.size();
+    std::vector<int32_t> tok(B), pos(B), budget(B);
+    for (size_t i = 0; i < B; ++i) {
+        pos[i] = restart0 ? 0 : g.wide_slot_len[sl[i]];
+        tok[i] = (seed * 13 + static_cast<int>(i) * 7 + sl[i]) % (kVocab - 3);
+        budget[i] = 1 + ((seed + static_cast<int>(i)) % 6);
+    }
+    check_wm_call(g, tok, sl, pos, budget);
+}
+
+static void test_wide_mtp_dynamic_slot_churn_and_serial() {
+    Gemma4Graph g;
+    g.wide_slots = 16; g.slot_ctx = 4096; g.mtp_k_ = 4;
+    CHECK(g.wide_mtp_max_batch_ == 2);
+    enable_wide(g);
+
+    run_slot_list_wm(g, {0, 1}, false, 1);                 // B=2 at pos 0
+    run_slot_list_wm(g, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, false, 2);  // B=12 join -> plain W
+    run_slot_list_wm(g, {0, 1}, false, 3);                 // B=2 leave -> drafts
+    run_slot_list_wm(g, {2, 0, 11, 5}, true, 4);           // reuse pos=0 on a B=4 subset
+    run_slot_list_wm(g, {0, 2}, false, 5);                 // B=2 after restart
+    run_slot_list_wm(g, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, false, 6);  // B=12 again
+    {
+        const int dc = g.mtp_->calls;
+        run_slot_list_wm(g, {0}, false, 7);                // B=1 with valid hidden row drafts
+        CHECK(g.mtp_->calls == dc + 1 && g.mtp_->last_B_arg == 1);
+    }
+
+    // Wide -> serial decode_step_mtp() on slot 0 across accept/reject draft modes.
+    for (int mode = 0; mode < 3; ++mode) {
+        g.mtp_->draft_mode = mode;
+        for (int step = 0; step < 5; ++step) check_serial_mtp_call(g, 40 + mode * 11 + step, 6);
+    }
+    g.mtp_->draft_mode = 0;
+    run_slot_list_wm(g, {0, 3, 5, 7}, false, 8);           // back to wide B=4 fallback after serial
+    run_slot_list_wm(g, {0, 2}, false, 9);                 // and wide B=2 drafting
+
+    // Random join/leave/restart/rewind fuzz across the cutoff boundary vs the greedy oracle.
+    std::mt19937 rng(20270102);
+    const std::vector<int> Bs = {1, 2, 3, 4, 8, 12, 16};
+    for (int step = 0; step < 100; ++step) {
+        const int B = Bs[rng() % Bs.size()];
+        std::vector<int> perm(16);
+        for (int i = 0; i < 16; ++i) perm[i] = i;
+        std::shuffle(perm.begin(), perm.end(), rng);
+        std::vector<int> sl(perm.begin(), perm.begin() + B);
+        std::vector<int32_t> tok(B), pos(B), budget(B);
+        for (int i = 0; i < B; ++i) {
+            pos[i] = (rng() % 8 == 0) ? 0 : g.wide_slot_len[sl[i]];
+            tok[i] = static_cast<int32_t>((step * 17 + i * 5) % (kVocab - 1));
+            budget[i] = 1 + static_cast<int>(rng() % 7);
+        }
+        if (step % 9 == 4) {
+            const int rs = sl[0];
+            const int rp = std::max(0, g.wide_slot_len[rs] - 1);
+            g.rewind_slot(rs, rp);
+            CHECK(g.slot_mtp_h_valid_[rs] == 0);
+            for (int i = 0; i < B; ++i) if (sl[i] == rs) pos[i] = rp;
+        }
+        g.mtp_->draft_mode = static_cast<int>(step % 3);
+        check_wm_call(g, tok, sl, pos, budget);
+        if (step % 10 == 7) {
+            CHECK(g.cur_pos == g.wide_slot_len[0]);
+            g.mtp_->draft_mode = 0;
+            check_serial_mtp_call(g, 71 + (step % 13), 5);
+        }
+    }
+    g.mtp_->draft_mode = 0;
+}
+
+static void test_wide_mtp_fallback_throws_before_delegation() {
+    Gemma4Graph g;
+    g.wide_slots = 16; g.slot_ctx = 512;
+    CHECK(g.wide_mtp_max_batch_ == 2);
+    enable_wide(g);
+    for (int s : {0, 1, 2}) for (int j = 0; j < 3; ++j) seed_slot_scored_w(g, s, 1);
+    g.slot_pic_spans_[2].push_back({0, 5});
+
+    auto check_no_mutation = [&](auto&& fn, bool invalid_arg) {
+        const auto len0 = g.wide_slot_len;
+        const auto val0 = g.slot_mtp_h_valid_;
+        const auto spans0 = g.slot_pic_spans_[2];
+        const int hc0 = g.hc.n, dc = g.mtp_->calls, cur0 = g.cur_pos;
+        g.pass_log.clear();
+        g.vmm_log.clear();
+        std::vector<std::vector<int32_t>> out = {{99, 98}};
+        const auto out0 = out;
+        int od = -1, oa = -1;
+        bool threw = false;
+        try { fn(out, od, oa); } catch (const std::invalid_argument&) { threw = invalid_arg; } catch (const std::logic_error&) { threw = !invalid_arg; } catch (...) {}
+        CHECK(threw);
+        CHECK(od == 0 && oa == 0 && out == out0);
+        CHECK(g.wide_slot_len == len0 && g.slot_mtp_h_valid_ == val0 && g.slot_pic_spans_[2] == spans0);
+        CHECK(g.hc.n == hc0 && g.mtp_->calls == dc && g.cur_pos == cur0 && !g.serial_moe_rows_);
+        CHECK(g.pass_log.empty() && g.vmm_log.empty());
+    };
+
+    int32_t t[3] = {7, 8, 9}, s[3] = {0, 1, 2}, p[3] = {3, 3, 3}, b[3] = {4, 4, 4};
+    check_no_mutation([&](std::vector<std::vector<int32_t>>& o, int& d, int& a) {
+        g.samp = true;
+        try { g.forward_wide_batch_mtp(t, s, p, b, 3, o, &d, &a); } catch (...) { g.samp = false; throw; }
+        g.samp = false;
+    }, true);
+    CHECK(!g.samp);
+
+    check_no_mutation([&](std::vector<std::vector<int32_t>>& o, int& d, int& a) {
+        g.json = true;
+        try { g.forward_wide_batch_mtp(t, s, p, b, 3, o, &d, &a); } catch (...) { g.json = false; throw; }
+        g.json = false;
+    }, true);
+    CHECK(!g.json);
+
+    {
+        int32_t b0[3] = {4, 0, 4};
+        check_no_mutation([&](std::vector<std::vector<int32_t>>& o, int& d, int& a) {
+            g.forward_wide_batch_mtp(t, s, p, b0, 3, o, &d, &a);
+        }, true);
+        int32_t bn[3] = {4, 4, -2};
+        check_no_mutation([&](std::vector<std::vector<int32_t>>& o, int& d, int& a) {
+            g.forward_wide_batch_mtp(t, s, p, bn, 3, o, &d, &a);
+        }, true);
+    }
+
+    // Image slot at pos > 0 throws before fallback even when other rows are valid.
+    {
+        int32_t si[3] = {0, 2, 1}, pi[3] = {3, 3, 3};
+        check_no_mutation([&](std::vector<std::vector<int32_t>>& o, int& d, int& a) {
+            g.forward_wide_batch_mtp(t, si, pi, b, 3, o, &d, &a);
+        }, true);
+    }
+
+    // B > max_batch with cutoff disabled (0) fails supports_wide_mtp() up front.
+    {
+        const int saved = g.wide_mtp_max_batch_;
+        g.wide_mtp_max_batch_ = 0;
+        CHECK(!g.supports_wide_mtp());
+        check_no_mutation([&](std::vector<std::vector<int32_t>>& o, int& d, int& a) {
+            g.forward_wide_batch_mtp(t, s, p, b, 3, o, &d, &a);
+        }, false);
+        g.wide_mtp_max_batch_ = saved;
+    }
+
+    // At pos == 0 an image-holding slot restarts cleanly through the plain-W fallback (B=3 > 2).
+    check_wm_call(g, {7, 8, 9}, {0, 2, 1}, {0, 0, 0}, {4, 4, 4});
+    CHECK(g.slot_pic_spans_[2].empty() && g.wide_slot_len[2] == 1 && g.slot_mtp_h_ready(2, 1));
+}
+
 }  // namespace
 
 int run_all_tests() {
@@ -1163,6 +1495,10 @@ int run_all_tests() {
     test_p11_hd128_refusal_zero_leaks();
     test_p12_wide_host_owner_retain_and_recreate();
     test_p25_late_copy_throw_atomic_commit();
+    test_parse_wide_mtp_max_batch_values();
+    test_wide_mtp_max_batch_dispatch_boundaries();
+    test_wide_mtp_dynamic_slot_churn_and_serial();
+    test_wide_mtp_fallback_throws_before_delegation();
     CHECK(g_checks > 20000);
     std::printf("CPU_WIDE_MTP_HARNESS_PASS checks=%ld\n", g_checks);
     return 0;
@@ -1179,7 +1515,9 @@ def compose_cpp() -> str:
     mtp = MTP_PATH.read_text()
     guard_cls = "template <class T>\n" + extract_class_or_struct(mtp, "class WideHostDmaGuard").replace("sycl::queue&", "Queue&")
     alloc_mark = extract_class_or_struct(mtp, "struct Gemma4WideAllocMark")
-    methods = "\n\n".join(extract_method(g4, head) for head in GRAPH_METHODS)
+    serial_idx = g4.rindex("    void decode_step_mtp(")
+    serial_mtp = extract_method(g4[serial_idx:], "void decode_step_mtp(", indent="    ")
+    methods = "\n\n".join(extract_method(g4, head) for head in GRAPH_METHODS) + "\n\n" + serial_mtp
     mtp_ws = extract_method(mtp, "size_t wide_scratch_bytes(int max_b) const noexcept")
     return (CPP_PRE.replace("__GUARD_CLS__", guard_cls)
                    .replace("__ALLOC_MARK__", alloc_mark)
@@ -1208,10 +1546,10 @@ class WideMtpCpuContracts(unittest.TestCase):
                       wm)
         self.assertIn("std::vector<std::vector<int32_t>> staged_out", wm)
         self.assertLess(wm.index("copy_slot_mtp_h(d_norm, slot_of.data(), last_row.data(), B);"),
-                        wm.index("out_tokens = std::move(staged_out);"))
-        self.assertLess(wm.index("out_tokens = std::move(staged_out);"),
+                        wm.rindex("out_tokens = std::move(staged_out);"))
+        self.assertLess(wm.rindex("out_tokens = std::move(staged_out);"),
                         wm.index("publish_slot_mtp_h(slot_of.data(), B);"))
-        self.assertLess(wm.index("out_tokens = std::move(staged_out);"),
+        self.assertLess(wm.rindex("out_tokens = std::move(staged_out);"),
                         wm.index("cur_pos = wide_slot_len[0];"))
 
         init_w = extract_method(g4, "void init_wide_mtp()")
@@ -1251,6 +1589,111 @@ class WideMtpCpuContracts(unittest.TestCase):
         t242 = (TESTS / "test_gemma4_w23e_e4b_swa_ring_242.cpp").read_text()
         self.assertIn("slot_mtp_h_valid_zero", t242)
 
+        # Adaptive wide-MTP cutoff contracts.
+        self.assertIn("std::strtol", extract_method(g4, "static int parse_wide_mtp_max_batch(const char* env)"))
+        self.assertNotIn("env_int(", extract_method(g4, "static int parse_wide_mtp_max_batch(const char* env)"))
+        self.assertIn('parse_wide_mtp_max_batch(std::getenv("B70_GEMMA4_WIDE_MTP_MAX_BATCH"))', g4)
+        self.assertIn("max_batch=%d", init_w)
+        self.assertIn("wide_mtp_enabled_ && wide_mtp_max_batch_ > 0", init_w)
+        self.assertIn("wide_mtp_max_batch_ > 0", extract_method(g4, "bool supports_wide_mtp() const override"))
+        fb = "if (B > wide_mtp_max_batch_ && quality_mode != QualityMode::Lossless) {"
+        self.assertIn(fb, wm)
+        self.assertIn("if (B > wide_mtp_max_batch_ && quality_mode == QualityMode::Lossless) k_cap = 0;", wm)
+        self.assertIn("forward_wide_batch_masked(row_tok.data(), row_slot.data(), row_pos.data(), B, nullptr, plain_next.data());", wm)
+        # After full validation, before ensure_vmm_kv / draft_wide.
+        self.assertLess(wm.index('if (max_new_arr[i] < 1) throw'), wm.index(fb))
+        self.assertLess(wm.index('holds an image"'), wm.index(fb))
+        self.assertLess(wm.index(fb), wm.index("ensure_vmm_kv(slot_of[i], pos_of[i] + depth[i] + 1)"))
+        self.assertLess(wm.index(fb), wm.index("draft_wide("))
+        self.assertLess(wm.index("if (out_drafted) *out_drafted = 0;"), wm.index(fb))
+        self.assertLess(wm.index("if (out_accepted) *out_accepted = 0;"), wm.index(fb))
+
+        # R6 (c) and (d): context clamp warnings, ring wording scope, host-cache support override.
+        dense_path = MODELS / "dense_graph.hpp"
+        dense = dense_path.read_text()
+        self.assertEqual(g4.count('"[Gemma4] WARN: --ctx %d clamped to model context_length=%d\\n"'), 1)
+        self.assertEqual(dense.count('"[Dense] WARN: --ctx %d clamped to model context_length=%d\\n"'), 2)
+        for text in (g4, dense):
+            self.assertIn("if (ctx_limit > cfg.max_ctx_train)", text)
+        self.assertIn("int supports_host_cache() const override", g4)
+        self.assertIn("int supports_host_cache() const override", dense)
+        self.assertIn("hc.active(hc_wide_slots())", extract_method(g4, "int supports_host_cache() const override"))
+        self.assertIn("hc.active(hc_wide_slots())", extract_method(dense, "int supports_host_cache() const override"))
+        ss = extract_method(g4, "void set_serve_mode(bool serve) override")
+        self.assertIn("(self.kWideSlotApi && self.tp == 1) || self.wide_slots == 1", ss)
+        self.assertIn('" (the default; B70_GEMMA4_SWA_KV_RING=0 brings it back)"', ss)
+
+    def test_warn_stderr_and_ring_wording(self) -> None:
+        g4 = G4_PATH.read_text()
+        parse_fn = extract_method(g4, "static int parse_wide_mtp_max_batch(const char* env)")
+        ss_fn = extract_method(g4, "void set_serve_mode(bool serve) override")
+        cpp = r'''
+#include <array>
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <vector>
+struct HostCacheEnvConfig { std::string raw_flag = "auto"; };
+struct Ring { bool active = true; };
+struct Hc {
+    bool serve_mode = true; int inits = 0;
+    void init(const char*, int) { ++inits; }
+    bool active(int) const { return false; }
+};
+struct Gemma4Graph {
+    static constexpr int MAX_WIDE_BATCH = 64, kDefaultWideMtpMaxBatch = 2;
+    bool kWideSlotApi = true;
+    int tp = 1, wide_slots = 8;
+    Ring swa_ring_;
+    Hc hc;
+    std::vector<int> hc_term_h_{1};
+    bool hc_swa_logged = false, hc_swa_tail = true, exact_prefix_h_enabled_ = true;
+    enum class SwaPoisonMode { Off, Nan, Finite } hc_poison_mode = SwaPoisonMode::Off;
+    int hc_wide_slots() const { return 1; }
+    static HostCacheEnvConfig parse_host_cache_env(int, bool) { return {}; }
+    static void sync_hc_checks(Gemma4Graph&) {}
+__METHODS__
+};
+int main() {
+    const char* cases[] = {nullptr, "", "0", "1", "2", "4", "12", "64", "999", "-1", "abc", "4x"};
+    for (const char* c : cases) std::printf("%d\n", Gemma4Graph::parse_wide_mtp_max_batch(c));
+    for (auto cfg : std::vector<std::array<int, 3>>{{1, 1, 0}, {1, 2, 0}, {0, 2, 0},
+                                                   {0, 1, 1}, {0, 2, 1}}) {
+        Gemma4Graph g;
+        g.kWideSlotApi = cfg[0] != 0; g.tp = cfg[1];
+        if (cfg[2]) g.wide_slots = 1;
+        g.set_serve_mode(true);
+    }
+    return 0;
+}
+'''.replace("__METHODS__", parse_fn + "\n" + ss_fn)
+        with tempfile.TemporaryDirectory(prefix="g4_warn_cpu_") as td:
+            src, exe = Path(td) / "t.cpp", Path(td) / "t"
+            src.write_text(cpp)
+            comp = subprocess.run(
+                ["g++", "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror",
+                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", str(src), "-o", str(exe)],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(comp.returncode, 0, comp.stderr[-4000:])
+            env = dict(os.environ, ASAN_OPTIONS="abort_on_error=1:detect_leaks=1",
+                       UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
+            run = subprocess.run([str(exe)], env=env, text=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, timeout=30)
+            self.assertEqual(run.returncode, 0, run.stderr[-4000:])
+            self.assertEqual([int(x) for x in run.stdout.split()], [2, 2, 0, 1, 2, 4, 12, 64, 64, 2, 2, 2])
+            lines = [ln for ln in run.stderr.splitlines() if ln.strip()]
+            warn_lines = [ln for ln in lines if "B70_GEMMA4_WIDE_MTP_MAX_BATCH" in ln]
+            self.assertEqual(len(warn_lines), 3, run.stderr)
+            for w in warn_lines:
+                self.assertIn("WARN", w)
+                self.assertIn("default", w)
+            ring_lines = [ln for ln in lines if "Host prefix cache disabled" in ln]
+            self.assertEqual(len(ring_lines), 5, run.stderr)
+            suffix = "(the default; B70_GEMMA4_SWA_KV_RING=0 brings it back)"
+            for ln, has in zip(ring_lines, [True, False, False, True, True]):
+                self.assertTrue(ln.endswith(suffix) if has else suffix not in ln, ln)
+
     def test_extracted_cpp_harness_asan_ubsan(self) -> None:
         self.assertTrue(shutil.which("g++"), "g++ required")
         cpp = compose_cpp()
@@ -1271,6 +1714,7 @@ class WideMtpCpuContracts(unittest.TestCase):
                        UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1")
             # Clean env: any B70_GEMMA4_WIDE_MTP override from outer shell must not skew run.
             env.pop("B70_GEMMA4_WIDE_MTP", None)
+            env.pop("B70_GEMMA4_WIDE_MTP_MAX_BATCH", None)
             run = subprocess.run([str(exe)], env=env, text=True, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, timeout=120)
             sys.stdout.write(run.stdout)

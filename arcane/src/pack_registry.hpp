@@ -26,7 +26,7 @@ namespace arcane {
 
 constexpr Family family_for_arch(std::string_view arch) noexcept {
     if (arch == "qwen4exp") return Family::qwen4;
-    if (arch == "qwen35" || arch == "qwen35moe") return Family::qwen35;
+    if (arch == "qwen35" || arch == "qwen35moe" || arch == "minicpmo5_5" || arch == "zyxt") return Family::qwen35;
     if (arch == "lfm3" || arch == "lfm2" || arch == "lfm2moe") return Family::lfm3;
     if (arch == "muse-glimmer") return Family::muse;
     if (arch == "deepseek2" || arch == "glm4moelite" || arch == "deepseek41") return Family::mla_moe;

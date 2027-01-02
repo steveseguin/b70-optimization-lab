@@ -16,6 +16,9 @@
 #include "xebit4_int8_mode.hpp"
 #include "xe2_gemv.hpp"
 #include "xe2_ops.hpp"
+#ifndef B70_XE_LPG
+#include "xe2_wide_splitk_gqa.hpp"
+#endif
 #include "hc_glue.hpp"
 #include "dense_prefix_ckpt.hpp"
 #include "prof_step.hpp"
@@ -382,6 +385,9 @@ public:
         float* d_v = nullptr;
         float* d_attn = nullptr;
         b70::GqaSplitKWorkspace gqa_splitk_ws;
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+        b70::wide_splitk_gqa::WideSplitKWorkspace wide_splitk_ws;
+#endif
         float* d_gate = nullptr;
         float* d_up = nullptr;
         float* d_act = nullptr;
@@ -414,6 +420,9 @@ public:
     int lookup_draft_k_ = 0;
     std::vector<int32_t> lookup_hist_;
     bool in_prefill_ = false;
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+    const bool wide_splitk_enabled_ = env_flag("ARC_WIDE_SPLITK", true);   // 0: launch_gqa_attn_wide_impl for every wide batch
+#endif
 
     std::vector<DeviceContext> devs;
     std::vector<RankState> ranks;
@@ -434,6 +443,9 @@ public:
             throw std::runtime_error("DenseGraph supports TP of 1, 2, or 4 (got " + std::to_string(tp) + ")");
         }
         slot_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        if (ctx_limit > cfg.max_ctx_train) {
+            std::fprintf(stderr, "[Dense] WARN: --ctx %d clamped to model context_length=%d\n", ctx_limit, cfg.max_ctx_train);
+        }
         max_ctx = slot_ctx;
         validate_projections(gguf);
         if (q8_kv && (cfg.head_dim % 32 != 0)) {
@@ -802,6 +814,9 @@ public:
         lookup_.configure(lookup_draft_k_);
         has_moe = cfg.expert_count > 0;
         slot_ctx = max_ctx = std::min(ctx_limit > 0 ? ctx_limit : 8192, cfg.max_ctx_train);
+        if (ctx_limit > cfg.max_ctx_train) {
+            std::fprintf(stderr, "[Dense] WARN: --ctx %d clamped to model context_length=%d\n", ctx_limit, cfg.max_ctx_train);
+        }
         // The GGUF has one table of rope factors per context class, and only the one in use was parked.
         rope_factor_kind_ = image.rope_factor_kind;
         rope_factor_count_ = image.rope_factor_count;
@@ -964,6 +979,8 @@ public:
     }
     // Validate the whole prompt before splitting it, even with the host cache disabled.
     bool supports_host_prefill() const override { return true; }
+    int supports_host_cache() const override { return hc.active(hc_wide_slots()) ? 1 : 0; }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t /*rank*/ = 0) const override { return 0; }
     PrefillCacheStats last_prefill_stats() const override { return hc.last; }
     int32_t prefill_tokens(const int32_t* tokens, size_t n, int max_chunk) override {
         // Wave-18N: a checkpoint staged by PC load lives until this prefill at most. Take it before anything can throw.
@@ -1950,11 +1967,29 @@ private:
                     if (!q8_kv) {
                         launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, kv_local, cfg.head_dim);
                         prof.next("attention");
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+                        if (wide_splitk_enabled_ && quality_mode_ != QualityMode::Lossless)
+                            rk.wide_splitk_ws.bind_vram_tracker(&devs[r].total_vram_bytes, devs[r].vram_limit());
+                        if (!wide_splitk_enabled_ || quality_mode_ == QualityMode::Lossless ||
+                            !b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<false>(
+                                q, rk.wide_splitk_ws, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr, rk.d_attn, M,
+                                rk.d_slots, rk.d_pos, pos_arr, /*ring=*/false, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0,
+                                ::b70::prof_emit))
+#endif
                         launch_gqa_attn_wide_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                          rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     } else {
                         launch_kv_write_wide_q8(q, rk.d_k, rk.d_v, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, M, rk.d_slots, rk.d_pos, slot_ctx, kv_local, cfg.head_dim);
                         prof.next("attention");
+#ifdef B70_HAS_WIDE_SPLITK_GQA
+                        if (wide_splitk_enabled_ && quality_mode_ != QualityMode::Lossless)
+                            rk.wide_splitk_ws.bind_vram_tracker(&devs[r].total_vram_bytes, devs[r].vram_limit());
+                        if (!wide_splitk_enabled_ || quality_mode_ == QualityMode::Lossless ||
+                            !b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<true>(
+                                q, rk.wide_splitk_ws, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc, rk.d_attn, M,
+                                rk.d_slots, rk.d_pos, pos_arr, /*ring=*/false, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0,
+                                ::b70::prof_emit))
+#endif
                         launch_gqa_attn_wide_impl<true>(q, rk.d_q, nullptr, nullptr, lw.k_q8, lw.k_sc, lw.v_q8, lw.v_sc,
                                                         rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0);
                     }

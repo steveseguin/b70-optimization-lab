@@ -5246,6 +5246,33 @@ public:
 #endif
         return bytes;
     }
+    size_t min_uncommitted_kv_bytes_per_rank(size_t rank = 0) const override {
+#if defined(B70_HAS_L0_BCS_INTEROP)
+        if (rank >= ranks.size() || !ranks[rank].vmm_kv) return 0;
+        const size_t rows = static_cast<size_t>(std::max(1, std::min(slot_ctx, 256)));
+        const size_t page = ranks[rank].vmm_kv->page_size();
+        size_t total = 0;
+        for (size_t row : vmm_row_bytes) {
+            if (row > 0 && rows > std::numeric_limits<size_t>::max() / row)
+                return std::numeric_limits<size_t>::max();
+            const size_t raw = rows * row;
+            const size_t plane = page > 0
+                ? (raw > std::numeric_limits<size_t>::max() - (page - 1)
+                       ? std::numeric_limits<size_t>::max()
+                       : ((raw + page - 1) / page) * page)
+                : raw;
+            if (plane > std::numeric_limits<size_t>::max() / 2) return std::numeric_limits<size_t>::max();
+            const size_t pair = plane * 2;
+            if (pair > std::numeric_limits<size_t>::max() - total) return std::numeric_limits<size_t>::max();
+            total += pair;
+        }
+        const size_t reusable = ranks[rank].vmm_kv->free_pool_bytes();
+        return total > reusable ? (total - reusable) : size_t{0};
+#else
+        (void)rank;
+        return 0;
+#endif
+    }
     int max_prefill_chunk() const override { return prefill_chunk_cap; }
 
     static constexpr int32_t picture_id0 = int32_t(1) << 30;

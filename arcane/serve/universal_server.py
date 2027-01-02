@@ -4756,6 +4756,10 @@ def _format_deepseek41_segments(
 
 
 QWEN35_ARCHS = ("qwen35", "qwen35moe")
+# minicpmo5_5 / zyxt run on the Qwen3.5 graph with ChatML framing but without Qwen3.5's default thinking tags
+# (mirrors tokenizer.hpp is_qwen_chat_arch() vs is_thinking_qwen_arch()).
+QWEN35_ALIAS_ARCHS = ("minicpmo5_5", "zyxt")
+QWEN35_FAMILY_ARCHS = QWEN35_ARCHS + QWEN35_ALIAS_ARCHS
 QWEN35_CHAT_FRAMINGS = ("preserve", "official_trim")
 
 
@@ -5000,7 +5004,7 @@ def format_chat_segments(
         segs.append(("model\n", False))
         return segs, ["<turn|>", "<eos>"], False
 
-    if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_ARCHS) and "deepseek" not in low:
+    if arch in ("qwen2", "qwen3", "qwen3moe", *QWEN35_FAMILY_ARCHS) and "deepseek" not in low:
         trim = arch in QWEN35_ARCHS and _qwen35_chat_framing(qwen35_chat_framing) == "official_trim"
         for m in messages:
             role = str(m.get("role") or "user")
@@ -5179,9 +5183,10 @@ def validate_decode_wire(decode_wire: str | None, mode: str) -> None:
         raise ValueError("--decode-wire bf16 is lossy and cannot run --mode lossless; use --mode balanced or speed")
 
 
-def _env_flag_enabled(name: str, default: bool = True) -> bool:
+def _env_flag_enabled(name: str, default: bool = True, env: Mapping[str, str] | None = None) -> bool:
     """Mirror b70::env_flag's atoi-style prefix for ordinary integer values."""
-    raw = os.environ.get(name)
+    source = os.environ if env is None else env
+    raw = source.get(name)
     if raw is None or raw == "":
         return default
     # Nonempty whitespace or a non-numeric prefix converts to zero.
@@ -6499,9 +6504,9 @@ def validate_inkling_args(draft: str, vision: str, dflash: str, spec: int | None
     if draft:
         if dflash:
             raise ValueError("--draft (GGUF) and --dflash (Qwen4 DFlash-2 directory) are mutually exclusive")
-        draft_slots_ok = (slots == 1) or (single_card and arch_low in ("gemma4", "qwen35", "qwen35moe"))
+        draft_slots_ok = (slots == 1) or (single_card and arch_low in ("gemma4", *QWEN35_FAMILY_ARCHS))
         if not draft_slots_ok:
-            if arch_low in ("gemma4", "qwen35", "qwen35moe") and not single_card:
+            if arch_low in ("gemma4", *QWEN35_FAMILY_ARCHS) and not single_card:
                 raise ValueError(
                     f"{arch_low} --draft with --slots > 1 requires 1 card per replica "
                     f"(got {cards_per_replica} cards, --slots {slots})"
@@ -6545,7 +6550,7 @@ def validate_minicpmo_omni_args(
         if val and val.startswith("-"):
             raise ValueError(f"{flag} needs a path that does not start with '-'")
     flag = "--audio" if audio else ("--tts" if tts else "--token2wav")
-    if arch and arch not in ("qwen35", "qwen35moe"):
+    if arch and arch not in QWEN35_FAMILY_ARCHS:
         raise ValueError(f"{flag} requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got arch={arch})")
     if slots != 1:
         raise ValueError(f"{flag} requires --slots 1 (got {slots})")
@@ -8517,7 +8522,7 @@ def _splice_native_markers(tok, ids, engine, markers, resolve):
     return ids
 
 
-DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", "qwen35", "qwen35moe", "deepseek41", "muse-glimmer", "lfm2moe", "nemochonk")
+DRAFT_ARCHS = INKLING2_ARCHS + ("gemma4", *QWEN35_FAMILY_ARCHS, "deepseek41", "muse-glimmer", "lfm2moe", "nemochonk")
 # Matches b70_engine.cpp's --spec 1..3 guard for nemochonk (NemoChonkGraph::kDefaultSpec = 3, kMaxSpec = 5 internally).
 NEMOCHONK_MTP_SPEC_MAX = 3
 
@@ -9087,6 +9092,7 @@ def estimate_model_vram_budget(
     tp: int = 1,
     swa_ring: bool = False,
     draft_path: str | Path | None = None,
+    reserve_gib: float | None = None,
 ) -> dict[str, Any] | None:
     """Estimate per-card VRAM requirement (GiB) from GGUF or safetensors directory before spawning b70_engine.
 
@@ -9141,14 +9147,12 @@ def estimate_model_vram_budget(
     ctx_n = max(1, int(ctx))
 
     def _is_swa_layer(idx: int) -> bool:
-        if swa_window <= 0:
+        # Mirrors gguf.hpp cfg.layer_is_swa (meta_ia array only): without sliding_window_pattern list metadata every
+        # layer is non-SWA (never guess ((idx + 1) % 6) != 0 or accept scalar ints).
+        if swa_window <= 0 or not isinstance(swa_pat, list):
             return False
-        if isinstance(swa_pat, list) and idx < len(swa_pat):
+        if idx < len(swa_pat):
             return bool(swa_pat[idx])
-        if isinstance(swa_pat, int) and swa_pat > 1:
-            return ((idx + 1) % swa_pat) != 0
-        if arch == "gemma4":
-            return ((idx + 1) % 6) != 0
         return False
 
     def _kv_heads_for(idx: int) -> int:
@@ -9156,17 +9160,9 @@ def estimate_model_vram_budget(
             return max(0, int(kv_heads_raw[idx]))
         return max(0, int(kv_heads_raw or 0))
 
-    # Current mirrored ring reserves 2 * next_pow2(W + 256) rows and only activates for slots==1 & tp==1.
-    mirrored_rows = 0
-    if swa_ring and swa_window > 0 and slots_n == 1 and tp_n == 1:
-        cap = 1
-        while cap < swa_window + 256:
-            cap <<= 1
-        mirrored_rows = 2 * cap
-
-    kv_linear_bytes = 0.0
-    kv_ideal_swa_bytes = 0.0
+    layer_shapes: list[tuple[bool, float]] = []
     swa_owner_count = 0
+    swa_kv_aligned32 = True
     global_owner_count = 0
     for l in range(owner_layers):
         kvh = _kv_heads_for(l)
@@ -9176,14 +9172,41 @@ def estimate_model_vram_budget(
         kd = k_len_swa if is_swa else k_len
         vd = v_len_swa if is_swa else v_len
         row_bytes = kvh * (kd + vd) * bytes_per_elem
+        layer_shapes.append((is_swa, row_bytes))
         if is_swa:
             swa_owner_count += 1
-            actual_rows = mirrored_rows if (mirrored_rows > 0 and mirrored_rows < ctx_n) else (slots_n * ctx_n)
+            if (kvh * kd) % 32 != 0:
+                swa_kv_aligned32 = False
+        else:
+            global_owner_count += 1
+
+    # Gemma-4's native circular ring (mirrors gemma4_swa_kv_ring.hpp:328,386-393) allocates W + 256 rows per slot
+    # for 1..64 slots (TP=1, 1 <= W <= 2^26, SWA head_dim in {256, 512}, v_len_swa == k_len_swa, kv_dim % 32 == 0,
+    # W + 256 < ctx). Muse's mirrored ring keeps 2 * next_pow2(W + 256) rows for slots==1 & tp==1 only.
+    ring_rows_per_slot = 0
+    max_ring_window = 1 << 26
+    if swa_ring and 1 <= swa_window <= max_ring_window and swa_owner_count > 0 and tp_n == 1:
+        if (arch == "gemma4" and 1 <= slots_n <= 64 and k_len_swa in (256, 512)
+                and v_len_swa == k_len_swa and swa_kv_aligned32):
+            cand = swa_window + 256
+            if cand < ctx_n:
+                ring_rows_per_slot = cand
+        elif arch == "muse-glimmer" and slots_n == 1:
+            cap = 1
+            while cap < swa_window + 256:
+                cap <<= 1
+            if 2 * cap < ctx_n:
+                ring_rows_per_slot = 2 * cap
+
+    kv_linear_bytes = 0.0
+    kv_ideal_swa_bytes = 0.0
+    for is_swa, row_bytes in layer_shapes:
+        if is_swa:
+            actual_rows = (slots_n * ring_rows_per_slot) if ring_rows_per_slot > 0 else (slots_n * ctx_n)
             ideal_rows = slots_n * min(ctx_n, swa_window)
             kv_linear_bytes += actual_rows * row_bytes
             kv_ideal_swa_bytes += ideal_rows * row_bytes
         else:
-            global_owner_count += 1
             kv_linear_bytes += (slots_n * ctx_n) * row_bytes
             kv_ideal_swa_bytes += (slots_n * ctx_n) * row_bytes
 
@@ -9199,9 +9222,10 @@ def estimate_model_vram_budget(
     ideal_kv_gib = kv_ideal_swa_bytes / gib
     swa_linear_waste_gib = max(0.0, kv_gib - ideal_kv_gib)
     workspace_gib = 0.65 + 0.05 * slots_n
+    reserve_g = _vram_mem_reserve_gib() if reserve_gib is None else max(0.0, float(reserve_gib))
     per_card_weights_gib = weights_gib / tp_n
     per_card_kv_gib = kv_gib / tp_n
-    required_gib = per_card_weights_gib + per_card_kv_gib + workspace_gib
+    required_gib = per_card_weights_gib + per_card_kv_gib + workspace_gib + reserve_g
     kv_per_slot_gib = (kv_gib / slots_n) / tp_n
     return {
         "arch": arch,
@@ -9210,6 +9234,8 @@ def estimate_model_vram_budget(
         "swa_owner_layers": swa_owner_count,
         "global_owner_layers": global_owner_count,
         "swa_window": swa_window,
+        "swa_ring_rows_per_slot": ring_rows_per_slot,
+        "mem_reserve_gib": round(reserve_g, 3),
         "ctx": ctx_n,
         "slots": slots_n,
         "kv": kv_low,
@@ -9222,6 +9248,36 @@ def estimate_model_vram_budget(
         "required_per_card_gib": round(required_gib, 3),
         "kv_per_slot_per_card_gib": round(kv_per_slot_gib, 4),
     }
+
+
+def _gemma4_ring_flag_enabled(env: Mapping[str, str] | None = None) -> bool:
+    """Mirror gemma4_swa_kv_ring.hpp parse_ring_on(): on unless exact 0 / false / off (case-insensitive)."""
+    source = os.environ if env is None else env
+    raw = source.get("B70_GEMMA4_SWA_KV_RING")
+    if raw is None or raw == "":
+        return True
+    return raw.lower() not in ("0", "false", "off")
+
+
+def _vram_mem_reserve_gib(env: Mapping[str, str] | None = None) -> float:
+    """Engine DeviceContext::reserve_bytes() in GiB (B70_MEM_RESERVE_MB, default 512 MiB).
+
+    Matches DeviceContext::reserve_bytes() unsigned decimal integer parsing (from_chars on uint64_t, max 2^24 MiB):
+    unset/empty B70_MEM_RESERVE_MB falls back to INK_MEM_RESERVE_MB then 512 MiB; whitespace-only or any non-empty
+    invalid value raises ValueError instead of silently falling back.
+    """
+    source = os.environ if env is None else env
+    for name in ("B70_MEM_RESERVE_MB", "INK_MEM_RESERVE_MB"):
+        raw = source.get(name)
+        if raw is None or raw == "":
+            continue
+        if not re.fullmatch(r"[0-9]+", raw):
+            raise ValueError(f"Invalid VRAM reserve MiB value: '{raw}'")
+        mib = int(raw)
+        if mib > (1 << 24):
+            raise ValueError(f"Invalid VRAM reserve MiB value: '{raw}'")
+        return mib / 1024.0
+    return 512.0 / 1024.0
 
 
 def _parse_vram_budget_gib_from_env(env: Mapping[str, str]) -> float | None:
@@ -9250,10 +9306,12 @@ def check_vram_budget(
     vram_budget_gib: float | None = None,
     swa_ring: bool = False,
     draft_path: str | Path | None = None,
+    reserve_gib: float | None = None,
 ) -> dict[str, Any] | None:
     """Verify estimated per-card VRAM fits vram_budget_gib; raise VramBudgetExceededError if not."""
     est = estimate_model_vram_budget(
         model_path, ctx=ctx, slots=slots, kv=kv, tp=tp, swa_ring=swa_ring, draft_path=draft_path,
+        reserve_gib=reserve_gib,
     )
     if est is None:
         return None
@@ -9261,8 +9319,9 @@ def check_vram_budget(
         return est
     budget = float(vram_budget_gib)
     est["available_per_card_gib"] = round(budget, 3)
+    reserve_gib = float(est["mem_reserve_gib"])
     per_slot = est["kv_per_slot_per_card_gib"] + 0.05
-    headroom = budget - (est["weights_gib"] / est["tp"] + 0.65)
+    headroom = budget - (est["weights_gib"] / est["tp"] + 0.65 + reserve_gib)
     max_fit = max(0, int(headroom // per_slot)) if per_slot > 0 and headroom > 0 else 0
     est["max_fitting_slots"] = max_fit
     if est["required_per_card_gib"] > budget:
@@ -9273,7 +9332,7 @@ def check_vram_budget(
         raise VramBudgetExceededError(
             f"Pre-load VRAM budget exceeded for {est['arch']}: need ~{est['required_per_card_gib']:.2f} GiB/card "
             f"(weights={est['weights_gib']:.2f} GiB, kv={est['kv_gib']:.2f} GiB for {slots}x{ctx} {est['kv']}, "
-            f"workspace={est['workspace_gib']:.2f} GiB) > available {budget:.2f} GiB/card; "
+            f"workspace={est['workspace_gib']:.2f} GiB, reserve={reserve_gib:.2f} GiB) > available {budget:.2f} GiB/card; "
             f"estimated max fitting slots={max_fit}{waste_note}",
             estimate=est,
         )
@@ -9602,8 +9661,10 @@ class EngineWorker:
                     kv=kv,
                     tp=self.requested_tp,
                     vram_budget_gib=budget_gib,
-                    swa_ring=_env_flag_enabled("B70_GEMMA4_SWA_KV_RING", False),
+                    swa_ring=(_gemma4_ring_flag_enabled(proc_env) if gguf_architecture(gguf) == "gemma4"
+                              else _env_flag_enabled("B70_GEMMA4_SWA_KV_RING", False, env=proc_env)),
                     draft_path=draft or None,
+                    reserve_gib=_vram_mem_reserve_gib(proc_env),
                 )
         self._started_new_session = os.name != "nt"
         self.proc = subprocess.Popen(

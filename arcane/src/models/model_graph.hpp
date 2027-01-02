@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -394,6 +395,14 @@ public:
     virtual void prefill_slots_batch(const SlotPrefillItem* /*items*/, int /*n_items*/, int32_t* /*out_next*/) {
         throw std::runtime_error("multi-slot prefill batch unsupported");
     }
+    // Host prefix cache capability of the loaded graph: -1 = unknown (caller uses its existing fallback),
+    // 0 = inactive, 1 = active. New virtuals stay at the end of the public section so earlier vtable
+    // entries keep their positions (ABI safety for dynamic packs).
+    virtual int supports_host_cache() const { return -1; }
+    // Minimum uncommitted physical KV bytes per rank still needed for 256 tokens after construction.
+    // 0 = eager/static KV already committed; SIZE_MAX = unknown (caller uses fallback estimate).
+    // Appended after supports_host_cache() to keep earlier vtable entries at fixed offsets.
+    virtual size_t min_uncommitted_kv_bytes_per_rank(size_t /*rank*/ = 0) const { return std::numeric_limits<size_t>::max(); }
 
 protected:
     sampler::SamplingParams sampling_{};

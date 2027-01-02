@@ -251,7 +251,7 @@ static bool dump_prompt_tap(Engine& eng, const std::string& logits_path, const s
     b70::Qwen35TapInterface* tap = nullptr;
     if constexpr (requires { eng.graph; }) tap = dynamic_cast<b70::Qwen35TapInterface*>(eng.graph.get());
     if (!tap) {
-        std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden need a qwen35 or qwen35moe model\n");
+        std::fprintf(stderr, "ERROR: --dump-logits / --dump-hidden need a qwen35 / qwen35moe / minicpmo5_5 / zyxt model\n");
         return false;
     }
     std::vector<float> logits, hidden;
@@ -365,6 +365,11 @@ static bool ink_wide_q4_kv_env(bool q8_kv) {
 #endif
 
 static bool serve_host_cache_active(const b70::UniversalEngine& eng) {
+    if (!eng.graph) return false;
+    if constexpr (requires { eng.graph->supports_host_cache(); }) {
+        const int ov = eng.graph->supports_host_cache();
+        if (ov >= 0) return ov != 0;
+    }
     return eng.graph->supports_host_prefill() && b70::parse_host_cache_env(eng.wide_slots, true).enabled;
 }
 
@@ -382,7 +387,7 @@ static bool serve_cancel_ok(const Engine& eng) {
         if (is({"qwen4exp", "deepseek41", "deepseek2", "glm4moelite"})) return false;
         if (!eng.graph->supports_host_prefill()) return true;   // UniversalEngine::prefill's own loop
         if (is({"lfm2", "lfm2moe", "lfm3"})) return !eng.graph->supports_vision();   // its picture loop does not poll
-        return is({"qwen35", "qwen35moe", "muse-glimmer", "gemma4", "nemochonk",
+        return is({"qwen35", "qwen35moe", "minicpmo5_5", "zyxt", "muse-glimmer", "gemma4", "nemochonk",
                    "llama", "qwen2", "qwen3", "phi3", "qwen3moe", "minicpm5"});   // the last six: DenseGraph
     }
 }
@@ -392,14 +397,14 @@ static bool serve_cancel_ok(const Engine& eng) {
 template <class Engine>
 static bool serve_append_ok(const Engine& eng) {
     const std::string& arch = eng.cfg.arch;
-    return eng.cards.size() == 1 || arch == "qwen35" || arch == "qwen35moe" || arch == "muse-glimmer";
+    return eng.cards.size() == 1 || b70::is_qwen35_family_arch(arch) || arch == "muse-glimmer";
 }
 
 // Pictures and audio may be part of the appended rows where forward_chunk() alone checks, places and marks them. Only
 // Qwen35Graph::run_trunk is known to: it refuses an unloaded or stale row before that chunk changes anything.
 template <class Engine>
 static bool serve_append_pictures_ok(const Engine& eng) {
-    return eng.cfg.arch == "qwen35" || eng.cfg.arch == "qwen35moe";
+    return b70::is_qwen35_family_arch(eng.cfg.arch);
 }
 
 static const char* engine_kv_name(const b70::UniversalEngine& eng) { return eng.kv_name(); }
@@ -415,12 +420,68 @@ static const char* engine_kv_name(const CliInklingEngine& eng) {
 
 static std::string engine_actual_kv_layout(const b70::UniversalEngine& eng) { return eng.actual_kv_layout(); }
 static std::string engine_actual_kv_layout(const CliInklingEngine& eng) { return engine_kv_name(eng); }
+template <class Engine>
+static std::string engine_actual_kv_layout(const Engine& eng) {
+    if constexpr (requires { eng.actual_kv_layout(); }) return eng.actual_kv_layout();
+    else return engine_kv_name(eng);
+}
 static std::string engine_actual_kv_scale(const b70::UniversalEngine& eng) { return eng.actual_kv_scale(); }
 static std::string engine_actual_kv_scale(const CliInklingEngine&) { return {}; }
+template <class Engine>
+static std::string engine_actual_kv_scale(const Engine& eng) {
+    if constexpr (requires { eng.actual_kv_scale(); }) return eng.actual_kv_scale();
+    else return {};
+}
 
 static bool serve_host_cache_active(const CliInklingEngine& eng) {
     return eng.host_cache_active();
 }
+
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(__GNUC__) && !defined(_WIN32)
+namespace b70 {
+// In dynamic-pack builds other_models_tu.o lives in libarcane_other.so, not in the host executable.
+// The weak reference lets the host link on its own; static builds bind the strong definition.
+bool check_capped_vram_min_kv(const ModelConfig& cfg, const std::vector<int>& cards, bool q8_kv, bool fp4_kv,
+                              const std::vector<size_t>& graph_min_uncommitted_kv_per_rank)
+    __attribute__((weak));
+}
+#endif
+
+// Load-time guard for simulated smaller cards (B70_VRAM_CAP_MIB), implemented in other_models_tu.cpp so this
+// TU stays device-API-free. Fail closed before @@READY when any capped card cannot fit ~256 tokens of KV.
+static bool check_capped_vram_min_kv_for_engine(const b70::UniversalEngine& eng) {
+    const char* raw = std::getenv("B70_VRAM_CAP_MIB");
+    if (!raw || !*raw) return true;   // normal non-capped loads are untouched
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(__GNUC__) && !defined(_WIN32)
+    if (!b70::check_capped_vram_min_kv) {
+        std::fprintf(stderr,
+                     "[b70_engine] FATAL: B70_VRAM_CAP_MIB load-time check unavailable with dynamic packs; use static "
+                     "arcane binary or unset B70_VRAM_CAP_MIB\n");
+        return false;
+    }
+#endif
+    std::vector<size_t> min_uncommitted(eng.cards.size(), std::numeric_limits<size_t>::max());
+    if (eng.graph) {
+        for (size_t r = 0; r < eng.cards.size(); ++r)
+            min_uncommitted[r] = eng.graph->min_uncommitted_kv_bytes_per_rank(r);
+    }
+    return b70::check_capped_vram_min_kv(eng.cfg, eng.cards, eng.q8_kv, eng.fp4_kv, min_uncommitted);
+}
+#ifndef B70_XE_LPG
+static bool check_capped_vram_min_kv_for_engine(const CliInklingEngine& eng) {
+    const char* raw = std::getenv("B70_VRAM_CAP_MIB");
+    if (!raw || !*raw) return true;
+#if defined(ARCANE_DYNAMIC_PACKS) && defined(__GNUC__) && !defined(_WIN32)
+    if (!b70::check_capped_vram_min_kv) {
+        std::fprintf(stderr,
+                     "[b70_engine] FATAL: B70_VRAM_CAP_MIB load-time check unavailable with dynamic packs; use static "
+                     "arcane binary or unset B70_VRAM_CAP_MIB\n");
+        return false;
+    }
+#endif
+    return b70::check_capped_vram_min_kv(eng.cfg, eng.cards, eng.q8_kv, false, {});
+}
+#endif
 
 // Wave-18N (Issue #416): the --prefix-cache-dir session of a UniversalEngine worker, or nullptr with the reason on
 // stderr (@@CAP prefix_ckpt=0) when this model or launch cannot resume exactly.
@@ -621,7 +682,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     const bool minicpmo_max_slices_cap = minicpmo_vision_ok && eng.graph->supports_vision();
     const bool shm_ring_cap =
         eng.graph->supports_vision() &&
-        (eng.cfg.arch == "qwen35" || eng.cfg.arch == "qwen35moe" || eng.cfg.arch == "qwen4exp");
+        (b70::is_qwen35_family_arch(eng.cfg.arch) || eng.cfg.arch == "qwen4exp");
     const bool kp_only_cap = !cancel_ok && [&] {
         if constexpr (requires(Engine& e, const std::vector<int32_t>& t, int32_t& o) { e.try_prefill_keep_prefix(t, o); })
             return true;
@@ -770,7 +831,10 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
 #if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
     // The parked weights. Freed by UNPARK, or with this loop: Q, EOF or an exception.
     struct FreeParked {
-        void operator()(b70::ParkedDenseHandle* h) const noexcept { b70::other_park_destroy(h); }
+        void operator()(b70::ParkedDenseHandle* h) const noexcept {
+            if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) b70::other_park_destroy(h);
+            else (void)h;
+        }
     };
     std::unique_ptr<b70::ParkedDenseHandle, FreeParked> parked_handle;
 #endif
@@ -3278,14 +3342,29 @@ int main(int argc, char** argv) {
         setenv("ZES_ENABLE_SYSMAN", "1", 0);
     }
 #endif
+    // B70_VRAM_CAP_MIB's load-time free-VRAM check needs Level Zero Sysman on ALL platforms (Linux, Windows, Xe-LPG)
+    // before the first SYCL call (and before --pci-cards below enumerates runtime device BDFs).
+    if (const char* cap_env = std::getenv("B70_VRAM_CAP_MIB"); cap_env && *cap_env) {
+#ifdef _WIN32
+        if (!std::getenv("ZES_ENABLE_SYSMAN")) (void)::_putenv_s("ZES_ENABLE_SYSMAN", "1");
+#else
+        (void)::setenv("ZES_ENABLE_SYSMAN", "1", 0);
+#endif
+    }
     // Wave-8E mode <-> KV resolution. No --kv: lossless -> f16, balanced/speed -> q8_0. An explicit --kv always
-    // wins; --kv q8_0 without --mode keeps the old meaning (balanced). Explicit lossless + --kv q8_0 cannot be
-    // lossless (compressed KV). Resolve that conflict after native Inkling-2 checks the original mode.
+    // wins; --kv q8_0 without --mode auto-selects balanced with a stderr NOTICE. Explicit lossless + --kv q8_0
+    // cannot be lossless (compressed KV): fail closed after native Inkling-2 checks the original mode.
     // Note: ViT image encoding defaults to Xe2 XMX DPAS (B70_VIT_XMX=1; B70_VIT_XMX=0 or INK_VISION_MM=exact selects
     // scalar SIMT reference arithmetic).
     const b70::QualityMode mode_requested = quality;   // --mode / B70_MODE before the KV rule
+    bool kv_auto_balanced_notice = false;
     if (kv_explicit) {
-        if ((q8_kv || fp4_kv) && !mode_explicit) quality = b70::QualityMode::Balanced;
+        if ((q8_kv || fp4_kv) && !mode_explicit) {
+            // Balanced KV rule still applies to non-Inkling models; the NOTICE itself is emitted only after native
+            // Inkling has resolved so Inkling's lossless FP16 fallback never announces Balanced.
+            quality = b70::QualityMode::Balanced;
+            kv_auto_balanced_notice = true;
+        }
     } else {
         q8_kv = (quality != b70::QualityMode::Lossless);
     }
@@ -3713,7 +3792,7 @@ int main(int argc, char** argv) {
 
     // Wave-75M4A2: checked before any architecture branch, so no model silently ignores --audio.
     if (!audio_path.empty()) {
-        if (detected_arch != "qwen35" && detected_arch != "qwen35moe") {
+        if (!b70::is_qwen35_family_arch(detected_arch)) {
             std::fprintf(stderr, "ERROR: --audio requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got %s)\n",
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
@@ -3736,7 +3815,7 @@ int main(int argc, char** argv) {
     // Wave-75M4B2: the same for --tts and --token2wav.
     if (!tts_path.empty() || !token2wav_dir.empty()) {
         const char* flag = tts_path.empty() ? "--token2wav" : "--tts";
-        if (detected_arch != "qwen35" && detected_arch != "qwen35moe") {
+        if (!b70::is_qwen35_family_arch(detected_arch)) {
             std::fprintf(stderr, "ERROR: %s requires a qwen35 / qwen35moe (MiniCPM-o 5.5) model (got %s)\n", flag,
                          detected_arch.empty() ? "unknown" : detected_arch.c_str());
             return 2;
@@ -3945,6 +4024,10 @@ int main(int argc, char** argv) {
                                       : "[b70_engine] mode=%s kv=%s; FP16 DPAS enabled for eligible compact NVFP4 "
                                         "experts at 4..8 rows (can change tokens)\n",
                              b70::quality_mode_name(eng.mode), engine_kv_name(eng));
+            if (!check_capped_vram_min_kv_for_engine(eng)) {
+                std::fprintf(stderr, "[b70_engine] FATAL: load-time B70_VRAM_CAP_MIB minimum-KV guard failed; refusing @@READY.\n");
+                return 1;
+            }
             if (const char* it = std::getenv("INK_IMAGE_TEST"); it && *it) return eng.image_test(it);
             return run_loaded(eng, tok.get());
         } catch (const std::exception& e) {
@@ -3954,10 +4037,15 @@ int main(int argc, char** argv) {
     }
 
 #endif
-    if (kv_explicit && q8_kv && quality == b70::QualityMode::Lossless) {
-        std::fprintf(stderr, "[b70_engine] WARN: --kv q8_0 compresses the KV cache, so the output is not lossless; "
-                             "running --mode balanced\n");
-        quality = b70::QualityMode::Balanced;
+    if (kv_auto_balanced_notice) {
+        std::fprintf(stderr, "[b70_engine] NOTICE: --kv %s compresses the KV cache, so mode=balanced was "
+                             "auto-selected (pass --mode balanced explicitly to silence this notice)\n",
+                     fp4_kv ? "fp4" : "q8_0");
+    }
+    if (kv_explicit && q8_kv && mode_explicit && mode_requested == b70::QualityMode::Lossless) {
+        std::fprintf(stderr, "ERROR: --mode lossless cannot be combined with --kv q8_0 (q8_0 compresses the KV cache "
+                             "and is not lossless); use --kv f16 for lossless or --mode balanced for q8_0 KV\n");
+        return 2;
     }
     // The single-sequence graphs encode on rank 0. Validate before reporting a launchable dispatch.
     if (!vision_path.empty()) {
@@ -3977,7 +4065,7 @@ int main(int argc, char** argv) {
             return 2;
         }
 #endif
-        if (detected_arch != "qwen35" && detected_arch != "qwen35moe" && detected_arch != "gemma4" &&
+        if (!b70::is_qwen35_family_arch(detected_arch) && detected_arch != "gemma4" &&
             detected_arch != "qwen4exp" && detected_arch != "lfm3" && detected_arch != "lfm2" &&
             detected_arch != "lfm2moe" && detected_arch != "muse-glimmer") {
             std::fprintf(stderr, "ERROR: --vision requires Inkling-2, qwen35, qwen35moe, qwen4exp, gemma4, lfm3, lfm2, "
@@ -4269,7 +4357,7 @@ int main(int argc, char** argv) {
             lfm_dspark_k = spec_explicit ? spec_k : 7;
         }
     }
-    const bool is_qwen35_family = (detected_arch == "qwen35" || detected_arch == "qwen35moe");
+    const bool is_qwen35_family = b70::is_qwen35_family_arch(detected_arch);
     if (is_qwen35_family && (!draft_path.empty() || spec_explicit || (mtp_explicit && mtp_draft != 0))) {
         if (spec_explicit && (spec_k < 1 || spec_k > 4)) {
             std::fprintf(stderr, "ERROR: --spec must be 1..4 with %s MTP (got %d)\n", detected_arch.c_str(), spec_k);
@@ -4545,6 +4633,11 @@ int main(int argc, char** argv) {
                                  serve && !prefix_cache_dir.empty() && !(lookup_explicit && lookup_k > 0));
         // The graph clears the handoff once the adapters are in place. An older dynamic pack never reads it: refuse to run
         // the base model as if it were adapted.
+        if (!check_capped_vram_min_kv_for_engine(eng)) {
+            std::fprintf(stderr, "[b70_engine] FATAL: load-time B70_VRAM_CAP_MIB minimum-KV guard failed; refusing @@READY.\n");
+            b70::set_dsv41_kv_fp4(false);
+            return 1;
+        }
         if (!lora_handoff.empty() && std::getenv(b70::lora::kSpecsEnv) != nullptr) {
             unset_env_var(b70::lora::kSpecsEnv);
             throw std::runtime_error("loaded model pack did not consume --lora (incompatible dynamic pack)");

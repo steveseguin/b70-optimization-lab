@@ -24,12 +24,14 @@
 #include "dispatch_m.hpp"
 #include "gguf.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -90,6 +92,23 @@ std::unique_ptr<ModelGraphBase> make_nemochonk_graph(const GGUFFile& gguf, const
                                                  bool use_q8_kv, int num_slots);
 
 // ---- other_models_tu.cpp ------------------------------------------------------------------------------------------
+// Pure standard-library B70_VRAM_CAP_MIB headroom above VmmKvPool's reserve. Under an active cap, VmmKvPool admits
+// pages only while physical free memory exceeds hw_total - vram_limit. Returns nullopt when cap_mib does not shrink
+// this card (no active cap on that rank).
+inline std::optional<size_t> capped_vram_kv_headroom_bytes(size_t hw_total, size_t hw_free, uint32_t cap_mib,
+                                                           size_t reserve_bytes) noexcept {
+    const size_t cap_bytes = static_cast<size_t>(cap_mib) << 20;
+    if (cap_mib == 0 || cap_bytes >= hw_total) return std::nullopt;
+    const size_t vram_limit = cap_bytes > reserve_bytes ? cap_bytes - reserve_bytes : size_t{0};
+    const size_t vmm_reserve = hw_total - std::min(hw_total, vram_limit);
+    if (vram_limit == 0 || hw_free <= vmm_reserve) return size_t{0};
+    return std::min(vram_limit, hw_free - vmm_reserve);
+}
+// Defined in other_models_tu.cpp (device queries stay out of the host-only CLI TU). Returns false when any
+// actively capped card cannot fit the minimum KV budget above the engine reserve (or lacks free-VRAM telemetry).
+// graph_min_uncommitted_kv_per_rank: per-rank exact uncommitted KV bytes (0 = static KV committed; empty/SIZE_MAX = fallback).
+bool check_capped_vram_min_kv(const ModelConfig& cfg, const std::vector<int>& cards, bool q8_kv, bool fp4_kv,
+                              const std::vector<size_t>& graph_min_uncommitted_kv_per_rank = {});
 std::unique_ptr<ModelGraphBase> make_dense_graph(const GGUFFile& gguf, const std::vector<int>& cards, int ctx_limit,
                                              bool use_q8_kv, int num_slots);
 // Wave-13B: one card per TP rank (TP = cards.size(); TP > 1 needs one slot and dims divisible by TP).

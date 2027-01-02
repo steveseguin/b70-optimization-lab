@@ -332,8 +332,9 @@ class WcbTest(unittest.TestCase):
         # The new virtuals are the last of ModelGraphBase.
         cls = base[base.index("class ModelGraphBase {"):]
         public = cls[:cls.index("\nprotected:\n")]
-        self.assertEqual(re.findall(r"^    virtual [^(]*?(\w+)\(", public, re.M)[-3:],
-                         ["forward_wide_batch_mtp", "supports_prefill_slots_batch", "prefill_slots_batch"])
+        self.assertEqual(re.findall(r"^    virtual [^(]*?(\w+)\(", public, re.M)[-5:],
+                         ["forward_wide_batch_mtp", "supports_prefill_slots_batch", "prefill_slots_batch",
+                          "supports_host_cache", "min_uncommitted_kv_bytes_per_rank"])
         # Tables of a wide pass hold a full chunk of rows, and so do the launch checks of the ring.
         for name in ("d_tokens", "d_slots ", "d_pos   "):
             self.assertIn(f"{name} = dev.alloc_dev<int32_t>(MAX_PREFILL_CHUNK);", g4)

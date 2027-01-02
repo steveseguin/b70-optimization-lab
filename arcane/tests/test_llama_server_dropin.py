@@ -32,6 +32,7 @@ def _write_minimal_gguf(
     key_length: int = 512,
     key_length_swa: int = 256,
     sliding_window: int = 1024,
+    sliding_window_pattern: list[bool] | list[int] | int | None = None,
     pad_bytes: int = 4096,
 ) -> None:
     """Build a valid minimal GGUF v3 file with scalar and optional array KV metadata."""
@@ -48,6 +49,10 @@ def _write_minimal_gguf(
         payload = struct.pack("<IQ", 4, len(vals)) + b"".join(struct.pack("<I", x) for x in vals)
         kvs.append((k, 9, payload))
 
+    def add_bool_arr(k: str, vals: list[bool] | list[int]) -> None:
+        payload = struct.pack("<IQ", 7, len(vals)) + bytes(1 if x else 0 for x in vals)
+        kvs.append((k, 9, payload))
+
     add_str("general.architecture", arch)
     add_u32(f"{arch}.block_count", block_count)
     add_u32(f"{arch}.attention.head_count", head_count)
@@ -61,6 +66,11 @@ def _write_minimal_gguf(
         add_u32(f"{arch}.attention.sliding_window", sliding_window)
         add_u32(f"{arch}.attention.key_length_swa", key_length_swa)
         add_u32(f"{arch}.attention.value_length_swa", key_length_swa)
+    if sliding_window_pattern is not None:
+        if isinstance(sliding_window_pattern, list):
+            add_bool_arr(f"{arch}.attention.sliding_window_pattern", sliding_window_pattern)
+        else:
+            add_u32(f"{arch}.attention.sliding_window_pattern", int(sliding_window_pattern))
 
     buf = bytearray()
     buf.extend(b"GGUF")
@@ -543,6 +553,7 @@ class TestStartupOomDiagnosticsAndVramPreflight(unittest.TestCase):
                 key_length=512,
                 key_length_swa=256,
                 sliding_window=1024,
+                sliding_window_pattern=[(i + 1) % 6 != 0 for i in range(30)],
             )
             est = srv.estimate_model_vram_budget(gguf, ctx=4096, slots=12, kv="q8_0", tp=1, swa_ring=False)
             self.assertIsNotNone(est)
@@ -560,7 +571,8 @@ class TestStartupOomDiagnosticsAndVramPreflight(unittest.TestCase):
                 srv.check_vram_budget(gguf, ctx=4096, slots=12, kv="q8_0", tp=1, vram_budget_gib=4.0)
             self.assertIn("Pre-load VRAM budget exceeded", str(cm.exception))
             self.assertIn("SWA linear allocation", str(cm.exception))
-            self.assertEqual(cm.exception.estimate["max_fitting_slots"], 6)
+            # Default 512 MiB (0.5 GiB) B70_MEM_RESERVE_MB headroom leaves 5 fitting slots here, not 6.
+            self.assertEqual(cm.exception.estimate["max_fitting_slots"], 5)
 
             # EngineWorker refuses BEFORE calling subprocess.Popen when B70_VRAM_BUDGET_MIB is too small
             with mock.patch.object(srv.subprocess, "Popen") as popen_mock:
@@ -574,7 +586,7 @@ class TestStartupOomDiagnosticsAndVramPreflight(unittest.TestCase):
                         kv="q8_0",
                         slots=12,
                         on_card="",
-                        env_override={"B70_VRAM_BUDGET_MIB": "4096"},
+                        env_override={"B70_VRAM_BUDGET_MIB": "3072"},
                     )
                 popen_mock.assert_not_called()
 
