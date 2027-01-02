@@ -394,6 +394,7 @@ class EngineCliTest(unittest.TestCase):
             "--prefix-cache-dir": "cache", "--prefix-cache-max-bytes": "536870912",
             "--embed-host": None, "--no-embed-host": None, "--moe-host-gb": "auto",
             "--xeh": "auto", "--prefill-borrow": None, "--no-prefill-borrow": None,
+            "--audio": "a.gguf", "--tts": "t.gguf", "--token2wav": "t2w",
         }
         self.assertEqual(worker, set(values))
         for flag, value in values.items():

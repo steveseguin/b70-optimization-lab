@@ -54,6 +54,11 @@ static unsigned long g_assertions = 0ul;
         }                                                                      \
     } while (0)
 
+typedef char kvq_chk_q8_0_size[(sizeof(kvq_block_q8_0_t) == 34u) ? 1 : -1];
+typedef char kvq_chk_q4_0_size[(sizeof(kvq_block_q4_0_t) == 18u) ? 1 : -1];
+
+static size_t kvq_rt_size_t(size_t v) { return v; }
+
 static int check_sentinel_intact(const void *buf, size_t nbytes, const char *label)
 {
     const uint8_t *p = (const uint8_t *)buf;
@@ -182,8 +187,8 @@ static int test_layout_and_scalar_helpers(void)
         3.0, 7.0, 16.0, 128.0, 256.0, 1e50, 1e200, DBL_MAX * 0.25
     };
     size_t i;
-    CHECK(sizeof(kvq_block_q8_0_t) == 34u, "Q8_0 block must be 34 bytes");
-    CHECK(sizeof(kvq_block_q4_0_t) == 18u, "Q4_0 block must be 18 bytes");
+    CHECK(kvq_rt_size_t(sizeof(kvq_block_q8_0_t)) == 34u, "Q8_0 block must be 34 bytes");
+    CHECK(kvq_rt_size_t(sizeof(kvq_block_q4_0_t)) == 18u, "Q4_0 block must be 18 bytes");
     CHECK(strcmp(kvq_status_str(KVQ_OK), "KVQ_OK") == 0, "status_str OK");
     CHECK(strcmp(kvq_gate_reason_str(KVQ_GATE_ON_HOST_KV), "ON_HOST_KV") == 0, "reason_str");
 

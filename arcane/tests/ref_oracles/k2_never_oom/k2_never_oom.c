@@ -756,28 +756,53 @@ k2g_status_t k2g_governor_plan_admission(k2g_governor_t *gov,
     base_plus_req_vram = req->base_vram_used_mib + req->req_vram_mib;
 
     if (req->running_requests > 0u) {
-        if (st == K2G_PRESSURE_GREEN) {
+        if (st == K2G_PRESSURE_GREEN || st == K2G_PRESSURE_YELLOW) {
+            bool vram_queued = false;
+            if (st == K2G_PRESSURE_YELLOW) {
+                plan.pause_ple_and_prefetch = true;
+            }
             if (base_plus_req_vram > usable_vram) {
                 plan.decision = K2G_ADMIT_QUEUE_CONCURRENCY;
+                vram_queued = true;
             } else {
                 uint64_t mr = usable_vram - base_plus_req_vram;
                 if (req->reclaimable_pools_vram_mib > mr ||
                     req->reclaimable_prefix_vram_mib > mr - req->reclaimable_pools_vram_mib) {
                     plan.decision = K2G_ADMIT_QUEUE_CONCURRENCY;
+                    vram_queued = true;
                 } else {
-                    plan.decision = K2G_ADMIT_NORMAL;
+                    plan.decision = (st == K2G_PRESSURE_YELLOW)
+                                        ? K2G_ADMIT_NO_PREFETCH
+                                        : K2G_ADMIT_NORMAL;
                     plan.projected_free_vram_mib =
                         (req->vram_ceiling_mib - base_plus_req_vram) -
                         req->reclaimable_prefix_vram_mib -
                         req->reclaimable_pools_vram_mib;
                 }
             }
-            *out = plan;
-            return K2G_OK;
-        }
-        if (st == K2G_PRESSURE_YELLOW) {
-            plan.decision = K2G_ADMIT_NO_PREFETCH;
-            plan.pause_ple_and_prefetch = true;
+            if (!vram_queued && req->host_ceiling_mib > 0ULL) {
+                uint64_t hard_host_res = gov->cfg.ram_thr.red_mib;
+                uint64_t base_plus_req_host = req->base_host_used_mib + req->req_host_mib;
+                if (req->host_ceiling_mib < hard_host_res) {
+                    plan.decision = K2G_ADMIT_QUEUE_CONCURRENCY;
+                } else {
+                    uint64_t usable_host = req->host_ceiling_mib - hard_host_res;
+                    if (base_plus_req_host > usable_host) {
+                        plan.decision = K2G_ADMIT_QUEUE_CONCURRENCY;
+                    } else {
+                        uint64_t mr_host = usable_host - base_plus_req_host;
+                        if (req->reclaimable_pools_host_mib > mr_host ||
+                            req->reclaimable_prefix_host_mib > mr_host - req->reclaimable_pools_host_mib) {
+                            plan.decision = K2G_ADMIT_QUEUE_CONCURRENCY;
+                        } else {
+                            plan.projected_free_host_mib =
+                                (req->host_ceiling_mib - base_plus_req_host) -
+                                req->reclaimable_prefix_host_mib -
+                                req->reclaimable_pools_host_mib;
+                        }
+                    }
+                }
+            }
             *out = plan;
             return K2G_OK;
         }

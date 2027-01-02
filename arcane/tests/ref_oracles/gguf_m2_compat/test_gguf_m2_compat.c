@@ -117,6 +117,43 @@ static void test_type_traits_and_ikc_bridge(void) {
     tr = gm2_lookup_type_traits(GM2_GGML_NVFP4);
     CHECK(tr != NULL && tr->blck_size == 64u && tr->type_size == 36u);
 
+    /* Mainline IQ types: exact enum IDs, block 256, byte sizes, verified layout */
+    {
+        static const struct {
+            uint32_t enum_val;
+            uint32_t expected_id;
+            uint32_t type_size;
+            const char *name;
+        } iq_types[] = {
+            { GM2_GGML_IQ2_XXS, 16u,  66u, "IQ2_XXS" },
+            { GM2_GGML_IQ2_XS,  17u,  74u, "IQ2_XS"  },
+            { GM2_GGML_IQ3_XXS, 18u,  98u, "IQ3_XXS" },
+            { GM2_GGML_IQ1_S,   19u,  50u, "IQ1_S"   },
+            { GM2_GGML_IQ3_S,   21u, 110u, "IQ3_S"   },
+            { GM2_GGML_IQ2_S,   22u,  82u, "IQ2_S"   },
+            { GM2_GGML_IQ4_XS,  23u, 136u, "IQ4_XS"  },
+            { GM2_GGML_IQ1_M,   29u,  56u, "IQ1_M"   }
+        };
+        size_t iq_i;
+        for (iq_i = 0u; iq_i < sizeof(iq_types) / sizeof(iq_types[0]); ++iq_i) {
+            int64_t ne_ok[4] = { 512, 3, 1, 1 };
+            int64_t ne_bad[4] = { 128, 3, 1, 1 };
+            uint64_t nbytes = 0u;
+            CHECK(iq_types[iq_i].enum_val == iq_types[iq_i].expected_id);
+            tr = gm2_lookup_type_traits(iq_types[iq_i].enum_val);
+            CHECK(tr != NULL);
+            CHECK(tr->type_id == iq_types[iq_i].expected_id);
+            CHECK(tr->blck_size == 256u && tr->type_size == iq_types[iq_i].type_size);
+            CHECK(tr->is_quantized == 1 && tr->is_assumed_layout == 0);
+            CHECK(strcmp(tr->name, iq_types[iq_i].name) == 0);
+            CHECK(gm2_checked_tensor_nbytes(ne_ok, iq_types[iq_i].enum_val, &nbytes) == GM2_OK);
+            CHECK(nbytes == 6u * iq_types[iq_i].type_size);
+            CHECK(gm2_checked_tensor_nbytes(ne_bad, iq_types[iq_i].enum_val, &nbytes) == GM2_ERR_DIM_ALIGN);
+        }
+        /* IQ3_S (110 B) must not be conflated with Q3_K (110 B): both resolve by own ID */
+        CHECK(gm2_lookup_type_traits(GM2_GGML_IQ3_S) != gm2_lookup_type_traits(GM2_GGML_Q3_K));
+    }
+
     /* Removed legacy IDs 4 (Q4_2), 5 (Q4_3) and unknown IDs must be rejected */
     CHECK(gm2_lookup_type_traits(4u) == NULL);
     CHECK(gm2_lookup_type_traits(5u) == NULL);
@@ -991,7 +1028,7 @@ static void test_alias_table_and_fingerprints(void) {
     /* F26 f: gemma4_assistant <-> gemma4-assistant */
     {
         gm2_gemma4_asst_ctx_t ctx = {
-            "gemma4_assistant", 16u, 0, 1, 4u, 0, 2560u, 262144u, 1, 2560u, 262144u
+            "gemma4_assistant", 16u, 0, 1, 4u, 0, 2560u, 262144u, 1, 2560u, 262144u, 0u
         };
         /* mtp.* legacy -> canonical + remap warning */
         CHECK(gm2_normalize_gemma4_assistant_alias(&ctx, &res) == GM2_OK);
@@ -1025,6 +1062,50 @@ static void test_alias_table_and_fingerprints(void) {
         ctx.target_vocab_size = 262144u;
         ctx.is_adapter_or_lora = 1;
         CHECK(gm2_normalize_gemma4_assistant_alias(&ctx, &res) == GM2_ERR_ALIAS_FINGERPRINT_FAILED);
+    }
+
+    /* mtp-gemma-4 draft (arch gemma4-assistant, mtp.* ns, per gemma4_mtp.hpp):
+     * embedding_length_out is the target hidden width (n_embd_tgt), NOT vocab_size.
+     * vocab_size must be populated independently (e.g., from token_embd.weight.ne[1]). */
+    {
+        gm2_gemma4_asst_ctx_t mtp_ctx = {
+            .arch = "gemma4-assistant",
+            .arch_len = 16u,
+            .has_nextn_ns = 0,
+            .has_mtp_ns = 1,
+            .block_count = 4u,
+            .is_adapter_or_lora = 0,
+            .embedding_length = 1280u,
+            .vocab_size = 0u,
+            .has_target_dims = 0,
+            .target_embedding_length = 0u,
+            .target_vocab_size = 0u,
+            .embedding_length_out = 2560u
+        };
+        /* Missing vocab_size fails closed even when embedding_length_out is set. */
+        CHECK(gm2_normalize_gemma4_assistant_alias(&mtp_ctx, &res) == GM2_ERR_ALIAS_FINGERPRINT_FAILED);
+
+        /* Vocab derived independently from token_embd.weight.ne[1] passes with mtp.* remap. */
+        mtp_ctx.vocab_size = 262144u;
+        CHECK(gm2_normalize_gemma4_assistant_alias(&mtp_ctx, &res) == GM2_OK);
+        CHECK(res.remap_mtp_to_nextn == 1);
+
+        /* Target dims validate target_embedding_length vs embedding_length_out and
+         * target_vocab_size vs vocab_size independently. */
+        mtp_ctx.has_target_dims = 1;
+        mtp_ctx.target_embedding_length = 2560u;
+        mtp_ctx.target_vocab_size = 262144u;
+        CHECK(gm2_normalize_gemma4_assistant_alias(&mtp_ctx, &res) == GM2_OK);
+
+        mtp_ctx.target_embedding_length = 1280u; /* matches draft embd, != embedding_length_out */
+        CHECK(gm2_normalize_gemma4_assistant_alias(&mtp_ctx, &res) == GM2_ERR_TARGET_DIM_MISMATCH);
+
+        mtp_ctx.target_embedding_length = 2560u;
+        mtp_ctx.target_vocab_size = 131072u; /* != vocab_size */
+        CHECK(gm2_normalize_gemma4_assistant_alias(&mtp_ctx, &res) == GM2_ERR_TARGET_DIM_MISMATCH);
+
+        mtp_ctx.target_vocab_size = 0u; /* missing target vocab fails closed */
+        CHECK(gm2_normalize_gemma4_assistant_alias(&mtp_ctx, &res) == GM2_ERR_TARGET_DIM_MISMATCH);
     }
 
     CHECK(strcmp(gm2_status_str(GM2_OK), "OK") == 0);

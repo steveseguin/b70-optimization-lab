@@ -145,33 +145,41 @@ extern "C" {
  * ========================================================================= */
 
 typedef enum gm2_ggml_type {
-    GM2_GGML_F32    = 0,
-    GM2_GGML_F16    = 1,
-    GM2_GGML_Q4_0   = 2,
-    GM2_GGML_Q4_1   = 3,
-    GM2_GGML_Q5_0   = 6,
-    GM2_GGML_Q5_1   = 7,
-    GM2_GGML_Q8_0   = 8,
-    GM2_GGML_Q8_1   = 9,
-    GM2_GGML_Q2_K   = 10,
-    GM2_GGML_Q3_K   = 11,
-    GM2_GGML_Q4_K   = 12,
-    GM2_GGML_Q5_K   = 13,
-    GM2_GGML_Q6_K   = 14,
-    GM2_GGML_Q8_K   = 15,
-    GM2_GGML_IQ4_NL = 20,
-    GM2_GGML_I8     = 24,
-    GM2_GGML_I16    = 25,
-    GM2_GGML_I32    = 26,
-    GM2_GGML_I64    = 27,
-    GM2_GGML_F64    = 28,
-    GM2_GGML_BF16   = 30,
-    GM2_GGML_TQ1_0  = 34,
-    GM2_GGML_TQ2_0  = 35,
-    GM2_GGML_MXFP4  = 39,
-    GM2_GGML_NVFP4  = 40,
-    GM2_GGML_Q2_0   = 42,
-    GM2_GGML_PTQ1_0 = 143
+    GM2_GGML_F32     = 0,
+    GM2_GGML_F16     = 1,
+    GM2_GGML_Q4_0    = 2,
+    GM2_GGML_Q4_1    = 3,
+    GM2_GGML_Q5_0    = 6,
+    GM2_GGML_Q5_1    = 7,
+    GM2_GGML_Q8_0    = 8,
+    GM2_GGML_Q8_1    = 9,
+    GM2_GGML_Q2_K    = 10,
+    GM2_GGML_Q3_K    = 11,
+    GM2_GGML_Q4_K    = 12,
+    GM2_GGML_Q5_K    = 13,
+    GM2_GGML_Q6_K    = 14,
+    GM2_GGML_Q8_K    = 15,
+    GM2_GGML_IQ2_XXS = 16,
+    GM2_GGML_IQ2_XS  = 17,
+    GM2_GGML_IQ3_XXS = 18,
+    GM2_GGML_IQ1_S   = 19,
+    GM2_GGML_IQ4_NL  = 20,
+    GM2_GGML_IQ3_S   = 21,
+    GM2_GGML_IQ2_S   = 22,
+    GM2_GGML_IQ4_XS  = 23,
+    GM2_GGML_I8      = 24,
+    GM2_GGML_I16     = 25,
+    GM2_GGML_I32     = 26,
+    GM2_GGML_I64     = 27,
+    GM2_GGML_F64     = 28,
+    GM2_GGML_IQ1_M   = 29,
+    GM2_GGML_BF16    = 30,
+    GM2_GGML_TQ1_0   = 34,
+    GM2_GGML_TQ2_0   = 35,
+    GM2_GGML_MXFP4   = 39,
+    GM2_GGML_NVFP4   = 40,
+    GM2_GGML_Q2_0    = 42,
+    GM2_GGML_PTQ1_0  = 143
 } gm2_ggml_type_t;
 
 /* =========================================================================
@@ -576,10 +584,11 @@ typedef struct gm2_gemma4_asst_ctx {
     uint64_t    block_count;          /* must be in [1, 16] */
     int         is_adapter_or_lora;   /* must be 0 */
     uint64_t    embedding_length;
-    uint64_t    vocab_size;
+    uint64_t    vocab_size;           /* from metadata or token_embd.weight.ne[1] */
     int         has_target_dims;
     uint64_t    target_embedding_length;
     uint64_t    target_vocab_size;
+    uint64_t    embedding_length_out; /* optional target hidden width (NOT vocab_size; see gemma4_mtp.hpp) */
 } gm2_gemma4_asst_ctx_t;
 
 typedef struct gm2_alias_result {

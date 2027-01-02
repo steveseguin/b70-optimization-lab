@@ -514,6 +514,94 @@ static void test_deadlock_free_idle_admission(void) {
     CHECK(memcmp(&plan, &sentinel, sizeof(plan)) == 0);
 }
 
+static void test_running_admission_yellow_and_host_ceilings(void) {
+    k2g_config_t cfg;
+    k2g_governor_t gov;
+    k2g_sample_t s;
+    k2g_step_result_t sr;
+    k2g_admit_request_t req;
+    k2g_admit_plan_t plan;
+
+    /* 32 GiB VRAM: red reserve = 512 -> usable_vram(32768) = 32256.
+     * 32 GiB RAM: red reserve = 1536 -> usable_host(32768) = 31232. */
+    CHECK(k2g_config_default_for_card(32768ULL, 32768ULL, false, &cfg) == K2G_OK);
+    CHECK(k2g_governor_init(&gov, &cfg) == K2G_OK);
+    s = make_healthy_sample(32768ULL, 1400ULL, 32768ULL, 16000ULL, false);
+    CHECK(k2g_governor_step(&gov, &s, &sr) == K2G_OK);
+    CHECK(sr.state == K2G_PRESSURE_YELLOW);
+
+    memset(&req, 0, sizeof(req));
+    req.running_requests = 2u;
+    req.requested_ctx = 8192u;
+    req.vram_ceiling_mib = 32768ULL;
+    req.base_vram_used_mib = 20000ULL;
+    req.req_vram_mib = 2000ULL;
+    req.host_ceiling_mib = 32768ULL;
+    req.base_host_used_mib = 8000ULL;
+    req.req_host_mib = 2000ULL;
+
+    /* 1. YELLOW + running > 0 + VRAM ceiling overflow -> QUEUE + pause. */
+    req.base_vram_used_mib = 31000ULL; /* 31000 + 2000 = 33000 > 32256 */
+    CHECK(k2g_governor_plan_admission(&gov, &req, &plan) == K2G_OK);
+    CHECK(plan.decision == K2G_ADMIT_QUEUE_CONCURRENCY);
+    CHECK(plan.pause_ple_and_prefetch == true);
+
+    /* 1b. YELLOW + reclaimable pools exceeding mr -> QUEUE + pause. */
+    req.base_vram_used_mib = 30000ULL; /* base+req = 32000, mr = 256 */
+    req.reclaimable_pools_vram_mib = 300ULL;
+    CHECK(k2g_governor_plan_admission(&gov, &req, &plan) == K2G_OK);
+    CHECK(plan.decision == K2G_ADMIT_QUEUE_CONCURRENCY);
+    CHECK(plan.pause_ple_and_prefetch == true);
+    req.reclaimable_pools_vram_mib = 0ULL;
+
+    /* 2. YELLOW + VRAM fits (and host fits) -> NO_PREFETCH + pause + projected free. */
+    req.base_vram_used_mib = 20000ULL;
+    req.reclaimable_prefix_vram_mib = 512ULL;
+    req.reclaimable_pools_vram_mib = 256ULL;
+    req.reclaimable_prefix_host_mib = 512ULL;
+    req.reclaimable_pools_host_mib = 256ULL;
+    CHECK(k2g_governor_plan_admission(&gov, &req, &plan) == K2G_OK);
+    CHECK(plan.decision == K2G_ADMIT_NO_PREFETCH);
+    CHECK(plan.pause_ple_and_prefetch == true);
+    CHECK(plan.projected_free_vram_mib > 0ULL);
+    CHECK(plan.projected_free_vram_mib == 10000ULL); /* (32768 - 22000) - 512 - 256 */
+    CHECK(plan.projected_free_host_mib == 22000ULL); /* (32768 - 10000) - 512 - 256 */
+
+    /* 3. GREEN + running > 0 + host ceiling overflow -> QUEUE. */
+    CHECK(k2g_governor_init(&gov, &cfg) == K2G_OK);
+    req.host_ceiling_mib = 16384ULL; /* usable_host = 16384 - 1536 = 14848 */
+    req.base_host_used_mib = 14000ULL;
+    req.req_host_mib = 1000ULL;      /* 14000 + 1000 = 15000 > 14848 */
+    CHECK(k2g_governor_plan_admission(&gov, &req, &plan) == K2G_OK);
+    CHECK(plan.decision == K2G_ADMIT_QUEUE_CONCURRENCY);
+
+    /* 3b. GREEN + host fits -> NORMAL and projected_free_host_mib populated. */
+    req.base_host_used_mib = 12000ULL; /* 13000 <= 14848 */
+    req.reclaimable_prefix_host_mib = 1000ULL;
+    req.reclaimable_pools_host_mib = 500ULL;
+    CHECK(k2g_governor_plan_admission(&gov, &req, &plan) == K2G_OK);
+    CHECK(plan.decision == K2G_ADMIT_NORMAL);
+    CHECK(plan.projected_free_host_mib == 1884ULL); /* (16384 - 13000) - 1000 - 500 */
+
+    /* 4. YELLOW + host ceiling overflow -> QUEUE + pause. */
+    s = make_healthy_sample(32768ULL, 1400ULL, 32768ULL, 16000ULL, false);
+    CHECK(k2g_governor_step(&gov, &s, &sr) == K2G_OK);
+    CHECK(sr.state == K2G_PRESSURE_YELLOW);
+    req.base_host_used_mib = 14000ULL;
+    req.req_host_mib = 1000ULL;
+    CHECK(k2g_governor_plan_admission(&gov, &req, &plan) == K2G_OK);
+    CHECK(plan.decision == K2G_ADMIT_QUEUE_CONCURRENCY);
+    CHECK(plan.pause_ple_and_prefetch == true);
+
+    /* 4b. YELLOW + host_ceiling_mib below hard host reserve -> QUEUE + pause. */
+    req.host_ceiling_mib = 1024ULL; /* < hard_host_res (1536) */
+    req.base_host_used_mib = 100ULL;
+    req.req_host_mib = 100ULL;
+    CHECK(k2g_governor_plan_admission(&gov, &req, &plan) == K2G_OK);
+    CHECK(plan.decision == K2G_ADMIT_QUEUE_CONCURRENCY);
+    CHECK(plan.pause_ple_and_prefetch == true);
+}
+
 static void test_win11_commit_formula_and_host_pin_budget(void) {
     uint64_t out = 0ULL;
     uint64_t sum;
@@ -826,6 +914,7 @@ int main(int argc, char **argv) {
     RUN_TEST(test_split_axis_independence);
     RUN_TEST(test_telemetry_absent_abstain);
     RUN_TEST(test_deadlock_free_idle_admission);
+    RUN_TEST(test_running_admission_yellow_and_host_ceilings);
     RUN_TEST(test_win11_commit_formula_and_host_pin_budget);
     RUN_TEST(test_disabled_shadow_and_string_helpers);
     RUN_TEST(test_additional_edge_cases);

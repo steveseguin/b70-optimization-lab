@@ -180,14 +180,22 @@ static const gm2_type_traits_t GM2_TYPE_TABLE[] = {
     { GM2_GGML_Q4_K,   "Q4_K",   256u, 144u, 1, 0 },
     { GM2_GGML_Q5_K,   "Q5_K",   256u, 176u, 1, 0 },
     { GM2_GGML_Q6_K,   "Q6_K",   256u, 210u, 1, 0 },
-    { GM2_GGML_Q8_K,   "Q8_K",   256u, 292u, 1, 0 },
-    { GM2_GGML_IQ4_NL, "IQ4_NL", 32u,  18u,  1, 0 },
-    { GM2_GGML_I8,     "I8",     1u,   1u,   0, 0 },
-    { GM2_GGML_I16,    "I16",    1u,   2u,   0, 0 },
-    { GM2_GGML_I32,    "I32",    1u,   4u,   0, 0 },
-    { GM2_GGML_I64,    "I64",    1u,   8u,   0, 0 },
-    { GM2_GGML_F64,    "F64",    1u,   8u,   0, 0 },
-    { GM2_GGML_BF16,   "BF16",   1u,   2u,   0, 0 },
+    { GM2_GGML_Q8_K,    "Q8_K",    256u, 292u, 1, 0 },
+    { GM2_GGML_IQ2_XXS, "IQ2_XXS", 256u, 66u,  1, 0 },
+    { GM2_GGML_IQ2_XS,  "IQ2_XS",  256u, 74u,  1, 0 },
+    { GM2_GGML_IQ3_XXS, "IQ3_XXS", 256u, 98u,  1, 0 },
+    { GM2_GGML_IQ1_S,   "IQ1_S",   256u, 50u,  1, 0 },
+    { GM2_GGML_IQ4_NL,  "IQ4_NL",  32u,  18u,  1, 0 },
+    { GM2_GGML_IQ3_S,   "IQ3_S",   256u, 110u, 1, 0 },
+    { GM2_GGML_IQ2_S,   "IQ2_S",   256u, 82u,  1, 0 },
+    { GM2_GGML_IQ4_XS,  "IQ4_XS",  256u, 136u, 1, 0 },
+    { GM2_GGML_I8,      "I8",      1u,   1u,   0, 0 },
+    { GM2_GGML_I16,     "I16",     1u,   2u,   0, 0 },
+    { GM2_GGML_I32,     "I32",     1u,   4u,   0, 0 },
+    { GM2_GGML_I64,     "I64",     1u,   8u,   0, 0 },
+    { GM2_GGML_F64,     "F64",     1u,   8u,   0, 0 },
+    { GM2_GGML_IQ1_M,   "IQ1_M",   256u, 56u,  1, 0 },
+    { GM2_GGML_BF16,    "BF16",    1u,   2u,   0, 0 },
     { GM2_GGML_TQ1_0,  "TQ1_0",  256u, 54u,  1, 1 },
     { GM2_GGML_TQ2_0,  "TQ2_0",  256u, 66u,  1, 0 },
     { GM2_GGML_MXFP4,  "MXFP4",  32u,  17u,  1, 0 },
@@ -1336,6 +1344,7 @@ gm2_status_t gm2_normalize_gemma4_assistant_alias(
 ) {
     int is_legacy;
     int is_canon;
+    uint64_t eff_target_embd;
 
     if (ctx == NULL || out == NULL) return GM2_ERR_NULL_ARG;
     memset(out, 0, sizeof(*out));
@@ -1364,8 +1373,13 @@ gm2_status_t gm2_normalize_gemma4_assistant_alias(
         return GM2_ERR_ALIAS_FINGERPRINT_FAILED;
     }
 
+    /* gemma4_mtp.hpp: embedding_length_out is the target hidden width (n_embd_tgt),
+     * NOT vocab_size (which comes from token_embd.weight.ne[1]). */
+    eff_target_embd = (ctx->embedding_length_out != 0u)
+                          ? ctx->embedding_length_out
+                          : ctx->embedding_length;
     if (ctx->has_target_dims) {
-        if (ctx->target_embedding_length != ctx->embedding_length ||
+        if (ctx->target_embedding_length != eff_target_embd ||
             ctx->target_vocab_size != ctx->vocab_size) {
             return GM2_ERR_TARGET_DIM_MISMATCH;
         }
