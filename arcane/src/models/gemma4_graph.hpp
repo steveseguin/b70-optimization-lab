@@ -430,6 +430,8 @@ public:
 #ifdef B70_HAS_WIDE_SPLITK_GQA
     // Wide batches (serve W, WCB): split-K attention. ARC_WIDE_SPLITK=0 restores launch_gqa_attn_wide_impl / the ring kernel.
     const bool wide_splitk_enabled_ = env_flag("ARC_WIDE_SPLITK", true);
+    // 1: also for Lossless (FP16 K/V only). Opt-in until the full-model exactness gate passes.
+    const bool wide_splitk_lossless_enabled_ = env_flag("ARC_WIDE_SPLITK_LOSSLESS", false);
 #endif
     bool fuse_shared_kv_norm = false;
     bool has_moe = false;
@@ -512,6 +514,7 @@ public:
         b70::GqaSplitKWorkspace gqa_splitk_ws;
 #ifdef B70_HAS_WIDE_SPLITK_GQA
         b70::wide_splitk_gqa::WideSplitKWorkspace wide_splitk_ws;
+        int wide_splitk_lossless_state = 0;   // 0: uninit, 1: max-layer 1-row reserved, -1: disabled for graph lifetime
 #endif
         float* d_gate = nullptr;
         float* d_up = nullptr;
@@ -589,6 +592,7 @@ public:
     b70::GqaSplitKWorkspace gqa_splitk_ws;
 #ifdef B70_HAS_WIDE_SPLITK_GQA
     b70::wide_splitk_gqa::WideSplitKWorkspace wide_splitk_ws;
+    int wide_splitk_lossless_state = 0;   // 0: uninit, 1: max-layer 1-row reserved, -1: disabled for graph lifetime
 #endif
     float* d_gate = nullptr;
     float* d_up = nullptr;
@@ -1152,6 +1156,7 @@ public:
         alloc_rank(*this, dev);
         for (int r = 1; r < tp; ++r) alloc_rank(peer(r), devs[r]);
         for (auto& d : devs) d.q.wait();
+        init_prefill_layer_slice();
 
         if (tp_p2p_req) {
             std::array<float*, TP_MAX_RANKS> bufs{};
@@ -2341,6 +2346,12 @@ public:
             cap = size_t(mb) << 20;
         }
 
+        // Before the snapshot: the encoder can use the stash's room, and the rollback below counts allocations by index.
+        // Slicing stays off if the attach fails.
+        if (d_slice_x_) {
+            dev.q.wait_and_throw();
+            release_prefill_layer_slice("an image encoder is being attached");
+        }
         std::array<size_t, TP_MAX_RANKS> allocations{}, bytes{};
         std::array<float*, TP_MAX_RANKS> hidden{};
         for (int r = 0; r < tp; ++r) {
@@ -2372,6 +2383,76 @@ public:
             throw;
         }
     }
+
+    // ---- K1 phase 1 (B70_PREFILL_LAYER_SLICE=N, default 0 = off): a text prefill chunk runs its layers in slices of N.
+    // The residual stream d_x is the only layer-to-layer state of a non-PLE single-card chunk (K/V is persistent, every
+    // other buffer is written before it is read within a layer), so it is parked in d_slice_x_ at each slice boundary and
+    // loaded back before the next slice. Nothing runs between two slices yet: the output is bit-identical to N = 0.
+    static int parse_prefill_layer_slice(const char* env) {
+        if (!env || !*env) return 0;
+        int v = 0;
+        const char* p = env;
+        for (; *p >= '0' && *p <= '9'; ++p) {   // digits only: strtol would also take leading spaces and a sign
+            const int digit = *p - '0';
+            if (v > (std::numeric_limits<int>::max() - digit) / 10) break;
+            v = v * 10 + digit;
+        }
+        if (*p == '\0') return v;
+        std::fprintf(stderr, "[Gemma4] WARN: invalid B70_PREFILL_LAYER_SLICE=\"%s\"; layer slicing stays off\n", env);
+        return 0;
+    }
+    static constexpr size_t kMaxSliceStashBytes = size_t{12} * 1024 * 1024;
+    // Bytes of one chunk's residual rows; 0 when they exceed kMaxSliceStashBytes (checked without overflow).
+    static constexpr size_t slice_stash_bytes(int n_embd) noexcept {
+        constexpr size_t per_embd = static_cast<size_t>(MAX_PREFILL_CHUNK) * sizeof(float);
+        if (n_embd <= 0 || static_cast<size_t>(n_embd) > kMaxSliceStashBytes / per_embd) return 0;
+        return static_cast<size_t>(n_embd) * per_embd;
+    }
+    // Constructor only, after the scratch buffers. Without room, or for an ineligible model, slicing stays off.
+    void init_prefill_layer_slice() {
+        if (prefill_layer_slice_ <= 0) return;   // the default: no allocation, no log line
+        const size_t bytes = slice_stash_bytes(cfg.n_embd);
+        const size_t lim = dev.vram_limit(), vmm_phys = vmm_physical_bytes();
+        const size_t eff_lim = lim > vmm_phys ? lim - vmm_phys : size_t{0};
+        std::string why;
+        if (tp != 1) why = "needs a single card";
+        else if (has_ple) why = "per-layer embeddings are not supported";
+        else if (vision_) why = "an image encoder is attached";
+        else if (!dev.q.is_in_order()) why = "needs an in-order queue";
+        else if (prefill_layer_slice_ >= cfg.n_layers) why = "one slice already holds every layer";
+        else if (bytes == 0) why = "the residual stash exceeds 12 MiB";
+        else if (!vram_alloc_fits(eff_lim, dev.total_vram_bytes, bytes)) why = "no room for the residual stash";
+        else {
+            try {
+                d_slice_x_ = dev.alloc_dev<float>(bytes / sizeof(float));
+            } catch (const std::exception& e) {
+                why = std::string("allocation failed: ") + e.what();
+            }
+        }
+        if (d_slice_x_) {
+            const int last = cfg.n_layers % prefill_layer_slice_;
+            const std::string tail = last ? ", the last one of " + std::to_string(last) : std::string();
+            std::fprintf(stderr, "[Gemma4] B70_PREFILL_LAYER_SLICE=%d: text prefill in %d slices of %d layers%s (stash %.2f MiB)\n",
+                         prefill_layer_slice_, (cfg.n_layers - 1) / prefill_layer_slice_ + 1, prefill_layer_slice_, tail.c_str(),
+                         static_cast<double>(bytes) / (1024.0 * 1024.0));
+        } else {
+            std::fprintf(stderr, "[Gemma4] B70_PREFILL_LAYER_SLICE=%d: off (%s)\n", prefill_layer_slice_, why.c_str());
+        }
+    }
+    // The queue must be idle. Otherwise the stash lives as long as dev's other buffers and ~DeviceContext frees it; reset()
+    // keeps it, since no stashed row outlives one run_layers() call.
+    void release_prefill_layer_slice(const char* why) noexcept {
+        if (!d_slice_x_) return;
+        const auto it = std::find(dev.allocs.begin(), dev.allocs.end(), static_cast<void*>(d_slice_x_));
+        d_slice_x_ = nullptr;   // slicing is off from here, also if the free fails and ~DeviceContext has to retry it
+        std::fprintf(stderr, "[Gemma4] B70_PREFILL_LAYER_SLICE=%d: off (%s)\n", prefill_layer_slice_, why);
+        if (it == dev.allocs.end()) return;
+        try { sycl::free(*it, dev.ctx); } catch (...) { return; }
+        dev.allocs.erase(it);
+        const size_t bytes = slice_stash_bytes(cfg.n_embd);
+        dev.total_vram_bytes -= std::min(dev.total_vram_bytes, bytes);
+    }
+
     bool supports_vision() const override { return bool(vision_); }
     size_t vision_vram_bytes() const { return vision_ ? vision_->device_bytes() : 0; }
     int max_picture_rows() const { return vision_ ? std::min(slot_ctx, vision_->max_picture_rows()) : 0; }
@@ -2918,6 +2999,8 @@ private:
     size_t picture_bytes_ = 0;
     uint64_t picture_clock_ = 0;
     std::array<float*, TP_MAX_RANKS> picture_hidden_{};
+    const int prefill_layer_slice_ = parse_prefill_layer_slice(std::getenv("B70_PREFILL_LAYER_SLICE"));
+    float* d_slice_x_ = nullptr;   // [MAX_PREFILL_CHUNK, n_embd]; null while layer slicing is off
 
     size_t first_non_vocab(const int32_t* tokens, size_t n) const {
         for (size_t i = 0; i < n; ++i)
@@ -3849,6 +3932,11 @@ private:
             // FFN tail on non-PLE layers (PLE layers apply it in the PLE tail).
             const bool post_fused = post_fuse && q.is_in_order();
             bool attn_norm_ready = false;
+            // K1 phase 1. Not for the MTP verify pass, which is a decode step of a few rows under VerifyScope.
+            const int slice_layers = !Image && tp1 && !wide && !has_ple && d_slice_x_ && M > 1 && M <= MAX_PREFILL_CHUNK &&
+                                             !::b70::verify_mode_on() ? prefill_layer_slice_ : 0;
+            // Layer l ends a slice and another layer follows in this pass.
+            const auto slice_ends = [&](int l) { return slice_layers > 0 && l + 1 < layer_limit && (l + 1) % slice_layers == 0; };
 
             auto layer_tile = [&](int l, int pos0, int M, bool stage_kv) {
                 const bool norm_ready = attn_norm_ready;
@@ -3961,15 +4049,38 @@ private:
                         } else
 #endif
 #ifdef B70_HAS_WIDE_SPLITK_GQA
-                        // Balanced/Speed linear/linear-SWA only: real ring HD=256 FP16 is already 248-387 GB/s (new was 0.64-0.91x),
-                        // and Lossless preserves batch-independent ~1e-6 FP32 accumulation. Also runs under B=2..8 VerifyScope.
-                        if (wide_splitk_enabled_ && !swa_ring && quality_mode != QualityMode::Lossless &&
+                        // Linear/linear-SWA only: real ring HD=256 FP16 is already 248-387 GB/s (new was 0.64-0.91x). Lossless has its own
+                        // kernel (FP32 Q, IEEE exp, each row split by its own length) for FP16 K/V. Also runs under B=2..8 VerifyScope.
+                        if (wide_splitk_enabled_ && !swa_ring &&
+                            (quality_mode != QualityMode::Lossless || (wide_splitk_lossless_enabled_ && !q8_kv)) &&
                             ([&] {
                                 auto& d_rk = devs[static_cast<size_t>(r)];
                                 const size_t vmm_phys = (r == 0) ? vmm_physical_bytes() : size_t{0};
                                 const size_t lim = d_rk.vram_limit();
                                 const size_t eff_lim = lim > vmm_phys ? lim - vmm_phys : size_t{0};
                                 rk.wide_splitk_ws.bind_vram_tracker(&d_rk.total_vram_bytes, eff_lim);
+                                if (quality_mode == QualityMode::Lossless) {
+                                    if (rk.wide_splitk_lossless_state == 0) {
+                                        size_t max_single_row = 0;
+                                        int res_h = 0, res_hd = 0;
+                                        for (const auto& ly : rk.layers) {
+                                            if (ly.n_kv_heads < 1 || ly.n_heads < 1 || ly.n_heads % ly.n_kv_heads != 0) continue;
+                                            const int g = ly.n_heads / ly.n_kv_heads;
+                                            if ((g != 2 && g != 4 && g != 8) ||
+                                                (ly.head_dim != 128 && ly.head_dim != 256 && ly.head_dim != 512)) continue;
+                                            const size_t need = static_cast<size_t>(ly.n_heads) * static_cast<size_t>(ly.head_dim);
+                                            if (need > max_single_row) { max_single_row = need; res_h = ly.n_heads; res_hd = ly.head_dim; }
+                                        }
+                                        if (max_single_row > 0 && rk.wide_splitk_ws.reserve_lossless_min(q, res_h, res_hd))
+                                            rk.wide_splitk_lossless_state = 1;
+                                        else
+                                            rk.wide_splitk_lossless_state = -1;
+                                    }
+                                    if (rk.wide_splitk_lossless_state != 1) return false;
+                                    return b70::wide_splitk_gqa::try_launch_wide_splitk_gqa_lossless(
+                                        q, rk.wide_splitk_ws, rk.d_q, kv_src.k_f16, kv_src.v_f16, rk.d_attn, M, rk.d_slots, rk.d_pos,
+                                        pos_arr, slot_ctx, n_heads, lw.n_kv_heads, lw.head_dim, 1.0f, swa_win, ::b70::prof_emit);
+                                }
                                 return q8_kv ? b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<true>(
                                                    q, rk.wide_splitk_ws, rk.d_q, nullptr, nullptr, kv_src.k_q8, kv_src.k_sc, kv_src.v_q8, kv_src.v_sc,
                                                    rk.d_attn, M, rk.d_slots, rk.d_pos, pos_arr, /*ring=*/false, slot_ctx,
@@ -4256,7 +4367,8 @@ private:
                     project(q, lw.ple_proj, d_ple_tmp, rk.d_tmp, cfg.n_embd, cfg.n_embd_per_layer, M);
                     // Wave-15I: also produce layer l + 1's attn_norm input when that layer runs next on this tile and
                     // starts with it (not for picture tiles, whose d_x is reloaded per tile and layer).
-                    const bool fuse_next = ple_fused && !Image && l + 1 < layer_limit && !rk.layers[l + 1].attn_skip;
+                    // Nor across a slice boundary, where d_norm is not carried over.
+                    const bool fuse_next = ple_fused && !Image && l + 1 < layer_limit && !rk.layers[l + 1].attn_skip && !slice_ends(l);
                     if (fuse_next) {
                         prof_emit(launch_gemma4_ple_tail_attn_norm(q, rk.d_x, rk.d_tmp, lw.ple_post_norm,
                                                                    lw.layer_output_scale, rk.layers[l + 1].attn_norm,
@@ -4288,6 +4400,12 @@ private:
                 } else
                 {
                     layer_tile(l, cur_pos, M, false);
+                    if (slice_ends(l)) {
+                        if (attn_norm_ready) throw std::logic_error("Gemma4: attn_norm output crosses a layer slice boundary");
+                        phase("layer_slice");
+                        q.memcpy(d_slice_x_, rk.d_x, tile_elems * sizeof(float));   // end of this slice
+                        q.memcpy(rk.d_x, d_slice_x_, tile_elems * sizeof(float));   // start of the next one
+                    }
                 }
             }
         };

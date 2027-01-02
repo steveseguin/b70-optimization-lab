@@ -4,6 +4,8 @@
 //                 Q8_0; HD = 128/256/512; G = 2/4/8; rows of different lengths in one batch. Every K/V row outside a live window
 //                 is NaN, the slots are permuted with one unused, and the output has guard rows: a wrong stride or row shows up.
 //   eligibility   shapes that must fall back to the old kernels, ring_row() against the ring header, NaN propagation
+//   lossless      FP64 oracle at 1e-5, and memcmp batch independence: a row has the same bits alone and in any batch, across the
+//                 64-key and 64-row boundaries and when little VRAM forces one-row launches
 //   workspace     lazy growth, reuse, release, reuse after release, move
 //   benchmark     against the kernels it replaces, at their production stripe counts (NSG = 16, or 8 for HD = 512): the real ring
 //                 kernel, and a copy of launch_gqa_attn_kernel<Q8_KV, NSG, true> (xe2_ops.hpp is an umbrella header)
@@ -38,6 +40,7 @@ namespace wsk = b70::wide_splitk_gqa;
 namespace ring = b70::gemma4_ring::native;
 
 constexpr double kTol = 2.0e-3;
+constexpr double kLosslessTol = 1.0e-5;
 constexpr float kGuard = -12345.5f;
 constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
 
@@ -104,15 +107,17 @@ struct Host {
     }
 };
 
-Host make_host(const Case& c) {
+Host make_host(const Case& c, const std::vector<int32_t>& forced_pos = {}) {
     Host h;
     h.c = c;
     h.slot.resize(c.M);
     h.pos.resize(c.M);
+    if (!forced_pos.empty() && forced_pos.size() != static_cast<size_t>(c.M)) throw std::invalid_argument("forced_pos size");
     const int lengths[] = {c.seq, 1, 17, 255, c.seq / 2, c.seq - 1, 63};
     for (int m = 0; m < c.M; ++m) {
         h.slot[m] = c.M - m;   // slot 0 stays unused
-        h.pos[m] = (c.same_len ? c.seq : std::clamp(lengths[m % 7], 1, c.seq)) - 1;
+        h.pos[m] = !forced_pos.empty() ? forced_pos[m]
+                                       : (c.same_len ? c.seq : std::clamp(lengths[m % 7], 1, c.seq)) - 1;
         h.keys += int64_t{h.pos[m]} + 1 - h.first(m);
     }
     const size_t kv_dim = static_cast<size_t>(c.n_kv) * c.hd;
@@ -259,6 +264,11 @@ bool launch_new(sycl::queue& q, wsk::WideSplitKWorkspace& ws, const Host& h, con
 bool launch_new(sycl::queue& q, wsk::WideSplitKWorkspace& ws, const Host& h, const Device& d) {
     return h.c.q8 ? launch_new<true>(q, ws, h, d) : launch_new<false>(q, ws, h, d);
 }
+bool launch_lossless(sycl::queue& q, wsk::WideSplitKWorkspace& ws, const Host& h, const Device& d) {
+    const Case& c = h.c;
+    return wsk::try_launch_wide_splitk_gqa_lossless(q, ws, d.Q, d.k16, d.v16, d.out, c.M, d.slot, d.pos, h.pos.data(),
+                                                    c.rows(), c.n_heads(), c.n_kv, c.hd, c.scale(), c.window());
+}
 
 // launch_gqa_attn_kernel<Q8_KV, NSG, WIDE = true> of xe2_ops.hpp, same arithmetic and same default GRF mode.
 template <bool Q8_KV, int NSG>
@@ -400,6 +410,39 @@ double correctness(sycl::queue& q, bool quick) {
     return worst;
 }
 
+double lossless_correctness(sycl::queue& q, bool quick) {
+    std::vector<Case> cases;
+    const int batch_sizes[] = {1, 2, 4, 7, 16};
+    size_t shape_index = 0;
+    for (int hd : {128, 256, 512})
+        for (int G : {2, 4, 8})
+            for (Mode mode : {Mode::Linear, Mode::LinearSwa})
+                for (int seq : {40, 64, 256, 257, 600, 1024, 4096}) {
+                    if (quick && seq > 600 && G != 4) continue;
+                    const int M = batch_sizes[shape_index++ % 5];
+                    cases.push_back({mode, false, hd, G, 2, M, seq, /*peaked=*/seq == 600});
+                }
+    cases.push_back({Mode::Linear, false, 256, 4, 2, 256, 300});   // four launches: every pointer offset against the oracle
+    wsk::WideSplitKWorkspace ws;
+    double worst = 0.0;
+    for (const Case& c : cases) {
+        const Host h = make_host(c);
+        Device d(q, h);
+        const std::string name = "LOSSLESS " + c.name();
+        if (!check(launch_lossless(q, ws, h, d), name + ": refused")) continue;
+        bool guards_ok = false;
+        const Diff r = compare(d.read(&guards_ok), oracle(h));
+        worst = std::max(worst, r.max_abs);
+        const bool ok = r.bad == 0 && r.max_abs <= kLosslessTol && guards_ok;
+        char line[96];
+        std::snprintf(line, sizeof line, ": max_abs=%.3e non_finite=%zu guards=%s", r.max_abs, r.bad,
+                      guards_ok ? "ok" : "WRITTEN");
+        if (check(ok, name + line)) std::printf("PASS %s%s\n", name.c_str(), line);
+    }
+    std::printf("Lossless correctness cases=%zu global_max_abs=%.3e tolerance=%.1e\n", cases.size(), worst, kLosslessTol);
+    return worst;
+}
+
 void eligibility(sycl::queue& q) {
     const auto plan = [](std::vector<int32_t> pos, int heads, int kv, int hd, int win, bool on_ring, int rows, int target = 128) {
         return wsk::wide_splitk_plan(pos.data(), static_cast<int>(pos.size()), heads, kv, hd, win, on_ring, rows, target);
@@ -421,6 +464,40 @@ void eligibility(sycl::queue& q) {
     check(plan({7916, 7916, 7916, 7916}, 8, 2, 512, 0, false, 8192, 80).n_splits == 10, "80 work-groups on BMG-G21");
     check(wsk::target_work_groups(256) == 128 && wsk::target_work_groups(160) == 80 && wsk::target_work_groups(128) == 64,
           "work-group targets");
+
+    const auto lossless_plan = [](std::vector<int32_t> pos, int heads, int kv, int hd, int win, int rows) {
+        return wsk::wide_splitk_lossless_plan(pos.data(), static_cast<int>(pos.size()), heads, kv, hd, win, rows);
+    };
+    // No minimum length here: a fallback by the longest row would give a short row other bits alone than in a batch.
+    check(lossless_plan({63}, 8, 2, 256, 0, 64).ok, "lossless: 64 keys are eligible");
+    check(lossless_plan({62}, 8, 2, 256, 0, 64).ok, "lossless: 63 keys are eligible");
+    check(lossless_plan({0}, 8, 2, 256, 0, 64).ok, "lossless: one key is eligible");
+    check(lossless_plan({255}, 8, 2, 256, 0, 256).n_splits == 1, "lossless: 256 keys use one split");
+    const auto boundary = lossless_plan({256}, 8, 2, 256, 0, 257);
+    check(boundary.ok && boundary.n_splits == 2 && boundary.partial_floats == 4096 && boundary.lse_floats == 32,
+          "lossless: 257 keys use two splits with exact workspace geometry");
+    const auto heterogeneous = lossless_plan({255, 8191}, 8, 2, 512, 0, 8192);
+    check(heterogeneous.ok && heterogeneous.n_splits == 32 && heterogeneous.partial_floats == 2 * 8 * 32 * 512 &&
+              heterogeneous.lse_floats == 2 * 8 * 32 * 2,
+          "lossless: only the longest row sizes the launch grid");
+    check(lossless_plan({5000}, 8, 2, 256, 256, 8192).n_splits == 1,
+          "lossless: SWA splits depend on window length, not absolute position");
+    check(lossless_plan({5000}, 8, 2, 256, 32, 8192).ok, "lossless: a 32-key window is eligible");
+    check(!lossless_plan({-1, 500}, 8, 2, 256, 0, 1024).ok &&
+              !wsk::wide_splitk_lossless_plan(nullptr, 1, 8, 2, 256, 0, 1024).ok,
+          "lossless: invalid positions fall back");
+    const auto m65 = lossless_plan(std::vector<int32_t>(65, 500), 8, 2, 256, 0, 1024);
+    check(m65.ok && m65.chunk_rows == wsk::kMaxRows && m65.partial_floats == size_t{64} * 8 * 2 * 256,
+          "lossless: M = 65 runs in launches of 64 rows");
+    std::vector<int32_t> bad_tail(65, 500);
+    bad_tail[64] = 1024;
+    check(!lossless_plan(bad_tail, 8, 2, 256, 0, 1024).ok, "lossless: a bad row in the second launch refuses the whole batch");
+    check(lossless_plan(std::vector<int32_t>(64, 8191), 1 << 20, 1 << 18, 128, 0, 8192).chunk_rows == 2 &&
+              !lossless_plan({8191}, 1 << 22, 1 << 20, 128, 0, 8192).ok,
+          "lossless: the launch grid stays within INT_MAX work-items");
+    std::size_t overflow_out = 17;
+    check(!wsk::checked_size_mul(std::numeric_limits<std::size_t>::max(), 2, overflow_out) && overflow_out == 17,
+          "lossless: size_t multiplication overflow is refused without a partial result");
     for (uint32_t cap : {0u, 1u, 320u, 1280u, 4352u})
         for (uint32_t pos : {0u, 1u, 319u, 320u, 1279u, 1280u, 999999u, 0x7fffffffu, 0xffffffffu})
             check(wsk::ring_row(pos, cap) == ring::ring_row(pos, cap), "ring_row matches gemma4_swa_kv_ring.hpp");
@@ -429,9 +506,13 @@ void eligibility(sycl::queue& q) {
     const Host h = make_host({Mode::Linear, false, 256, 4, 2, 2, 40});
     Device d(q, h);
     wsk::WideSplitKWorkspace ws;
-    check(!launch_new(q, ws, h, d) && ws.capacity_bytes() == 0, "a 40-key batch is refused without an allocation");
+    check(!launch_new(q, ws, h, d) && ws.capacity_bytes() == 0, "a 40-key Balanced batch is refused without an allocation");
     const auto out = d.read();
     check(std::all_of(out.begin(), out.end(), [](float x) { return x == kGuard; }), "a refused launch leaves the output alone");
+    wsk::WideSplitKWorkspace ws40;
+    const bool launched40 = launch_lossless(q, ws40, h, d);
+    const Diff r40 = launched40 ? compare(d.read(), oracle(h)) : Diff{1.0, 1};
+    check(launched40 && r40.bad == 0 && r40.max_abs <= kLosslessTol, "the same 40-key batch runs on the lossless kernel");
 
     // Planes that the 8-element vector loads cannot read are refused too. The pointers are only compared, never read.
     const Host ok = make_host({Mode::Linear, false, 256, 4, 2, 2, 300}), ok8 = make_host({Mode::Linear, true, 256, 4, 2, 2, 300});
@@ -448,6 +529,13 @@ void eligibility(sycl::queue& q) {
     };
     check(!shifted16(4, 0) && !shifted16(0, 1) && ws.capacity_bytes() == 0, "FP16 planes off a 16-byte boundary are refused");
     check(!shifted8(4, 0) && !shifted8(0, 1) && ws.capacity_bytes() == 0, "Q8_0 planes off an 8-byte boundary are refused");
+    const auto shifted_lossless = [&](int k, int v) {
+        return wsk::try_launch_wide_splitk_gqa_lossless(q, ws, f.Q, f.k16 + k, f.v16 + v, f.out, ok.c.M, f.slot, f.pos,
+                                                        ok.pos.data(), ok.c.rows(), ok.c.n_heads(), ok.c.n_kv, ok.c.hd,
+                                                        ok.c.scale(), ok.c.window());
+    };
+    check(!shifted_lossless(4, 0) && !shifted_lossless(0, 1) && ws.capacity_bytes() == 0,
+          "lossless: FP16 planes off a 16-byte boundary are refused");
 }
 
 // One NaN key poisons the heads that read it, and no others.
@@ -465,6 +553,206 @@ void nan_propagation(sycl::queue& q) {
         if (std::isnan(out[i]) != reads_it) ++wrong;
     }
     check(wrong == 0, "NaN propagation: " + std::to_string(wrong) + " wrong values");
+}
+
+void lossless_nan_propagation(sycl::queue& q) {
+    Host h = make_host({Mode::Linear, false, 256, 4, 2, 2, 300});
+    h.k16[(h.row_index(0, 150) * h.c.n_kv + 1) * h.c.hd + 7] = sycl::half(kNaN);
+    Device d(q, h);
+    wsk::WideSplitKWorkspace ws;
+    if (!check(launch_lossless(q, ws, h, d), "lossless NaN case refused")) return;
+    const auto out = d.read();
+    size_t wrong = 0;
+    for (size_t i = 0; i < out.size(); ++i) {
+        const size_t head = i / h.c.hd;
+        const bool reads_it = head >= 4 && head < 8;
+        if (std::isnan(out[i]) != reads_it) ++wrong;
+    }
+    check(wrong == 0, "lossless NaN propagation: " + std::to_string(wrong) + " wrong values");
+}
+
+// Scores of -inf everywhere: every key weighs the same, in each tile, split and merge. inf - inf must not turn that into NaN.
+void lossless_all_minus_inf(sycl::queue& q) {
+    Host h = make_host({Mode::Linear, false, 256, 4, 2, 2, 600});   // three splits
+    const int hd = h.c.hd;
+    for (size_t i = 0; i < h.k16.size(); ++i) h.k16[i] = sycl::half(i % hd == 0 ? -std::numeric_limits<float>::infinity() : 0.0f);
+    for (size_t i = 0; i < h.q.size(); i += hd) h.q[i] = 1.0f;
+    std::vector<double> mean(h.q.size(), 0.0);
+    std::vector<float> v(hd);
+    for (int m = 0; m < h.c.M; ++m)
+        for (int head = 0; head < h.c.n_heads(); ++head) {
+            double* dst = mean.data() + (static_cast<size_t>(m) * h.c.n_heads() + head) * hd;
+            const int64_t t0 = h.first(m), n = int64_t{h.pos[m]} + 1 - t0;
+            for (int64_t i = 0; i < n; ++i) {
+                h.load(true, m, t0 + i, head / h.c.G, v.data());
+                for (int e = 0; e < hd; ++e) dst[e] += static_cast<double>(v[e]) / static_cast<double>(n);
+            }
+        }
+    Device d(q, h);
+    wsk::WideSplitKWorkspace ws;
+    if (!check(launch_lossless(q, ws, h, d), "lossless -inf case refused")) return;
+    const Diff r = compare(d.read(), mean);
+    check(r.bad == 0 && r.max_abs <= kLosslessTol, "lossless: all scores -inf: non_finite=" + std::to_string(r.bad) +
+                                                       " max_abs=" + std::to_string(r.max_abs));
+}
+
+// The host side of a batch made of some rows of `base`, in that order.
+Host view_of(const Host& base, const std::vector<int>& rows) {
+    Host view;
+    view.c = base.c;
+    view.c.M = static_cast<int>(rows.size());
+    for (int row : rows) {
+        const auto begin = base.q.begin() + static_cast<std::ptrdiff_t>(row * base.c.row_floats());
+        view.q.insert(view.q.end(), begin, begin + static_cast<std::ptrdiff_t>(base.c.row_floats()));
+        view.slot.push_back(base.slot[row]);
+        view.pos.push_back(base.pos[row]);
+    }
+    for (int m = 0; m < view.c.M; ++m) view.keys += int64_t{view.pos[m]} + 1 - view.first(m);
+    return view;
+}
+
+// Byte-for-byte comparison of batches of `base`'s rows with the same rows launched alone. All views share the base K/V planes;
+// only Q, metadata and output are gathered, so a seed or slot-layout difference cannot masquerade as a geometry difference.
+struct BatchChecker {
+    sycl::queue& q;
+    const Host& base;
+    std::string what;
+    Device base_device;
+    wsk::WideSplitKWorkspace solo_ws;
+    std::vector<std::vector<float>> single;
+    size_t bit_diffs = 0, row_checks = 0;   // rows that differ, rows compared
+
+    BatchChecker(sycl::queue& queue, const Host& b, std::string label)
+        : q(queue), base(b), what(std::move(label)), base_device(queue, b), single(static_cast<size_t>(b.c.M)) {}
+
+    std::vector<float> run(wsk::WideSplitKWorkspace& ws, const std::vector<int>& rows) {
+        const Host view = view_of(base, rows);
+        Device d(q, view);
+        d.k16 = base_device.k16;
+        d.v16 = base_device.v16;
+        const bool launched = launch_lossless(q, ws, view, d);
+        bool guards_ok = false;
+        auto out = d.read(&guards_ok);
+        check(launched && guards_ok, "lossless batch view launch/guards " + what);
+        return out;
+    }
+    void compare_batch(wsk::WideSplitKWorkspace& ws, const char* label, const std::vector<int>& rows) {
+        const auto got = run(ws, rows);
+        const size_t n = base.c.row_floats();
+        for (size_t j = 0; j < rows.size(); ++j) {
+            auto& alone = single[static_cast<size_t>(rows[j])];
+            if (alone.empty()) alone = run(solo_ws, {rows[j]});
+            ++row_checks;
+            const bool same = std::memcmp(got.data() + j * n, alone.data(), n * sizeof(float)) == 0;
+            if (!same) ++bit_diffs;
+            check(same, "lossless 0-bit batch independence " + std::string(label) + " " + what + " row=" + std::to_string(rows[j]));
+        }
+    }
+};
+
+std::vector<int> row_range(int n) {
+    std::vector<int> rows(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) rows[static_cast<size_t>(i)] = i;
+    return rows;
+}
+
+void lossless_batch_independence(sycl::queue& q) {
+    size_t bit_diffs = 0, row_checks = 0;
+    wsk::WideSplitKWorkspace ws;
+    // Runs `body` on the rows at `positions` and prints PASS only if nothing failed meanwhile.
+    const auto run_case = [&](const char* set, Mode mode, int hd, int G, const std::vector<int32_t>& positions, auto&& body) {
+        const int failures_before = failures;
+        const int max_seq = *std::max_element(positions.begin(), positions.end()) + 1;
+        const Host base = make_host({mode, false, hd, G, 2, static_cast<int>(positions.size()), max_seq}, positions);
+        BatchChecker b(q, base, std::string(set) + " " + base.c.name());
+        body(b);
+        bit_diffs += b.bit_diffs;
+        row_checks += b.row_checks;
+        std::printf("%s LOSSLESS_BATCH %s rows=%zu bit_diffs=%zu\n", failures == failures_before ? "PASS" : "FAIL", b.what.c_str(),
+                    b.row_checks, b.bit_diffs);
+    };
+
+    const int32_t position_sets[][4] = {{63, 255, 511, 1023}, {127, 300, 900, 2047}};
+    for (const auto& position_set : position_sets)
+        for (int hd : {128, 256, 512})
+            for (Mode mode : {Mode::Linear, Mode::LinearSwa}) {
+                std::vector<int32_t> positions(16);
+                for (int m = 0; m < 16; ++m) positions[m] = position_set[m % 4];
+                run_case("mixed", mode, hd, 4, positions, [&](BatchChecker& b) {
+                    const std::vector<int> all = row_range(16), reversed(all.rbegin(), all.rend());
+                    b.compare_batch(ws, "M4", {0, 1, 2, 3});
+                    b.compare_batch(ws, "M4-permuted", {2, 0, 3, 1});
+                    b.compare_batch(ws, "M16", all);
+                    b.compare_batch(ws, "M16-permuted", reversed);
+                });
+            }
+
+    // Around 64 keys, the Balanced minimum: 63 keys alone and next to 64, and 10 keys alone and next to 501.
+    for (int hd : {128, 256, 512})
+        for (Mode mode : {Mode::Linear, Mode::LinearSwa})
+            run_case("short", mode, hd, 4, {62, 63, 9, 500}, [&](BatchChecker& b) {
+                b.compare_batch(ws, "63+64 keys", {0, 1});
+                b.compare_batch(ws, "10+501 keys", {2, 3});
+                b.compare_batch(ws, "all", {3, 2, 1, 0});
+            });
+
+    // Around 64 rows, the most of one launch: row 64 is alone in the second launch of M = 65.
+    for (int hd : {128, 256, 512}) {
+        std::vector<int32_t> positions(65);
+        for (int m = 0; m < 65; ++m) positions[m] = (m * 37 + 5) % 300;
+        positions[0] = 299;   // two splits in the first launch, one in the second
+        positions[64] = 200;
+        run_case("rows", Mode::Linear, hd, 4, positions, [&](BatchChecker& b) {
+            b.compare_batch(ws, "M64", row_range(64));
+            b.compare_batch(ws, "M65", row_range(65));
+        });
+    }
+
+    // Scratch for exactly one row: G = 8, two KV heads, 32 splits and HD = 512 need the workspace's minimum allocation.
+    run_case("tight VRAM", Mode::Linear, 512, 8, {8191, 300, 62, 4000}, [&](BatchChecker& b) {
+        const std::vector<int> all = row_range(4);
+        const size_t one_row = size_t{16} * 32 * 512, limit = (one_row + size_t{4} * 1024) * sizeof(float);
+        size_t used = 0, used_refused = 0;   // outlive the workspaces that count in them
+        wsk::WideSplitKWorkspace full, tight, refused;
+        b.compare_batch(full, "full workspace", all);
+        check(full.partial_capacity() == 4 * one_row, "the full workspace holds all four rows");
+        tight.bind_vram_tracker(&used, limit);
+        b.compare_batch(tight, "one-row launches", all);
+        check(tight.partial_capacity() == one_row && used == limit, "the capped workspace holds one row");
+
+        refused.bind_vram_tracker(&used_refused, limit - 1);
+        const Host view = view_of(b.base, all);
+        Device d(q, view);
+        d.k16 = b.base_device.k16;
+        d.v16 = b.base_device.v16;
+        check(!launch_lossless(q, refused, view, d) && refused.capacity_bytes() == 0 && used_refused == 0,
+              "no room for one row: refused without an allocation");
+        const auto out = d.read();
+        check(std::all_of(out.begin(), out.end(), [](float x) { return x == kGuard; }), "a refused lossless launch writes nothing");
+    });
+    // Exact tight-VRAM counterexample: HD=512, 32 heads (G=8, KV=4), limit = 1,064,960 B (< 2 MiB one-row worst case).
+    // Both a 63-key solo row and [63-key, 8192-key] must refuse identically so companions cannot flip arithmetic.
+    {
+        const Host h_big = make_host({Mode::Linear, false, 512, 8, 4, 2, 8192});
+        const int32_t pos_both[2] = {62, 8191};
+        const int32_t pos_solo[1] = {62};
+        const size_t lim = (size_t{256} * 1024 + size_t{4} * 1024) * sizeof(float);   // 1,064,960 B
+        size_t used = 0;
+        wsk::WideSplitKWorkspace ws_cap;
+        ws_cap.bind_vram_tracker(&used, lim);
+        Device d_cap(q, h_big);
+        q.memcpy(d_cap.pos, pos_both, sizeof(pos_both)).wait_and_throw();
+        const bool ok_solo = wsk::try_launch_wide_splitk_gqa_lossless(
+            q, ws_cap, d_cap.Q, d_cap.k16, d_cap.v16, d_cap.out, 1, d_cap.slot, d_cap.pos, pos_solo, h_big.c.rows(),
+            h_big.c.n_heads(), h_big.c.n_kv, h_big.c.hd, h_big.c.scale(), 0);
+        const bool ok_both = wsk::try_launch_wide_splitk_gqa_lossless(
+            q, ws_cap, d_cap.Q, d_cap.k16, d_cap.v16, d_cap.out, 2, d_cap.slot, d_cap.pos, pos_both, h_big.c.rows(),
+            h_big.c.n_heads(), h_big.c.n_kv, h_big.c.hd, h_big.c.scale(), 0);
+        check(!ok_solo && !ok_both && used == 0 && ws_cap.capacity_bytes() == 0,
+              "32-head HD512 1,064,960 B cap refuses 63-key solo and [63, 8192] identically");
+    }
+    check(bit_diffs == 0, "lossless batch independence total bit_diffs=" + std::to_string(bit_diffs));
+    std::printf("Lossless batch independence row_checks=%zu bit_diffs=%zu\n", row_checks, bit_diffs);
 }
 
 void workspace(sycl::queue& q) {
@@ -550,6 +838,55 @@ void benchmark(sycl::queue& q) {
     }
 }
 
+void benchmark_lossless(sycl::queue& q) {
+    const Case shapes[] = {
+        {Mode::Linear, false, 512, 4, 2, 4, 7917},
+        {Mode::Linear, false, 512, 4, 2, 4, 32509},
+        {Mode::Linear, false, 128, 4, 8, 4, 7917},
+        {Mode::LinearSwa, false, 256, 4, 2, 4, 7917},
+        {Mode::Linear, false, 128, 4, 8, 32, 1024},
+    };
+    wsk::WideSplitKWorkspace ws;
+    for (Case c : shapes) {
+        c.same_len = true;
+        const Host h = make_host(c);
+        Device d(q, h);
+        const auto time_us = [&](auto&& launch) {
+            constexpr int kIters = 10;
+            for (int i = 0; i < 2; ++i) launch();
+            q.wait_and_throw();
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int i = 0; i < kIters; ++i) launch();
+            q.wait_and_throw();
+            return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / kIters;
+        };
+        bool launched = true;
+        const auto run_new = [&] { launched = launch_lossless(q, ws, h, d) && launched; };
+        const auto run_old = [&] { launch_old<false>(q, h, d); };
+        double old_us = time_us(run_old);
+        const auto old_out = d.read();
+        double new_us = time_us(run_new);
+        const auto new_out = d.read();
+        if (!launched) {
+            check(false, "bench LOSSLESS " + c.name() + ": launch refused");
+            continue;
+        }
+        new_us = 0.5 * (new_us + time_us(run_new));
+        old_us = 0.5 * (old_us + time_us(run_old));
+        if (!launched) {
+            check(false, "bench LOSSLESS " + c.name() + ": launch refused on second pass");
+            continue;
+        }
+        const Diff r = compare(new_out, std::vector<double>(old_out.begin(), old_out.end()));
+        const double bytes = static_cast<double>(h.keys) * c.n_kv * 4.0 * c.hd;
+        const bool valid = r.bad == 0 && r.max_abs <= kLosslessTol;
+        check(valid, "bench LOSSLESS " + c.name() + ": old and new differ");
+        if (!valid) continue;
+        std::printf("BENCH_LOSSLESS %s\n  lossless %.1f us (%.1f GB/s)  old %.1f us (%.1f GB/s)  speedup %.2fx  max_abs=%.3e\n",
+                    c.name().c_str(), new_us, bytes / new_us / 1e3, old_us, bytes / old_us / 1e3, old_us / new_us, r.max_abs);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -578,8 +915,15 @@ int main(int argc, char** argv) {
             nan_propagation(q);
             workspace(q);
             correctness(q, quick);
+            lossless_correctness(q, quick);
+            lossless_nan_propagation(q);
+            lossless_all_minus_inf(q);
+            lossless_batch_independence(q);
         }
-        if (run_benchmark) benchmark(q);
+        if (run_benchmark) {
+            benchmark(q);
+            benchmark_lossless(q);
+        }
     } catch (const std::exception& e) {   // sycl::exception too
         std::printf("FAIL exception: %s\n", e.what());
         return 1;

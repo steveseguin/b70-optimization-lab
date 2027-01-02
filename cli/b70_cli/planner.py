@@ -3279,7 +3279,7 @@ class B70UniversalAdapter:
         if (eff_mtp is None and draft_path is None and opts.use_drafter and eff_slots == 1
                 and not lora_specs
                 and arch_low in QWEN35_EMBEDDED_MTP_ARCHS and embedded_mtp_layers(entry) >= 1
-                and supports_embedded_mtp(engine_bin)):
+                and not lora_specs and supports_embedded_mtp(engine_bin)):
             eff_mtp = QWEN35_EMBEDDED_MTP_DEFAULT
         tok_bin = executable(engine_dir / "bin" / "tokhelper")
         on_card = engine_dir / "scripts" / "on-card.sh"

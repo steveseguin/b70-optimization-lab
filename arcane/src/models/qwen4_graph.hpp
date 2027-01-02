@@ -15,6 +15,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
+#include <stdexcept>
 #include "dispatch_m.hpp"
 #include "platform.hpp"
 #include "../../include/loaders/ggml_types.hpp"
@@ -144,9 +146,15 @@ void suffix_ranges(const int* offsets, int B, int anchors, int heads, int part, 
 // Host-only policy; the kernels are further down.
 namespace b70::qwen4_mixed_gu {
 
-// Exactly the types dot_row_sg<T> decodes. The iq1/iq2/iq3 types need LUT kernels, and the planar *_P and XeBit4
-// layouts interleave the rows of an expert, so none of them can be read one row at a time.
+// The I-quants decoded through a 4/8-value grid table. StageIqKernel reads them, StageKernel every other type.
+constexpr bool is_iq_lut_type(uint32_t t) noexcept {
+    return t == GGML_IQ2_XS || t == GGML_IQ2_S || t == GGML_IQ3_XXS || t == GGML_IQ3_S;
+}
+
+// The types dot_row_sg<T> decodes, plus is_iq_lut_type(). IQ1 and IQ2_XXS have no mixed kernel, and the planar *_P and
+// XeBit4 layouts interleave the rows of an expert, so none of them can be read one row at a time.
 constexpr bool is_supported_split_gu_type(uint32_t t) noexcept {
+    if (is_iq_lut_type(t)) return true;
     switch (t) {
         case GGML_Q2_K: case GGML_Q3_K: case GGML_Q4_K: case GGML_Q5_K: case GGML_Q6_K:
         case GGML_Q8_0: case GGML_Q4_0: case GGML_Q5_0: case GGML_IQ4_NL: case GGML_IQ4_XS:
@@ -175,6 +183,163 @@ void require_gate_up_pair(const Tensor& gate, const Tensor& up, int layer) {
 
 } // namespace b70::qwen4_mixed_gu
 
+#ifndef B70_SHARED_HOST_ONLY
+#include "iquant_lut_cache.hpp"
+
+// Self-contained, so that tests/test_qwen4_mixed_gu_iq_gpu.cpp compiles this code and not a copy of it.
+namespace b70::qwen4_mixed_gu {
+
+// The grid table of an I-quant type. IqGrid<GGML_IQ3_S> is the empty primary template, so IQ3_S is spelled out here.
+template <uint32_t WType>
+struct IqStageGrid : iquant_detail::IqGrid<WType> {};
+template <>
+struct IqStageGrid<GGML_IQ3_S> {
+    using T = uint32_t;
+    static constexpr int N = 512;
+    static const T* global(const iquant_detail::DeviceLut* l) { return l->iq3s; }
+};
+
+// The 16 weights of a 256-element block that one lane owns, in the order of iquant_detail::visit_block_g. visit_block_g
+// ignores its grid argument for IQ3_S and gathers from global memory; this IQ3_S branch has the same arithmetic but
+// reads gridt. The seven-bit sign codes are expanded by arithmetic (CSIGN), so no lookup leaves the work-group.
+template <uint32_t WType, class Visit>
+inline void visit_iq_block(const uint8_t* blk, const iquant_detail::DeviceLut* lut,
+                           const typename IqStageGrid<WType>::T* gridt, int k0, int lane, Visit&& visit) {
+    if constexpr (WType == GGML_IQ3_S) {
+        const int ib = lane >> 1, lbase = (lane & 1) * 2;
+        const uint8_t sc = blk[106 + ib / 2];
+        const int sn = (ib & 1) ? (sc >> 4) : (sc & 15);
+        const float db = iquant_detail::half_float(iquant_detail::load_u16(blk)) * static_cast<float>(1 + 2 * sn);
+        const uint32_t qh = blk[66 + ib];
+        #pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = lbase + ll;
+            const uint32_t g1 = gridt[blk[2 + ib * 8 + 2 * l] | ((qh << (8 - 2 * l)) & 256u)];
+            const uint32_t g2 = gridt[blk[3 + ib * 8 + 2 * l] | ((qh << (7 - 2 * l)) & 256u)];
+            const uint32_t signs = blk[74 + ib * 4 + l];
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float w1 = db * static_cast<float>((g1 >> (8 * j)) & 255u) * ((signs & (1u << j)) ? -1.0f : 1.0f);
+                const float w2 = db * static_cast<float>((g2 >> (8 * j)) & 255u) * ((signs & (16u << j)) ? -1.0f : 1.0f);
+                visit(k0 + ib * 32 + l * 8 + j, w1);
+                visit(k0 + ib * 32 + l * 8 + 4 + j, w2);
+            }
+        }
+    } else {
+        iquant_detail::visit_block_g<WType, WType != GGML_IQ2_S>(blk, lut, gridt, k0, lane, visit);
+    }
+}
+
+// StageKernel (further down) for the grid I-quants: the same stages, buffers and SwiGLU expression. The grid is copied
+// to SLM once per work-group, and a sub-group computes R rows of one expert to spread the cost of that copy.
+template <uint32_t WType, bool UP_SILU>
+struct StageIqKernel {
+    static_assert(is_iq_lut_type(WType));
+    using Grid = IqStageGrid<WType>;
+    static constexpr int SG = iquant_detail::SG;
+    static constexpr int WG_SG = 8;
+    static constexpr int R = 2;
+    const uint8_t* W;          // [n_local_exp, FF, K]
+    const float* X;            // [M, K]
+    const int32_t* exp_ids;    // [M, top_k]
+    float* act_out;            // [M, top_k, FF]
+    const iquant_detail::DeviceLut* lut;
+    size_t rb, eb, jobs;
+    int jobs_per_mk, top_k, FF, K, exp_lo, exp_hi;
+
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        return sycl::ext::oneapi::experimental::properties{
+            sycl::ext::intel::experimental::grf_size<128>,
+            sycl::ext::oneapi::experimental::sub_group_size<SG>
+        };
+    }
+
+    void operator()(sycl::nd_item<1> it) const {
+        // Before any early return: every work-item copies its share of the grid and reaches the barrier.
+        auto* gridt = *sycl::ext::oneapi::group_local_memory_for_overwrite<typename Grid::T[Grid::N]>(it.get_group());
+        const typename Grid::T* src = Grid::global(lut);
+        for (int i = static_cast<int>(it.get_local_linear_id()); i < Grid::N; i += WG_SG * SG) gridt[i] = src[i];
+        sycl::group_barrier(it.get_group());
+
+        const auto sg = it.get_sub_group();
+        const int lane = static_cast<int>(sg.get_local_linear_id());
+        const size_t job = static_cast<size_t>(it.get_group(0)) * WG_SG + sg.get_group_linear_id();
+        if (job >= jobs) return;
+        const size_t mk = job / static_cast<size_t>(jobs_per_mk);
+        const int ff0 = static_cast<int>(job % static_cast<size_t>(jobs_per_mk)) * R;
+        float* out = act_out + mk * static_cast<size_t>(FF) + static_cast<size_t>(ff0);
+        const int eid = exp_ids[mk];
+        if (eid < exp_lo || eid >= exp_hi) {   // another rank's expert, or a negative id
+            if constexpr (!UP_SILU) {
+                if (lane == 0) {
+                    #pragma unroll
+                    for (int r = 0; r < R; ++r) if (ff0 + r < FF) out[r] = 0.0f;
+                }
+            }
+            return;
+        }
+        const uint8_t* wexp = W + static_cast<size_t>(eid - exp_lo) * eb;
+        const float* x = X + (mk / static_cast<size_t>(top_k)) * static_cast<size_t>(K);
+        const uint8_t* wrow[R];
+        float acc[R];
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            wrow[r] = wexp + static_cast<size_t>(sycl::min(ff0 + r, FF - 1)) * rb;   // past an odd FF: reread, not stored
+            acc[r] = 0.0f;
+        }
+        for (int b = 0; b < K / 256; ++b) {
+            const size_t off = static_cast<size_t>(b) * iquant_detail::block_bytes(WType);
+            #pragma unroll
+            for (int r = 0; r < R; ++r)
+                visit_iq_block<WType>(wrow[r] + off, lut, gridt, b * 256, lane,
+                                      [&](int k, float w) { acc[r] = ::b70::mac(acc[r], w, x[k]); });
+        }
+        #pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const float v = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+            if (lane == 0 && ff0 + r < FF) {
+                if constexpr (UP_SILU) {
+                    const float gv = out[r];
+                    out[r] = (gv / (1.0f + sycl::exp(-gv))) * v;
+                } else {
+                    out[r] = v;
+                }
+            }
+        }
+    }
+};
+
+template <uint32_t WType, bool UP_SILU>
+inline void launch_iq_stage(sycl::queue& q, const uint8_t* W, const float* X, const int32_t* exp_ids, float* act_out,
+                            int M, int top_k, int ff, int K, int exp_lo, int exp_hi, size_t rb, size_t eb) {
+    using Kernel = StageIqKernel<WType, UP_SILU>;
+    if (M <= 0 || top_k <= 0 || ff <= 0 || K <= 0 || K % 256 != 0 || exp_lo < 0 || exp_hi < exp_lo)
+        throw std::invalid_argument("Qwen4 mixed MoE gate/up: invalid I-quant stage dimensions");
+    constexpr size_t max_sz = std::numeric_limits<size_t>::max();
+    auto mul_checked = [max_sz](size_t a, size_t b) -> size_t {
+        if (b != 0 && a > max_sz / b)
+            throw std::overflow_error("Qwen4 mixed MoE gate/up: I-quant stage size product overflow");
+        return a * b;
+    };
+    const size_t r = static_cast<size_t>(Kernel::R), wg_sg = static_cast<size_t>(Kernel::WG_SG);
+    const size_t jobs_per_mk_sz = (static_cast<size_t>(ff) + r - 1u) / r;
+    const size_t jobs = mul_checked(mul_checked(static_cast<size_t>(M), static_cast<size_t>(top_k)), jobs_per_mk_sz);
+    if (jobs > max_sz - (wg_sg - 1u))
+        throw std::overflow_error("Qwen4 mixed MoE gate/up: I-quant stage group count overflow");
+    const size_t groups = (jobs + wg_sg - 1u) / wg_sg;
+    constexpr size_t wg = static_cast<size_t>(Kernel::WG_SG) * Kernel::SG;
+    const size_t global_range = mul_checked(groups, wg);
+    const iquant_detail::DeviceLut* lut = iquant_detail::device_lut(q);
+    if (!lut) throw std::runtime_error("Qwen4 mixed MoE gate/up: I-quant table allocation failed");
+    prof_emit(q.parallel_for(sycl::nd_range<1>(sycl::range<1>(global_range), sycl::range<1>(wg)),
+                             Kernel{W, X, exp_ids, act_out, lut, rb, eb, jobs, static_cast<int>(jobs_per_mk_sz),
+                                    top_k, ff, K, exp_lo, exp_hi}));
+}
+
+} // namespace b70::qwen4_mixed_gu
+#endif // !B70_SHARED_HOST_ONLY
+
+#ifndef B70_QWEN4_MIXED_GU_IQ_ONLY   // set only by that test: nothing below is needed there
 #ifndef B70_SHARED_HOST_ONLY
 #include "model_sampling.hpp"
 #include "qwen4_vmm_preflight.hpp"
@@ -742,12 +907,16 @@ struct StageKernel {
 template <uint32_t WType, bool UP_SILU>
 inline void launch_stage(sycl::queue& q, const uint8_t* W, const float* X, const int32_t* exp_ids, float* act_out,
                          int M, int top_k, int ff, int K, int exp_lo, int exp_hi, size_t rb, size_t eb) {
-    using Kernel = StageKernel<WType, UP_SILU>;
-    const size_t rows = static_cast<size_t>(M) * static_cast<size_t>(top_k) * static_cast<size_t>(ff);
-    constexpr size_t wg = static_cast<size_t>(Kernel::WG_SG) * B70_SG;
-    const size_t groups = (rows + Kernel::WG_SG - 1) / Kernel::WG_SG;
-    prof_emit(q.parallel_for(sycl::nd_range<1>(groups * wg, wg),
-                             Kernel{W, X, exp_ids, act_out, rb, eb, rows, top_k, ff, K, exp_lo, exp_hi}));
+    if constexpr (is_iq_lut_type(WType)) {
+        launch_iq_stage<WType, UP_SILU>(q, W, X, exp_ids, act_out, M, top_k, ff, K, exp_lo, exp_hi, rb, eb);
+    } else {
+        using Kernel = StageKernel<WType, UP_SILU>;
+        const size_t rows = static_cast<size_t>(M) * static_cast<size_t>(top_k) * static_cast<size_t>(ff);
+        constexpr size_t wg = static_cast<size_t>(Kernel::WG_SG) * B70_SG;
+        const size_t groups = (rows + Kernel::WG_SG - 1) / Kernel::WG_SG;
+        prof_emit(q.parallel_for(sycl::nd_range<1>(groups * wg, wg),
+                                 Kernel{W, X, exp_ids, act_out, rb, eb, rows, top_k, ff, K, exp_lo, exp_hi}));
+    }
 }
 
 template <uint32_t GType>
@@ -777,6 +946,10 @@ inline void visit_type(uint32_t type, Run&& run) {
         case GGML_Q5_0:   run(std::integral_constant<uint32_t, GGML_Q5_0>{});   break;
         case GGML_IQ4_NL: run(std::integral_constant<uint32_t, GGML_IQ4_NL>{}); break;
         case GGML_IQ4_XS: run(std::integral_constant<uint32_t, GGML_IQ4_XS>{}); break;
+        case GGML_IQ2_XS: run(std::integral_constant<uint32_t, GGML_IQ2_XS>{}); break;
+        case GGML_IQ2_S:  run(std::integral_constant<uint32_t, GGML_IQ2_S>{});  break;
+        case GGML_IQ3_XXS: run(std::integral_constant<uint32_t, GGML_IQ3_XXS>{}); break;
+        case GGML_IQ3_S:  run(std::integral_constant<uint32_t, GGML_IQ3_S>{});  break;
         case GGML_BF16:   run(std::integral_constant<uint32_t, GGML_BF16>{});   break;
         case GGML_F16:    run(std::integral_constant<uint32_t, GGML_F16>{});    break;
         case GGML_F32:    run(std::integral_constant<uint32_t, GGML_F32>{});    break;
@@ -15357,3 +15530,4 @@ private:
 
 } // namespace b70
 #endif // !B70_SHARED_HOST_ONLY
+#endif // !B70_QWEN4_MIXED_GU_IQ_ONLY

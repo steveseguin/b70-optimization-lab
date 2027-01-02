@@ -1,18 +1,39 @@
-// Host only. Compile with C++20 and -Iarcane/include/runtime.
+// Host only. Compile with C++17 or later and -Iarcane/include/runtime.
 // Load-time policy for split MoE experts whose gate and up tensors have different types, read from the real header.
 #ifndef B70_SHARED_HOST_ONLY
 #define B70_SHARED_HOST_ONLY 1
 #endif
+// Metadata-only headers: skip ggml_types.hpp's unused scalar dequant math, which uses C++20 std::bit_cast.
+#ifndef B70_GGUF_METADATA_ONLY
+#define B70_GGUF_METADATA_ONLY 1
+#endif
 #include "../src/models/qwen4_graph.hpp"
 
+#include <bit>
 #include <cstdio>
+#include <cstring>
 #include <initializer_list>
 #include <string>
+#include <type_traits>
+#include <utility>
 
 using namespace b70;
 namespace mg = b70::qwen4_mixed_gu;
 
 namespace {
+
+template <class To, class From>
+To test_bit_cast(const From& from) noexcept {
+    static_assert(sizeof(To) == sizeof(From));
+    static_assert(std::is_trivially_copyable_v<To> && std::is_trivially_copyable_v<From>);
+#if __cplusplus >= 202002L
+    return std::bit_cast<To>(from);
+#else
+    To to;
+    std::memcpy(&to, &from, sizeof(To));
+    return to;
+#endif
+}
 
 int checks = 0, fails = 0;
 
@@ -44,27 +65,35 @@ std::string names(uint32_t g, uint32_t u) { return std::string(ggml_type_name(g)
 
 bool has(const std::string& s, const std::string& part) { return s.find(part) != std::string::npos; }
 
-// Bytes per block and elements per block that dot_row_sg<T> steps by, copied from xe2_gemv.hpp.
+// Bytes per block and elements per block that the kernels step by, copied from dot_row_sg<T> in xe2_gemv.hpp and, for
+// the four grid I-quants, from iquant_detail::block_bytes() in xe2_iquant_gguf.hpp.
 struct Stride { uint32_t type; size_t elems, bytes; };
 constexpr Stride strides[] = {
     {GGML_Q2_K, 256, 84},   {GGML_Q3_K, 256, 110}, {GGML_Q4_K, 256, 144},  {GGML_Q5_K, 256, 176},
     {GGML_Q6_K, 256, 210},  {GGML_Q8_0, 32, 34},   {GGML_Q4_0, 32, 18},    {GGML_Q5_0, 32, 22},
     {GGML_IQ4_NL, 32, 18},  {GGML_IQ4_XS, 256, 136}, {GGML_MXFP4, 32, 17}, {GGML_BF16, 1, 2},
     {GGML_F16, 1, 2},       {GGML_F32, 1, 4},
+    {GGML_IQ2_XS, 256, 74}, {GGML_IQ2_S, 256, 82}, {GGML_IQ3_XXS, 256, 98}, {GGML_IQ3_S, 256, 110},
 };
 
+// Read by StageIqKernel; every other supported type is read by StageKernel.
+constexpr uint32_t iq_lut[] = {GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S};
+
 constexpr uint32_t unsupported[] = {
-    GGML_IQ1_S, GGML_IQ1_M, GGML_IQ2_XXS, GGML_IQ2_XS, GGML_IQ2_S, GGML_IQ3_XXS, GGML_IQ3_S,
+    GGML_IQ1_S, GGML_IQ1_M, GGML_IQ2_XXS,
     GGML_Q4_1, GGML_Q5_1, GGML_Q2_0, GGML_NVFP4, GGML_MXFP8, GGML_I32,
     GGML_Q8_0_P, GGML_Q4_0_P, GGML_Q4_K_P, GGML_Q5_K_P, GGML_Q6_K_P, GGML_XEBIT4,
 };
 
 static_assert(mg::is_supported_split_gu_type(GGML_Q4_K) && !mg::is_supported_split_gu_type(GGML_IQ1_S));
+static_assert(mg::is_iq_lut_type(GGML_IQ3_S) && !mg::is_iq_lut_type(GGML_IQ2_XXS) && !mg::is_iq_lut_type(GGML_IQ4_XS));
 static_assert(mg::is_mixed(false, GGML_Q4_K, GGML_Q5_K) && !mg::is_mixed(false, GGML_Q4_K, GGML_Q4_K));
 static_assert(!mg::is_mixed(true, GGML_Q4_K, GGML_F32));   // fused: w_up_exps is unset and its type means nothing
 
 void supported_pairs() {
-    const uint32_t named[][2] = {{GGML_Q4_K, GGML_Q5_K}, {GGML_Q5_K, GGML_Q6_K}, {GGML_Q6_K, GGML_Q8_0}, {GGML_BF16, GGML_Q4_K}};
+    const uint32_t named[][2] = {{GGML_Q4_K, GGML_Q5_K}, {GGML_Q5_K, GGML_Q6_K}, {GGML_Q6_K, GGML_Q8_0}, {GGML_BF16, GGML_Q4_K},
+                                 {GGML_IQ2_XS, GGML_IQ2_S}, {GGML_IQ2_S, GGML_IQ3_XXS}, {GGML_IQ3_XXS, GGML_IQ3_S},
+                                 {GGML_IQ2_XS, GGML_Q4_K}, {GGML_IQ2_S, GGML_Q3_K}, {GGML_IQ3_S, GGML_Q4_K}};
     for (const auto& p : named) {
         check(load({p[0]}, {p[1]}).empty(), names(p[0], p[1]) + " accepted");
         check(load({p[1]}, {p[0]}).empty(), names(p[1], p[0]) + " accepted");
@@ -80,6 +109,16 @@ void row_bytes() {
             check(ggml_row_bytes(s.type, k) == k / s.elems * s.bytes,
                   std::string(ggml_type_name(s.type)) + " row bytes at K=" + std::to_string(k));
     }
+}
+
+// Exactly the four grid I-quants go to StageIqKernel.
+void kernel_route() {
+    for (const auto& s : strides) {
+        bool want = false;
+        for (uint32_t t : iq_lut) want |= t == s.type;
+        check(mg::is_iq_lut_type(s.type) == want, std::string(ggml_type_name(s.type)) + " kernel route");
+    }
+    for (uint32_t t : unsupported) check(!mg::is_iq_lut_type(t), std::string(ggml_type_name(t)) + " has no grid kernel");
 }
 
 void shape_mismatch() {
@@ -101,7 +140,7 @@ void shape_mismatch() {
 void unsupported_types() {
     for (uint32_t bad : unsupported) {
         check(!mg::is_supported_split_gu_type(bad), std::string(ggml_type_name(bad)) + " unsupported");
-        for (uint32_t good : {GGML_Q4_K, GGML_BF16}) {
+        for (uint32_t good : {GGML_Q4_K, GGML_BF16, GGML_IQ2_S}) {
             for (const auto& [g, u] : {std::pair{good, bad}, std::pair{bad, good}}) {
                 const std::string err = load({g}, {u}, 3);
                 check(has(err, "Unsupported mixed"), names(g, u) + " rejected");
@@ -112,14 +151,17 @@ void unsupported_types() {
         // One type for both tensors never reaches the mixed kernels, so it loads as it did before.
         check(load({bad}, {bad}).empty(), names(bad, bad) + " same-type pair unchanged");
     }
-    check(!load({GGML_IQ2_XXS}, {GGML_IQ3_S}).empty(), "two different unsupported types rejected");
+    check(!load({GGML_IQ2_XXS}, {GGML_IQ1_S}).empty(), "two different unsupported types rejected");
 }
 
 } // namespace
 
 int main() {
+    check(test_bit_cast<uint32_t>(1.0f) == 0x3f800000u && test_bit_cast<float>(0x3f800000u) == 1.0f,
+          "test_bit_cast round-trip");
     supported_pairs();
     row_bytes();
+    kernel_route();
     shape_mismatch();
     unsupported_types();
     std::printf("QWEN4_MIXED_GU_CPU %s: %d checks, %d failures\n", fails ? "FAIL" : "PASS", checks, fails);

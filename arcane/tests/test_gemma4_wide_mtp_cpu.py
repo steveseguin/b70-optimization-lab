@@ -25,6 +25,7 @@ sys.dont_write_bytecode = True
 ARCANE = Path(__file__).resolve().parents[1]
 MODELS = ARCANE / "src/models"
 RUNTIME = ARCANE / "include/runtime"
+KERNELS = ARCANE / "include/kernels"
 TESTS = ARCANE / "tests"
 G4_PATH = MODELS / "gemma4_graph.hpp"
 MTP_PATH = MODELS / "gemma4_mtp.hpp"
@@ -1526,7 +1527,388 @@ def compose_cpp() -> str:
             + CPP_POST)
 
 
+# ---- ARC_WIDE_SPLITK / ARC_WIDE_SPLITK_LOSSLESS dispatch and B70_PREFILL_LAYER_SLICE, run on the real source text ----
+
+def between(text: str, start: str, end: str) -> str:
+    """The text from `start` up to (not including) the first `end` after it. `start` must be unique."""
+    assert text.count(start) == 1, f"{text.count(start)} matches for {start!r}"
+    i = text.index(start)
+    return text[i : text.index(end, i)]
+
+
+def recording_stub(header: str, name: str, kernel: str) -> str:
+    """The real signature of a split-K entry point with a body that records the call, so the graphs' calls are type-checked."""
+    i = header.index(f"bool {name}(")
+    sig = header[i : header.index("{", i)].strip()
+    template = "template <bool Q8_KV>\n" if name == "try_launch_wide_splitk_gqa" else ""
+    return (f"{template}inline {sig} {{\n    (void)q; (void)emit;\n"
+            f"    return note({kernel}, ws, Q, out, M, pos_arr, rows_per_slot, n_heads, n_kv_heads, head_dim, scale, swa_window);\n}}\n")
+
+
+SPLITK_DISPATCH_CPP = r"""
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+#define B70_HAS_WIDE_SPLITK_GQA 1
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "CHECK FAILED line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
+namespace sycl { struct half { uint16_t v; }; struct event {}; struct queue {}; }
+namespace b70 {
+__ENV_FLAG__
+sycl::event prof_emit(sycl::event e) { return e; }
+enum class QualityMode { Lossless = 0, Balanced = 1, Speed = 2 };
+enum Kernel { kNone, kFast16, kFastQ8, kLossless, kOld16, kOldQ8, kRing, kWm };
+struct Seen { int launches = 0; Kernel tried = kNone, ran = kNone; const float *Q = nullptr, *out = nullptr; int M = 0, rows = 0, h = 0, kv = 0, hd = 0, swa = 0;
+              float scale = 0; const int32_t* pos = nullptr; const size_t* tracked = nullptr; size_t lim = 0; } seen;
+bool accept = true;
+void ran(Kernel k) { ++seen.launches; seen.ran = k; }
+namespace wide_splitk_gqa {
+using ProfEmitFn = sycl::event (*)(sycl::event);
+struct WideSplitKWorkspace { const size_t* t = nullptr; size_t lim = 0;
+    void bind_vram_tracker(size_t* total, size_t l) noexcept { t = total; lim = l; }
+    bool reserve_lossless_min(sycl::queue&, int, int) noexcept { return true; } };
+inline bool note(Kernel k, WideSplitKWorkspace& ws, const float* Q, float* out, int M, const int32_t* pos, int rows, int h, int kv, int hd,
+                 float scale, int swa) {
+    seen.tried = k; seen.Q = Q; seen.out = out; seen.M = M; seen.pos = pos; seen.rows = rows; seen.h = h; seen.kv = kv; seen.hd = hd;
+    seen.scale = scale; seen.swa = swa; seen.tracked = ws.t; seen.lim = ws.lim;
+    if (accept) ran(k);
+    return accept;
+}
+__STUBS__
+}
+template <bool Q8> void launch_gqa_attn_wide_impl(sycl::queue&, const float*, const sycl::half*, const sycl::half*, const int8_t*, const sycl::half*,
+    const int8_t*, const sycl::half*, float*, int, const int32_t*, const int32_t*, int, int, int, int, float, int) { ran(Q8 ? kOldQ8 : kOld16); }
+struct Dev { size_t total_vram_bytes = 0; size_t vram_limit() const { return 1000; } };
+struct Kv { sycl::half k16[1], v16[1], ks[1], vs[1]; int8_t k8[1], v8[1];
+    sycl::half *k_f16 = k16, *v_f16 = v16, *k_sc = ks, *v_sc = vs; int8_t *k_q8 = k8, *v_q8 = v8; };
+struct Rank { wide_splitk_gqa::WideSplitKWorkspace wide_splitk_ws; int wide_splitk_lossless_state = 0;
+    struct Ly { int n_heads = 16, n_kv_heads = 8, head_dim = 256; }; std::vector<Ly> layers{Ly{}};
+    float q_[1], a_[1]; int32_t s_[1], p_[1];
+    float *d_q = q_, *d_attn = a_; int32_t *d_slots = s_, *d_pos = p_; };
+
+struct Gemma {
+__GEMMA_FLAGS__
+    std::vector<Dev> devs{1};
+    QualityMode quality_mode = QualityMode::Lossless;
+    bool q8_kv = false, serial_moe_rows_ = false;
+    int32_t* d_wide_mtp_p = nullptr;
+    int slot_ctx = 4096;
+    size_t vmm_physical_bytes() const { return 300; }
+    void attention(Rank& rk, int r, const Kv& kv_src, bool swa_ring, int M, const int32_t* pos_arr) {
+        sycl::queue q;
+        struct { int n_kv_heads = 8, head_dim = 256; } lw;
+        const int n_heads = 16, swa_win = 1024;
+        if (serial_moe_rows_ && d_wide_mtp_p) {
+            ran(kWm);
+        } else
+__GEMMA_BLOCK__
+        if (swa_ring) { ran(kRing);
+__GEMMA_OLD__
+    }
+};
+struct Dense {
+__DENSE_FLAGS__
+    std::vector<Dev> devs{1};
+    QualityMode quality_mode_ = QualityMode::Lossless;
+    bool q8_kv = false;
+    int slot_ctx = 4096;
+    void attention(Rank& rk, int r, const Kv& lw, int M, const int32_t* pos_arr) {
+        sycl::queue q;
+        struct { int head_dim = 128; } cfg;
+        const int h_local = 32, kv_local = 8;
+        const float attn_scale = 0.125f;
+        if (!q8_kv) {
+__DENSE_F16__
+        } else {
+__DENSE_Q8__
+        }
+    }
+};
+}
+int main() {
+    using namespace b70;
+    const bool on = std::getenv("WANT_ON"), lossless_on = std::getenv("WANT_LOSSLESS");
+    const int32_t pos[2] = {700, 90};
+    int32_t p1[1] = {};
+    for (bool q8 : {false, true}) for (auto mode : {QualityMode::Lossless, QualityMode::Balanced, QualityMode::Speed}) for (bool take : {true, false}) {
+        accept = take;
+        const bool ll = mode == QualityMode::Lossless;
+        const Kernel fresh = !on || (ll && (q8 || !lossless_on)) ? kNone : ll ? kLossless : q8 ? kFastQ8 : kFast16;
+        const Kernel old = q8 ? kOldQ8 : kOld16;
+        for (bool ring : {false, true}) for (bool wm : {false, true}) {
+            Gemma g; Rank rk; Kv kv; seen = {};
+            g.q8_kv = q8; g.quality_mode = mode; g.serial_moe_rows_ = wm; g.d_wide_mtp_p = p1;
+            g.attention(rk, 0, kv, ring, 2, pos);
+            const Kernel want = wm || ring ? kNone : fresh;
+            CHECK(seen.launches == 1 && seen.tried == want);
+            CHECK(seen.ran == (wm ? kWm : ring ? kRing : want != kNone && take ? want : old));
+            if (want == kNone) continue;
+            CHECK(seen.Q == rk.d_q && seen.out == rk.d_attn && seen.M == 2 && seen.pos == pos && seen.rows == 4096);
+            CHECK(seen.h == 16 && seen.kv == 8 && seen.hd == 256 && seen.scale == 1.0f && seen.swa == 1024);
+            CHECK(seen.tracked == &g.devs[0].total_vram_bytes && seen.lim == 700);   // limit less the VMM pool's pages
+        }
+        Dense d; Rank rk; Kv kv; seen = {};
+        d.q8_kv = q8; d.quality_mode_ = mode;
+        d.attention(rk, 0, kv, 2, pos);
+        CHECK(seen.launches == 1 && seen.tried == fresh && seen.ran == (fresh != kNone && take ? fresh : old));
+        if (fresh == kNone) continue;
+        CHECK(seen.Q == rk.d_q && seen.out == rk.d_attn && seen.M == 2 && seen.pos == pos && seen.rows == 4096);
+        CHECK(seen.h == 32 && seen.kv == 8 && seen.hd == 128 && seen.scale == 0.125f && seen.swa == 0);
+        CHECK(seen.tracked == &d.devs[0].total_vram_bytes && seen.lim == 1000);
+    }
+    std::puts("SPLITK_DISPATCH_PASS");
+}
+"""
+
+LAYER_SLICE_CPP = r"""
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "CHECK FAILED line %d: %s\n", __LINE__, #c); std::exit(1); } } while (0)
+static bool g_verify = false, g_free_fails = false;
+namespace sycl { void free(void* p, int) { if (g_free_fails) throw std::runtime_error("free"); std::free(p); } }
+namespace b70 {
+inline bool verify_mode_on() { return g_verify; }
+__FITS__
+struct Queue { bool in_order = true, fails = false; int copies = 0; bool is_in_order() const { return in_order; }
+    void wait() {}
+    void wait_and_throw() { if (fails) throw std::runtime_error("queue"); }
+    void memcpy(void* d, const void* s, size_t n) { ++copies; std::memcpy(d, s, n); } };
+struct Dev { Queue q; int ctx = 0; size_t total_vram_bytes = 1000, lim = size_t(1) << 30; std::vector<void*> allocs; bool oom = false;
+    size_t vram_limit() const { return lim; }
+    template <class T> T* alloc_dev(size_t n) { if (oom) throw std::runtime_error("oom"); void* p = std::malloc(n * sizeof(T)); allocs.push_back(p);
+        total_vram_bytes += n * sizeof(T); return static_cast<T*>(p); }
+    ~Dev() { for (void* p : allocs) std::free(p); } };
+constexpr int TP_MAX_RANKS = 2;
+namespace gemma4_vision {
+size_t seen_vram = 0, seen_allocs = 0;
+struct Encoder {   // needs `floats` of card memory, as the real one does for its weights
+    static inline size_t floats = 64;
+    Encoder() = default;
+    Encoder(const std::string& path, Dev& d, int) {
+        seen_vram = d.total_vram_bytes; seen_allocs = d.allocs.size();
+        if (!vram_alloc_fits(d.lim, d.total_vram_bytes, floats * sizeof(float))) throw std::runtime_error("no room");
+        d.template alloc_dev<float>(floats);
+        if (path == "bad") throw std::runtime_error("bad mmproj");
+    }
+    int max_picture_rows() const { return 8; }
+};
+}
+struct Graph {
+    static constexpr int MAX_PREFILL_CHUNK = 256, picture_id0 = 1 << 20;
+    struct { int n_embd = 2816, n_layers = 30, head_dim_swa = 256, swa_window = 1024, vocab_size = 1000; } cfg;
+    std::vector<Dev> devs{1};
+    Dev& dev = devs[0];
+    int tp = 1, wide_slots = 1, slot_ctx = 4096; bool has_ple = false; size_t vmm = 0;
+    struct { bool active = false; } swa_ring_;
+    std::unique_ptr<gemma4_vision::Encoder> vision_;
+    size_t picture_host_cap_ = 0;
+    std::array<float*, TP_MAX_RANKS> picture_hidden_{};
+    size_t vmm_physical_bytes() const { return vmm; }
+    bool all_queues_in_order() const { return dev.q.is_in_order(); }
+__ATTACH__
+__MEMBERS__
+__METHODS__
+    // The trunk's slicing code around toy layers: where the boundaries fall, and that the stash gives d_x back bit for bit.
+    // It says nothing about the real layers' scratch buffers; only a GPU run of N = 2 against N = 0 covers those.
+    template <bool Image = false>
+    std::vector<int> trunk(std::vector<float>& x, int M, int layer_limit, bool wide, bool want_throw = false) {
+        struct { float* d_x; } rk{x.data()};
+        auto& q = dev.q;
+        const bool tp1 = tp == 1;
+        const size_t tile_elems = static_cast<size_t>(M) * cfg.n_embd;
+        bool attn_norm_ready = false;
+        std::vector<int> ends;
+        auto phase = [&](const char* label) { CHECK(std::string(label) == "layer_slice"); };
+__PREDICATE__
+        for (int l = 0; l < layer_limit; ++l) {
+            std::vector<float> scratch(x);
+            for (size_t i = 0; i < tile_elems; ++i) x[i] = x[i] * 1.0009765f + scratch[(i + 7) % tile_elems] * 0.3f + float(l);
+            if (slice_ends(l)) { ends.push_back(l); attn_norm_ready = want_throw; }
+__BOUNDARY__
+        }
+        return ends;
+    }
+};
+}
+int main() {
+    using b70::Graph;
+    auto env = [](const char* v) { v ? setenv("B70_PREFILL_LAYER_SLICE", v, 1) : unsetenv("B70_PREFILL_LAYER_SLICE"); };
+    for (const char* bad : {"-1", "abc", "2x", "2 ", "2.5", "99999999999999999999", "2147483648", "0x2",
+                            " 2", "\t2", "+2", "+", " ", "-0"}) { env(bad); CHECK(Graph{}.prefill_layer_slice_ == 0); }
+    for (const char* off : {(const char*)nullptr, "", "0"}) {
+        env(off); Graph g; g.init_prefill_layer_slice();
+        CHECK(g.prefill_layer_slice_ == 0 && !g.d_slice_x_ && g.dev.allocs.empty() && g.dev.total_vram_bytes == 1000);
+    }
+    env("2147483647"); CHECK(Graph{}.prefill_layer_slice_ == 2147483647);
+    env("007"); CHECK(Graph{}.prefill_layer_slice_ == 7);
+    CHECK(Graph::slice_stash_bytes(2816) == size_t(2816) * 1024 && Graph::slice_stash_bytes(12288) == size_t(12) << 20);
+    CHECK(!Graph::slice_stash_bytes(12289) && !Graph::slice_stash_bytes(2147483647) && !Graph::slice_stash_bytes(0) && !Graph::slice_stash_bytes(-1));
+    env("2");
+    const size_t stash = Graph::slice_stash_bytes(2816);
+    auto stays_off = [](auto&& change) { Graph g; change(g); g.init_prefill_layer_slice();
+        CHECK(!g.d_slice_x_ && g.dev.allocs.empty() && g.dev.total_vram_bytes == 1000); };
+    stays_off([](Graph& g) { g.tp = 2; });
+    stays_off([](Graph& g) { g.has_ple = true; });
+    stays_off([](Graph& g) { g.vision_ = std::make_unique<b70::gemma4_vision::Encoder>(); });
+    stays_off([](Graph& g) { g.dev.q.in_order = false; });
+    stays_off([](Graph& g) { g.cfg.n_layers = 2; });
+    stays_off([](Graph& g) { g.cfg.n_embd = 12289; });
+    stays_off([](Graph& g) { g.dev.oom = true; });
+    stays_off([&](Graph& g) { g.dev.lim = 1000 + stash - 1; });
+    stays_off([&](Graph& g) { g.dev.lim = 1000 + stash; g.vmm = 1; });        // the VMM pool's pages count
+    stays_off([&](Graph& g) { g.dev.lim = 10; g.vmm = 20; });
+    {
+        Graph g; g.dev.lim = 1000 + stash + 5; g.vmm = 5; g.init_prefill_layer_slice();
+        CHECK(g.d_slice_x_ && g.dev.total_vram_bytes == 1000 + stash && g.dev.allocs.size() == 1);
+        (void)g.dev.alloc_dev<float>(1);
+        g.release_prefill_layer_slice("test"); g.release_prefill_layer_slice("test");
+        CHECK(!g.d_slice_x_ && g.dev.total_vram_bytes == 1004 && g.dev.allocs.size() == 1);
+    }
+    {
+        Graph g; g.init_prefill_layer_slice(); g_free_fails = true; g.release_prefill_layer_slice("test"); g_free_fails = false;
+        CHECK(!g.d_slice_x_ && g.dev.allocs.size() == 1 && g.dev.total_vram_bytes == 1000 + stash);   // still owned by dev
+    }
+    // attach_vision() gives the stash back before the encoder allocates and before its rollback snapshot.
+    for (const char* path : {"good", "bad"}) {
+        const size_t rows_bytes = size_t(8) * 2816 * sizeof(float), enc = b70::gemma4_vision::Encoder::floats * sizeof(float);
+        Graph g; (void)g.dev.alloc_dev<float>(1); g.init_prefill_layer_slice(); (void)g.dev.alloc_dev<float>(1);
+        g.dev.lim = 1008 + stash;   // the encoder and its rows only fit in the stash's room
+        CHECK(g.d_slice_x_ && g.dev.total_vram_bytes == 1008 + stash && enc + rows_bytes <= stash);
+        bool threw = false;
+        try { g.attach_vision(path); } catch (const std::runtime_error&) { threw = true; }
+        const bool good = std::string(path) == "good";
+        CHECK(b70::gemma4_vision::seen_vram == 1008 && b70::gemma4_vision::seen_allocs == 2);
+        CHECK(!g.d_slice_x_ && threw == !good && bool(g.vision_) == good);
+        CHECK(g.dev.total_vram_bytes == 1008 + (good ? enc + rows_bytes : 0) && g.dev.allocs.size() == (good ? 4u : 2u));
+    }
+    {
+        Graph g; g.init_prefill_layer_slice(); g.dev.q.fails = true;   // a failed wait frees nothing
+        bool threw = false;
+        try { g.attach_vision("good"); } catch (const std::runtime_error&) { threw = true; }
+        CHECK(threw && g.d_slice_x_ && g.dev.allocs.size() == 1 && !g.vision_);
+        g.dev.q.fails = false; g.swa_ring_.active = true; threw = false;   // a refused attach keeps slicing on
+        try { g.attach_vision("good"); } catch (const std::invalid_argument&) { threw = true; }
+        CHECK(threw && g.d_slice_x_);
+    }
+    for (int limit : {30, 29, 5}) for (const char* n : {"1", "2", "4", "7", "29"}) for (int M : {2, 255, 256}) {
+        env("0"); Graph a; a.cfg.n_embd = 32; a.init_prefill_layer_slice();
+        env(n);   Graph b; b.cfg.n_embd = 32; b.init_prefill_layer_slice();
+        CHECK(!a.d_slice_x_ && b.d_slice_x_);
+        std::vector<float> xa(size_t(M) * 32), xb;
+        for (size_t i = 0; i < xa.size(); ++i) xa[i] = float(i % 97) * 0.37f - 11.0f;
+        xb = xa;
+        CHECK(a.trunk(xa, M, limit, false).empty() && a.dev.q.copies == 0);
+        std::vector<int> want;
+        for (int l = std::atoi(n) - 1; l < limit - 1; l += std::atoi(n)) want.push_back(l);
+        CHECK(b.trunk(xb, M, limit, false) == want && b.dev.q.copies == 2 * int(want.size()));
+        CHECK(std::memcmp(xa.data(), xb.data(), xa.size() * sizeof(float)) == 0);
+    }
+    {
+        env("2"); Graph g; g.cfg.n_embd = 32; g.init_prefill_layer_slice();
+        std::vector<float> x(size_t(256) * 32, 1.0f);
+        CHECK(g.trunk(x, 1, 30, false).empty() && g.trunk(x, 8, 30, true).empty() && g.trunk<true>(x, 8, 30, false).empty());
+        g_verify = true; CHECK(g.trunk(x, 5, 30, false).empty()); g_verify = false;
+        CHECK(g.dev.q.copies == 0);
+        bool threw = false;
+        try { g.trunk(x, 8, 30, false, true); } catch (const std::logic_error&) { threw = true; }
+        CHECK(threw && g.dev.q.copies == 0);
+    }
+    std::puts("LAYER_SLICE_PASS");
+}
+"""
+
+
 class WideMtpCpuContracts(unittest.TestCase):
+    def compile_and_run(self, cpp: str, env: dict[str, str]) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory(prefix="g4_flags_cpu_") as td:
+            src, exe = Path(td) / "t.cpp", Path(td) / "t"
+            src.write_text(cpp)
+            comp = subprocess.run(
+                ["g++", "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter",
+                 "-fsanitize=address,undefined", "-fno-sanitize-recover=all", str(src), "-o", str(exe)],
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            self.assertEqual(comp.returncode, 0, comp.stderr[-6000:])
+            base = {k: v for k, v in os.environ.items() if not k.startswith(("ARC_", "B70_", "WANT_"))}
+            return subprocess.run([str(exe)], env=base | env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+
+    def test_wide_splitk_flags_pick_the_kernel(self) -> None:
+        g4, dense = G4_PATH.read_text(), (MODELS / "dense_graph.hpp").read_text()
+        header = (KERNELS / "attention/xe2_wide_splitk_gqa.hpp").read_text()
+        # WM keeps its own branch ahead of the split-K block.
+        wm = g4.index("if (serial_moe_rows_ && d_wide_mtp_p) {")
+        self.assertLess(wm, g4.index("#ifdef B70_HAS_WIDE_SPLITK_GQA", wm))
+        flags = lambda text: "\n".join(re.findall(r"^    const bool wide_splitk_\w*enabled_ = env_flag\([^;]*;", text, re.M))
+        for text in (g4, dense):
+            self.assertEqual(flags(text).count("env_flag("), 2)
+            self.assertIn('env_flag("ARC_WIDE_SPLITK", true)', flags(text))
+            self.assertIn('env_flag("ARC_WIDE_SPLITK_LOSSLESS", false)', flags(text))   # opt-in
+        g4_block = g4[g4.index("#ifdef B70_HAS_WIDE_SPLITK_GQA", wm) : g4.index("if (swa_ring) {", g4.index("#ifdef B70_HAS_WIDE_SPLITK_GQA", wm))]
+        old = g4.index("} else if (!q8_kv) {", g4.index("if (swa_ring) {", wm))
+        g4_old = g4[old : g4.index("launch_gqa_attn_wide_impl<true>", old)]
+        g4_old += g4[old + len(g4_old) : g4.index("}", old + len(g4_old)) + 1]
+        attn = 'prof.next("attention");\n'
+        d16 = dense.index(attn, dense.index("launch_kv_write_wide_f16(")) + len(attn)
+        d8 = dense.index(attn, dense.index("launch_kv_write_wide_q8(")) + len(attn)
+        statement_end = lambda i, call: dense.index(";", dense.index(call, i)) + 1
+        env_flag = extract_method((RUNTIME / "platform.hpp").read_text(), "inline bool env_flag(", indent="")
+        cpp = SPLITK_DISPATCH_CPP
+        for key, value in {
+            "__ENV_FLAG__": env_flag.replace(" = false)", ")"),
+            "__STUBS__": "template <bool Q8_KV> inline constexpr Kernel kFast = Q8_KV ? kFastQ8 : kFast16;\n"
+                         + recording_stub(header, "try_launch_wide_splitk_gqa", "kFast<Q8_KV>")
+                         + recording_stub(header, "try_launch_wide_splitk_gqa_lossless", "kLossless"),
+            "__GEMMA_FLAGS__": flags(g4), "__GEMMA_BLOCK__": g4_block, "__GEMMA_OLD__": g4_old,
+            "__DENSE_FLAGS__": flags(dense),
+            "__DENSE_F16__": dense[d16 : statement_end(d16, "launch_gqa_attn_wide_impl<false>(")],
+            "__DENSE_Q8__": dense[d8 : statement_end(d8, "launch_gqa_attn_wide_impl<true>(")],
+        }.items():
+            cpp = cpp.replace(key, value)
+        for master in (None, "1", "0"):
+            for lossless in (None, "1", "0"):
+                env = {k: v for k, v in (("ARC_WIDE_SPLITK", master), ("ARC_WIDE_SPLITK_LOSSLESS", lossless)) if v is not None}
+                # Unset: the master switch is on and Lossless is off. ARC_WIDE_SPLITK=0 also overrides ARC_WIDE_SPLITK_LOSSLESS=1.
+                want = {"WANT_ON": "1"} if master != "0" else {}
+                if master != "0" and lossless == "1":
+                    want["WANT_LOSSLESS"] = "1"
+                with self.subTest(**env):
+                    run = self.compile_and_run(cpp, env | want)
+                    self.assertEqual((run.returncode, run.stdout.strip()), (0, "SPLITK_DISPATCH_PASS"), run.stderr[-3000:])
+
+    def test_prefill_layer_slice(self) -> None:
+        g4 = G4_PATH.read_text()
+        cpp = LAYER_SLICE_CPP
+        boundary = g4.index("                    if (slice_ends(l)) {")
+        for key, value in {
+            "__FITS__": extract_method((RUNTIME / "device.hpp").read_text(), "inline bool vram_alloc_fits(", indent=""),
+            "__MEMBERS__": between(g4, "    const int prefill_layer_slice_ =", "\n\n"),
+            "__ATTACH__": extract_method(g4, "void attach_vision(const std::string& mmproj)"),
+            "__METHODS__": between(g4, "    static int parse_prefill_layer_slice(", "    bool supports_vision() const override"),
+            "__PREDICATE__": between(g4, "            const int slice_layers =", "            auto layer_tile"),
+            "__BOUNDARY__": g4[boundary : g4.index("{", boundary)] + brace_block(g4, g4.index("{", boundary)),
+        }.items():
+            cpp = cpp.replace(key, value)
+        run = self.compile_and_run(cpp, {})
+        self.assertEqual((run.returncode, run.stdout.strip()), (0, "LAYER_SLICE_PASS"), run.stderr[-3000:])
+        self.assertEqual(run.stderr.count("WARN: invalid B70_PREFILL_LAYER_SLICE"), 14, run.stderr)
+        # The startup line names the layers per slice, and a shorter last slice.
+        self.assertIn("B70_PREFILL_LAYER_SLICE=2: text prefill in 15 slices of 2 layers (stash ", run.stderr)
+        self.assertIn("B70_PREFILL_LAYER_SLICE=7: text prefill in 5 slices of 7 layers, the last one of 2 (stash ", run.stderr)
+        # Wiring the harness does not run: one call each, and the fused PLE tail stops at a slice boundary.
+        self.assertEqual(g4.count("        init_prefill_layer_slice();\n"), 1)
+        self.assertEqual(g4.count('release_prefill_layer_slice("an image encoder is being attached");'), 1)
+        self.assertIn("!rk.layers[l + 1].attn_skip && !slice_ends(l);", g4)
+
     def test_source_contracts(self) -> None:
         g4, mtp = G4_PATH.read_text(), MTP_PATH.read_text()
         cpp = compose_cpp()

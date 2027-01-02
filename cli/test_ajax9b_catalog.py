@@ -5,6 +5,7 @@ import contextlib
 import io
 import os
 import re
+import shlex
 import tempfile
 import unittest
 import urllib.error
@@ -327,6 +328,77 @@ class TestLoraDiscoveryAndAutoAttach(unittest.TestCase):
             st2 = ctrl.load_model({"model": "ajax-9b", "use_lora": False})
             self.assertEqual(captured["plan"].lora, [])
             self.assertNotIn("lora", st2["slots"][0])
+
+    def _mtp_capable_context(self):
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(planner, "_universal_bundle", return_value=self.root))
+        stack.enter_context(mock.patch.object(planner, "embedded_mtp_layers", return_value=1))
+        stack.enter_context(mock.patch.object(planner, "supports_embedded_mtp", return_value=True))
+        return stack
+
+    def _run_plan_cli(self, extra_args):
+        # Capture the underlying argv list directly from build_launch_plan (main.py
+        # formats it with subprocess.list2cmdline on Windows and shlex.join elsewhere):
+        # never round-trip argv through POSIX shlex.split or mock global list2cmdline.
+        parser = main.build_parser()
+        args = parser.parse_args(["plan", "ajax-9b", "--cards", "0", *extra_args])
+        captured = []
+        real_build = main.build_launch_plan
+
+        def capture_build(*b_args, **b_kwargs):
+            plan = real_build(*b_args, **b_kwargs)
+            captured.append(list(plan.command))
+            return plan
+
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                mock.patch.object(main, "build_launch_plan", side_effect=capture_build):
+            rc = main.cmd_plan(args)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured), 1)
+        return captured[0]
+
+    def test_auto_mtp_suppressed_when_lora_attached(self):
+        repo_dir = self.models / "pewdsiepie--Ajax-9B-GGUF"
+        repo_dir.mkdir()
+        _make_synthetic_gguf(repo_dir / "ajax-base-Q4_K_M.gguf", "qwen35", "Ajax-9B")
+        adapter = _make_synthetic_gguf(repo_dir / "ajax-adapter-f32.gguf", "qwen35", "Ajax-LoRA")
+        entry = catalog.resolve_model("ajax-9b")
+
+        with self._mtp_capable_context(), mock.patch.object(main, "resolve_model", return_value=entry):
+            # (a) Auto-attached LoRA: b70 plan ajax-9b must NOT auto-enable embedded MTP.
+            cmd = self._run_plan_cli([])
+            self.assertIn("--lora", cmd)
+            self.assertEqual(cmd[cmd.index("--lora") + 1], f"{adapter.resolve()}:1.0")
+            self.assertNotIn("--mtp", cmd)
+
+            plan_auto = planner.build_launch_plan(entry, planner.LaunchOptions(cards=[0]), free_cards=[0])
+            self.assertTrue(plan_auto.lora)
+            self.assertNotIn("--mtp", plan_auto.command)
+
+            # Explicit --lora also suppresses auto-MTP.
+            custom = _make_synthetic_gguf(self.models / "explicit-lora.gguf", "qwen35", "ExplicitLoRA")
+            cmd_explicit_lora = self._run_plan_cli(["--lora", f"{custom}:0.5"])
+            self.assertIn("--lora", cmd_explicit_lora)
+            self.assertNotIn("--mtp", cmd_explicit_lora)
+
+            # (b) --no-lora leaves the plain embedded-MTP auto-enable path intact.
+            cmd_no_lora = self._run_plan_cli(["--no-lora"])
+            self.assertNotIn("--lora", cmd_no_lora)
+            self.assertIn("--mtp", cmd_no_lora)
+            self.assertEqual(cmd_no_lora[cmd_no_lora.index("--mtp") + 1], "2")
+
+            # (c) Explicit --mtp 2 with LoRA still passes --mtp 2 (auto guard must not clobber user choice).
+            cmd_user_mtp = self._run_plan_cli(["--mtp", "2"])
+            self.assertIn("--lora", cmd_user_mtp)
+            self.assertIn("--mtp", cmd_user_mtp)
+            self.assertEqual(cmd_user_mtp[cmd_user_mtp.index("--mtp") + 1], "2")
+
+            plan_user_mtp = planner.build_launch_plan(
+                entry, planner.LaunchOptions(cards=[0], mtp=2), free_cards=[0],
+            )
+            self.assertTrue(plan_user_mtp.lora)
+            self.assertEqual(plan_user_mtp.command[plan_user_mtp.command.index("--mtp") + 1], "2")
 
 
 class TestWin11PortableUxFixes(unittest.TestCase):

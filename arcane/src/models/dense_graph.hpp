@@ -422,6 +422,8 @@ public:
     bool in_prefill_ = false;
 #ifdef B70_HAS_WIDE_SPLITK_GQA
     const bool wide_splitk_enabled_ = env_flag("ARC_WIDE_SPLITK", true);   // 0: launch_gqa_attn_wide_impl for every wide batch
+    // 1: also for Lossless (FP16 K/V only). Opt-in until the full-model exactness gate passes.
+    const bool wide_splitk_lossless_enabled_ = env_flag("ARC_WIDE_SPLITK_LOSSLESS", false);
 #endif
 
     std::vector<DeviceContext> devs;
@@ -1968,13 +1970,21 @@ private:
                         launch_kv_write_wide_f16(q, rk.d_k, rk.d_v, lw.k_f16, lw.v_f16, M, rk.d_slots, rk.d_pos, slot_ctx, kv_local, cfg.head_dim);
                         prof.next("attention");
 #ifdef B70_HAS_WIDE_SPLITK_GQA
-                        if (wide_splitk_enabled_ && quality_mode_ != QualityMode::Lossless)
+                        bool wide_splitk_done = false;
+                        if (wide_splitk_enabled_ && quality_mode_ != QualityMode::Lossless) {
                             rk.wide_splitk_ws.bind_vram_tracker(&devs[r].total_vram_bytes, devs[r].vram_limit());
-                        if (!wide_splitk_enabled_ || quality_mode_ == QualityMode::Lossless ||
-                            !b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<false>(
+                            wide_splitk_done = b70::wide_splitk_gqa::try_launch_wide_splitk_gqa<false>(
                                 q, rk.wide_splitk_ws, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr, rk.d_attn, M,
                                 rk.d_slots, rk.d_pos, pos_arr, /*ring=*/false, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0,
-                                ::b70::prof_emit))
+                                ::b70::prof_emit);
+                        } else if (wide_splitk_enabled_ && wide_splitk_lossless_enabled_ && quality_mode_ == QualityMode::Lossless) {
+                            // Strict FP32 Q and IEEE exp; each row's split boundaries depend only on its own length.
+                            rk.wide_splitk_ws.bind_vram_tracker(&devs[r].total_vram_bytes, devs[r].vram_limit());
+                            wide_splitk_done = b70::wide_splitk_gqa::try_launch_wide_splitk_gqa_lossless(
+                                q, rk.wide_splitk_ws, rk.d_q, lw.k_f16, lw.v_f16, rk.d_attn, M, rk.d_slots, rk.d_pos, pos_arr, slot_ctx,
+                                h_local, kv_local, cfg.head_dim, attn_scale, 0, ::b70::prof_emit);
+                        }
+                        if (!wide_splitk_done)
 #endif
                         launch_gqa_attn_wide_impl<false>(q, rk.d_q, lw.k_f16, lw.v_f16, nullptr, nullptr, nullptr, nullptr,
                                                          rk.d_attn, M, rk.d_slots, rk.d_pos, slot_ctx, h_local, kv_local, cfg.head_dim, attn_scale, 0);
