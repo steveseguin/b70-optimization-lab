@@ -147,10 +147,17 @@ The [prebuilt <!-- ARCANE_LIVE_DATA:START version -->v2.11<!-- ARCANE_LIVE_DATA:
 curl -fsSL https://raw.githubusercontent.com/steveseguin/b70-optimization-lab/main/scripts/install-b70.sh | bash
 export PATH="$HOME/.local/bin:$PATH"
 b70 doctor
+b70 list
 b70 pull ajax-9b && b70 run ajax-9b
 ```
 
-Leave out `--prompt` for interactive chat (`/exit` to quit). For a tiny starter model instead, try `b70 pull qwen3.5-4b --vision` or `lfm3-1.7b`.
+Or try the tiny `qwen3.5-4b` vision starter (the exact steps printed by `install-b70.sh` — leave out `--prompt` for interactive chat, `/exit` to quit):
+
+```bash
+b70 pull qwen3.5-4b --vision
+b70 info qwen3.5-4b --ctx 8k
+b70 run qwen3.5-4b --ctx 8k --prompt "Explain a solar eclipse in one sentence."
+```
 
 To open the **Oversight & Management Console** and expose OpenAI, Ollama, and Anthropic APIs on one port:
 
