@@ -664,7 +664,7 @@ async function speak() {
 ## From this checkout
 
 Work from the repository root in Bash. The **nine translation units**
-([`scripts/build.sh`](scripts/build.sh); note `ARCHITECTURE.md` still lists 8 pending sync)
+([list](ARCHITECTURE.md#dispatch-and-translation-units))
 link into **one engine**. Eight model files cover Qwen4, Inkling, Qwen3.5, Glimmer,
 LFM, MLA, NemoChonk (`nemochonk_tu.cpp`), and `other_models_tu.cpp` (Gemma and DenseGraph).
 [`tools/b70_engine.cpp`](tools/b70_engine.cpp) owns the host CLI and worker loop.

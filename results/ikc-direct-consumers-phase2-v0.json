@@ -20,7 +20,7 @@
       "nemochonk"
     ],
     "kernel_header_root": "arcane/include/kernels",
-    "kernel_headers_scanned": 69,
+    "kernel_headers_scanned": 70,
     "registry_headers_included": true,
     "registry_header_count": 2,
     "registry_note": "All .hpp files under the kernel include root are scanned, including registry/ layout headers. Per-row is_registry_layout_header flags and summary.non_registry_* fields separate them.",
@@ -31,14 +31,14 @@
       "muse_glimmer": 27,
       "deepseek41": 32,
       "inkling2": 11,
-      "gemma4": 10,
-      "qwen35": 7,
-      "lfm3": 12,
+      "gemma4": 11,
+      "qwen35": 8,
+      "lfm3": 14,
       "dense": 2,
       "mla_moe": 2,
       "ltx25": 15,
       "minimax_h3": 12,
-      "nemochonk": 4
+      "nemochonk": 6
     },
     "symbol_rule": "Symbols declared at top-level / namespace scope in the header only (functions, structs/classes, enums, typedefs/usings; function-body local variables and block-scope declarations are never extracted; namespace names are not counted as symbol uses). Unqualified tokens are matched per source file only when that file's include closure reaches the header and length >= 5 minus generic blocklist applies. Namespace-qualified references (ns::sym / ::ns::sym after return or other keywords / alias::sym, resolved via namespace aliases and nested namespaces) match declared symbols of the target header namespace including short names like launch and plan_for. Comments, string literals, raw strings, char literals (with C++14 numeric digit separators like 0xAB'CD lexed inside numeric tokens) and member-access selectors are excluded.",
     "reachability_rule": "A family is in direct_symbol_families for header H only when H is in that family's transitive_include_families, and per-file symbol matches require H in that file's own include closure.",
@@ -46,14 +46,14 @@
     "has_g0_manifest_rule": "True when any discovered *_g0_manifest.json names this header in header/headers or references a layout_id whose registry header equals this header; g0_manifests lists their repository-relative paths."
   },
   "summary": {
-    "total_headers": 69,
-    "non_registry_headers": 67,
-    "g3_eligible_headers": 19,
-    "non_registry_g3_eligible_headers": 18,
+    "total_headers": 70,
+    "non_registry_headers": 68,
+    "g3_eligible_headers": 20,
+    "non_registry_g3_eligible_headers": 19,
     "headers_with_g0_manifest": 17,
     "non_registry_headers_with_g0_manifest": 15,
     "g3_eligible_and_g0_headers": 11,
-    "g3_eligible_without_g0_headers": 8
+    "g3_eligible_without_g0_headers": 9
   },
   "headers": [
     {
@@ -371,7 +371,7 @@
       "direct_symbol_count": 5,
       "matched_symbol_count_by_family": {
         "muse_glimmer": 3,
-        "gemma4": 2,
+        "gemma4": 4,
         "qwen35": 3,
         "lfm3": 6,
         "dense": 3
@@ -435,6 +435,34 @@
       ]
     },
     {
+      "header_id": "2a2e4b5743cbb4ec",
+      "header": "arcane/include/kernels/attention/xe2_wide_splitk_gqa.hpp",
+      "header_path_sha256": "2a2e4b5743cbb4ec7ecca94ee220922279c6a00365c55e31aff6cb33f44091aa",
+      "is_registry_layout_header": false,
+      "direct_include_families": [
+        "gemma4",
+        "dense"
+      ],
+      "direct_include_count": 2,
+      "transitive_include_families": [
+        "gemma4",
+        "dense"
+      ],
+      "transitive_count": 2,
+      "direct_symbol_families": [
+        "gemma4",
+        "dense"
+      ],
+      "direct_symbol_count": 2,
+      "matched_symbol_count_by_family": {
+        "gemma4": 2,
+        "dense": 2
+      },
+      "g3_eligible": true,
+      "has_g0_manifest": false,
+      "g0_manifests": []
+    },
+    {
       "header_id": "71b9dd741ed93a8d",
       "header": "arcane/include/kernels/dpas/xe2_dense_kquant_iq4xs_dpas_m8.hpp",
       "header_path_sha256": "71b9dd741ed93a8d10b4d069dd5978c43973db301faa1f3263131fa11815a381",
@@ -467,7 +495,7 @@
         "qwen4": 4,
         "muse_glimmer": 2,
         "deepseek41": 8,
-        "qwen35": 6,
+        "qwen35": 7,
         "mla_moe": 4
       },
       "g3_eligible": true,
@@ -569,7 +597,7 @@
         "muse_glimmer": 5,
         "deepseek41": 5,
         "gemma4": 4,
-        "qwen35": 3,
+        "qwen35": 5,
         "lfm3": 2
       },
       "g3_eligible": true,
@@ -1504,9 +1532,10 @@
       "is_registry_layout_header": false,
       "direct_include_families": [
         "qwen4",
-        "inkling2"
+        "inkling2",
+        "nemochonk"
       ],
-      "direct_include_count": 2,
+      "direct_include_count": 3,
       "transitive_include_families": [
         "qwen4",
         "muse_glimmer",
@@ -1792,7 +1821,7 @@
       "direct_symbol_count": 2,
       "matched_symbol_count_by_family": {
         "qwen4": 5,
-        "qwen35": 3
+        "qwen35": 5
       },
       "g3_eligible": true,
       "has_g0_manifest": true,

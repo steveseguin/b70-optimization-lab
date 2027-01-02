@@ -12,7 +12,7 @@ Pure host Python + g++ -std=c++20 -O2 -Wall -Wextra -Werror ASan+UBSan (no GPU, 
      - MXFP4 4-block (68 B = 17 uint32_t dwords) byte-packing and E8M0 scale / lane byte extraction
        against scalar blkg[0], blkg[1+lane] reference for K=5120 (160 blocks) and FF=2304 (72 blocks).
 2. Track A markers (strict under --require-track-a or W30F_REQUIRE_TRACK_A=1; non-blocking note otherwise):
-   - B70_DSV41_DSPARK_FAST_MXFP4 in xe2_dsv41_mxfp4.hpp.
+   - B70_DSV41_DSPARK_FAST_MXFP4 in dsv41_plan_config.hpp, used by xe2_dsv41_mxfp4.hpp through the plan.
    - xe2_dsv41_lossless_q8_0.hpp: M=5 support in q8_w22k_multi_cfg and fc/wkv shapes 15360 / 512 in supported_shape.
    - Direct ring read in attend_dspark_block or try_launch_q8p_wqb_rope in deepseek41_dspark_core.hpp /
      deepseek41_dspark.hpp (or clean fallback comment if dropped on benchmark).
@@ -39,6 +39,7 @@ GRAPH_HEADER = MODELS / "deepseek41_graph.hpp"
 DSPARK_CORE = MODELS / "deepseek41_dspark_core.hpp"
 DSPARK_HEADER = MODELS / "deepseek41_dspark.hpp"
 MXFP4_HEADER = KERNEL_QUANT / "xe2_dsv41_mxfp4.hpp"
+PLAN_CONFIG_HEADER = ROOT / "arcane" / "include" / "runtime" / "dsv41_plan_config.hpp"
 Q8_0_HEADER = KERNEL_MOE / "xe2_dsv41_lossless_q8_0.hpp"
 GRAPH_REPO_PATH = "arcane/src/models/deepseek41_graph.hpp"
 BASE_COMMIT = "111a906aa2"
@@ -456,6 +457,7 @@ class DeepSeek41W30FCpuTests(unittest.TestCase):
         strict = ("--require-track-a" in sys.argv
                   or os.environ.get("W30F_REQUIRE_TRACK_A") == "1")
         mxfp4 = MXFP4_HEADER.read_text()
+        plan_config = PLAN_CONFIG_HEADER.read_text()
         q8 = Q8_0_HEADER.read_text()
         core = DSPARK_CORE.read_text()
         dspark = DSPARK_HEADER.read_text()
@@ -477,8 +479,10 @@ class DeepSeek41W30FCpuTests(unittest.TestCase):
         ring_ok, ring_detail = has_direct_ring_or_rope_or_fallback(core, dspark)
 
         checks = [
-            ("B70_DSV41_DSPARK_FAST_MXFP4 in xe2_dsv41_mxfp4.hpp",
-             "B70_DSV41_DSPARK_FAST_MXFP4" in mxfp4),
+            ("B70_DSV41_DSPARK_FAST_MXFP4 in dsv41_plan_config.hpp and used by xe2_dsv41_mxfp4.hpp",
+             'not_exact_zero("B70_DSV41_DSPARK_FAST_MXFP4")' in plan_config
+             and "p.dspark_fast_mxfp4 = dsv41_dspark_fast_mxfp4();" in plan_config
+             and "plan.dspark_fast_mxfp4" in mxfp4),
             ("M=5 support in q8_w22k_multi_cfg (xe2_dsv41_lossless_q8_0.hpp)",
              m5_cfg_ok),
             (checks_shapes_name, ss_shapes_ok),

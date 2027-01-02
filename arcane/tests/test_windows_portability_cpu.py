@@ -493,11 +493,13 @@ class PackagingTests(unittest.TestCase):
         script = (ARCANE / "scripts/make-release.sh").read_text(encoding="utf-8")
         staging, verify = script.split('UNP="$VDIR/$PKG"')
         self.assertIn('mkdir -p "$STAGE/serve/examples"', staging)
-        for name in ("audio_helper_server.py", "tts_helper_server.py", "examples/tts_browser_demo.html"):
+        # The demo page is staged by the loop over the example files.
+        self.assertRegex(staging, r"for ex in [^;\n]*\btts_browser_demo\.html\b[^;\n]*; do")
+        for name in ("audio_helper_server.py", "tts_helper_server.py", "examples/$ex"):
             rel = "serve/" + name
             self.assertIn(f'if [[ -f "$ENG_ROOT/{rel}" ]]; then', staging)
             self.assertIn(f'cp -p "$ENG_ROOT/{rel}" "$STAGE/{rel}"', staging)
-            mode = "0644" if name.endswith(".html") else "0755"
+            mode = "0644" if name.startswith("examples/") else "0755"
             self.assertIn(f'chmod {mode} "$STAGE/{rel}"', staging)
         for name in ("universal_server.py", "audio_helper_server.py", "tts_helper_server.py"):
             self.assertIn(f'python3 -m py_compile "$UNP/serve/{name}"', verify)
@@ -580,6 +582,9 @@ HANDLE CreateFileA(const char*,int,int,void*,int,DWORD flags,void*) {
 }
 bool GetFileSizeEx(HANDLE, LARGE_INTEGER* sz) { sz->QuadPart = 1LL << 40; return true; }
 HANDLE CreateFileMappingA(HANDLE,void*,int,int,int,void*) { return &mapping; }
+// platform.hpp uses these two; the file reader under test does not.
+inline int _putenv_s(const char* name, const char* value) { return setenv(name, value, 1); }
+inline DWORD GetModuleFileNameA(void*, char*, DWORD) { return 0; }
 void* MapViewOfFile(HANDLE,int,int,int,int) { return &mapping; }
 void UnmapViewOfFile(const void*) {}
 HANDLE CreateEventW(void*,int manual,int initial,void*) {

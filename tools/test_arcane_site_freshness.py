@@ -81,6 +81,11 @@ class RepositoryTests(unittest.TestCase):
         host = (ROOT / "arcane/tools/b70_engine.cpp").read_text()
         keys = set(re.findall(r'cfg\.arch == "([^"]+)"', engine))
         keys.update(re.findall(r'\barch == "(inkling2\w*)"', host))
+        # engine.hpp sends the rest of the Qwen3.5 family through these helpers in gguf.hpp.
+        loader = (ROOT / "arcane/include/loaders/gguf.hpp").read_text()
+        family = re.search(r"is_qwen35_family_arch\([^)]*\) noexcept \{(.*?)\}", loader, re.S)
+        self.assertTrue("is_qwen35_family_arch(cfg.arch)" in engine)
+        keys.update(re.findall(r'\barch == "([^"]+)"', family.group(1)))
         self.assertIn("muse-glimmer", keys)
         self.assertEqual(set(self.manifest["architectures"]["gguf"]), keys)
 

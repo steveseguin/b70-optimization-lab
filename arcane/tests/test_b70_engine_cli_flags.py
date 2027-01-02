@@ -372,7 +372,7 @@ class EngineCliTest(unittest.TestCase):
             "--speed-topk": "6", "--speed-delta": "0.5", "--decode-wire": "f32", "--p2p": "off",
             "--mtp": "2", "--lookup": "1", "--mtp-adaptive": None, "--mtp-tau": "0.9",
             "--mtp-tau-cum": "0.8", "--slots": "2", "--dflash": "draft", "--spec": "3",
-            "--draft": "d.gguf", "--vision": "v.gguf", "--lora": "l.gguf:0.5",
+            "--draft": "d.gguf", "--vision": "v.gguf", "--lora": "l.gguf:0.5", "--audio": "s.gguf", "--tts": "t.gguf", "--token2wav": "wav",
             "--prefix-cache-dir": "cache", "--prefix-cache-max-bytes": "536870912",
             "--embed-host": None, "--no-embed-host": None, "--moe-host-gb": "auto",
             "--xeh": "auto", "--prefill-borrow": None, "--no-prefill-borrow": None,

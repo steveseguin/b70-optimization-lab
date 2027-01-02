@@ -351,10 +351,14 @@ K(launch_add_inplace) K(launch_gdn_beta_g) K(launch_conv1d_silu_split) K(launch_
 K(launch_gdn_chunkwise_prefill_128)
 K(launch_gated_rmsnorm_silu) K(launch_moe_ffn) K(launch_moe_gate_up_act) K(launch_qwen35_p2p_add)
 K(launch_qwen35_p2p_add_rmsnorm) K(apply_mrope_table)
+template <class... A> bool try_launch_conv1d_silu_split_l2norm_128(A&&...) { return false; }   // take the split path
 template <bool Q8, class... A> void launch_gqa_attn_impl(sycl::queue& q, A&&...) { q.work(); }
 namespace q35_vision { K(launch_mrope) }
+namespace qwen35_mixed_gu { K(launch_gate_up) }
+K(launch_moe_down_reduce)
+struct GemvPlan { bool gguf_fast_esimd = true, verify = false; };
 namespace kernel_plan {
-inline int gemv_runtime_plan() { return 0; }
+inline GemvPlan gemv_runtime_plan() { return {}; }
 inline int kquant_down_plan() { return 0; }
 struct Ops { bool esimd_gdn = true; bool splitk_esimd = false; };
 inline bool gqa_splitk_esimd_enabled() { return true; }
@@ -463,7 +467,8 @@ struct Graph {
     size_t gdn_conv_bytes() const { return 4; }
     size_t gdn_ssm_bytes() const { return 4; }
     void invalidate_rotation(RankState&) const {}
-    static constexpr uint32_t GGML_Q6_K_P = 1014;
+    static constexpr uint32_t GGML_Q6_K_P = 1014, GGML_IQ1_S = 19;
+    static bool mixed_gate_up(const LayerShard&) noexcept { return false; }   // no layer here mixes gate and up types
     struct DensePfSplit { void clear() noexcept {} };
     struct DensePfOut { const DevWeight& w; float* y; int n; };
     bool dense_pf_team_active(int) const noexcept { return false; }
@@ -471,6 +476,7 @@ struct Graph {
     template <class... A> bool launch_ptq1_attention_336(A&&...) { return false; }
     template <class... A> bool launch_ptq1_gate_up_swiglu(A&&...) { return false; }
     template <class... A> bool launch_gdn_xmx_prefill(A&&...) { return false; }
+    template <class... A> bool launch_moe_expert_major(A&&...) const { return false; }
     bool gdn_xmx_active() const { return false; }
     template <class... A> bool can_reuse_xmx_split(A&&...) const { return false; }
     template <class... A> void launch_dense_gemm(sycl::queue& q, A&&...) { q.work(); }
@@ -633,7 +639,9 @@ def programs():
             .replace("@SPAN@", section(MTP, "struct Qwen35ProfSpan {", "struct Qwen35MtpTargetInfo {"))
             .replace("@LAYER@", section(GRAPH, "    struct LayerShard {", "    struct RankState {"))
             .replace("@GDN@", section(GRAPH, "    // Consecutive spans that split one layer half",
-                                      "    bool gdn_xmx_active()"))
+                                      "    bool gdn_xmx_active()")
+                     # Load-time warmup runs the whole graph, so it isn't part of this span test.
+                     .replace(method("    void warmup_prefill_kernels() {"), ""))
             .replace("@ROUTED@", section(GRAPH, "    void launch_routed_ffn(", "    // The 64-layer trunk on rows"))
             .replace("@TRUNK@", section(GRAPH, "        // Attention / GDN half of layer l on rank r",
                                         "    // ---- Wave-12C: official")))
@@ -708,7 +716,7 @@ class Stage2(unittest.TestCase):
         proc = self.run_program("dump", str(self.dir))
         self.assertEqual(struct.unpack("=5f", (self.dir / "logits.f32").read_bytes()), (-0.25, 0.75, 1.75, 2.75, 3.75))
         self.assertEqual(struct.unpack("=3f", (self.dir / "hidden.f32").read_bytes()), (1.5, 1.5, 1.5))
-        self.assertEqual(proc.stderr.count("need a qwen35 or qwen35moe model"), 3)
+        self.assertEqual(proc.stderr.count("need a qwen35 / qwen35moe / minicpmo5_5 / zyxt model"), 3)
         self.assertEqual(proc.stderr.count("cannot write"), 3)
         self.assertEqual(proc.stderr.count("for the last prompt row"), 2)
 
@@ -722,7 +730,7 @@ class Stage2(unittest.TestCase):
             with self.subTest(flag=flag):
                 # The stand-in engine has no graph: the run stops after the prompt, before any decode output.
                 proc = cli(*run, flag, out, code=1)
-                self.assertIn("need a qwen35 or qwen35moe model", proc.stderr)
+                self.assertIn("need a qwen35 / qwen35moe / minicpmo5_5 / zyxt model", proc.stderr)
                 self.assertNotIn("DECODE", proc.stdout)
                 for bad in ((flag,), (flag, ""), (flag, "--gen", "4")):
                     self.assertIn(f"{flag} needs a path", cli(*bad, code=2).stderr)

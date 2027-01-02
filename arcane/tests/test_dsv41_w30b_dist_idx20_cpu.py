@@ -39,6 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 MODELS = ROOT / "arcane" / "src" / "models"
 EP_HEADER = ROOT / "arcane" / "include" / "runtime" / "dsv41_ep.hpp"
+EP_TYPES_HEADER = ROOT / "arcane" / "include" / "runtime" / "dsv41_ep_types.hpp"
 GRAPH_HEADER = MODELS / "deepseek41_graph.hpp"
 ATTN_HEADER = ROOT / "arcane" / "include" / "kernels" / "attention" / "xe2_dsv41_attn.hpp"
 
@@ -67,6 +68,7 @@ def extract_marked(text: str, begin_marker: str, end_marker: str) -> str:
 def build_harness() -> str:
     graph = GRAPH_HEADER.read_text()
     ep = EP_HEADER.read_text()
+    ep_types = EP_TYPES_HEADER.read_text()
     attn = ATTN_HEADER.read_text()
 
     consts_m = re.search(r"inline constexpr int kSwa\s*=[^;]+;", graph)
@@ -84,8 +86,8 @@ def build_harness() -> str:
     key_id_src = extract_braced(attn, "inline int key_id(uint64_t k, int missing)")
 
     ep_detail = "\n".join([
-        extract_braced(ep, "inline size_t checked_mul("),
-        extract_braced(ep, "inline bool ranges_overlap_bytes("),
+        extract_braced(ep_types, "inline size_t checked_mul("),
+        extract_braced(ep_types, "inline bool ranges_overlap_bytes("),
         extract_braced(ep, "inline bool ranges_overlap("),
         extract_braced(ep, "inline size_t checked_product("),
         extract_braced(ep, "inline void require("),

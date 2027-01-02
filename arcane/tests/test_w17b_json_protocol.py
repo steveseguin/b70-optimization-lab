@@ -29,6 +29,8 @@ DRIVER = r"""
 #include <cassert>
 #include <source_location>
 
+// The serve loop can free a parked dense model, which this host-only worker never has.
+namespace b70 { void other_park_destroy(ParkedDenseHandle* handle) noexcept { assert(handle == nullptr); } }
 using namespace b70;
 namespace s = b70::sampler;
 namespace js = b70::json_schema;
@@ -362,6 +364,8 @@ struct Worker {
 };
 bool serve_host_cache_active(const Worker&) { return false; }
 const char* engine_kv_name(const Worker& w) { return w.kv_name(); }
+std::string engine_actual_kv_layout(const Worker& w) { return w.kv_name(); }
+std::string engine_actual_kv_scale(const Worker&) { return {}; }
 
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
