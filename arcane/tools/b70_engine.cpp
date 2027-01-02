@@ -656,11 +656,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     };
     // Wave-10B (K1 phase 2): prefill_slice=1 -> `WCS <slot> <pos0> <0|1> <tok,tok,...>` runs the next B70_PREFILL_LAYER_SLICE layers of that
     // WC chunk, and `WCA` drops it. W / WN / WM on other slots may come between two WCS. Gemma 4 without per-layer embeddings or an image
-    // encoder, on one card. Printed only when it is on, so other workers' line is unchanged.
+    // encoder, and Qwen4 without a drafter, on one card. Printed only when it is on, so other workers' line is unchanged.
     auto prefill_slice_ok = [&]() {
 #if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
         if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
-            return wide_ok && b70::other_supports_prefill_slice(eng.graph.get());
+            return wide_ok && (b70::other_supports_prefill_slice(eng.graph.get()) || b70::qwen4_supports_prefill_slice(eng.graph.get()));
 #endif
         return false;
     };
@@ -668,7 +668,7 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
     auto has_active_prefill_slice = [&]() {
 #if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
         if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
-            return wide_ok && b70::other_has_active_prefill_slice(eng.graph.get());
+            return wide_ok && (b70::other_has_active_prefill_slice(eng.graph.get()) || b70::qwen4_has_active_prefill_slice(eng.graph.get()));
 #endif
         return false;
     };
@@ -877,6 +877,11 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             std::fflush(stdout);
         };
         auto failed = [&](const std::exception& e) {
+            // As b70::PrefillSliceRefused: a sliced Qwen4 chunk (WCS) is under way in this slot, and nothing has changed.
+            if (dynamic_cast<const std::invalid_argument*>(&e) && std::string_view(e.what()).starts_with(b70::kQwen4ActiveSliceText)) {
+                reply("@@ERR bad_wide_args " + one_line(e.what()));
+                return;
+            }
             needs_reset = true;
             pending_tok = -1;
             live_tokens.clear();
@@ -1993,9 +1998,20 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
                 const auto t0 = std::chrono::steady_clock::now();
                 b70::PrefillSliceStepResult res;
                 bool ok = false;
-                if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)   // the only one that prefill_slice_ok() lets through
+                if constexpr (std::is_same_v<Engine, b70::UniversalEngine>) {   // the only one that prefill_slice_ok() lets through
                     ok = b70::other_prefill_slot_slice_step(eng.graph.get(), slot, pos0, toks.data(), static_cast<int>(toks.size()),
                                                             want == 1, res);
+                    if (b70::Qwen4PrefillSliceStepResult q4; !ok &&
+                        b70::qwen4_prefill_slot_slice_step(eng.graph.get(), slot, pos0, toks.data(), static_cast<int>(toks.size()),
+                                                           want == 1, q4)) {
+                        if (q4.refused) {
+                            reply("@@ERR bad_wide_args " + one_line(q4.refused_msg));   // nothing has changed
+                            continue;
+                        }
+                        ok = true;
+                        res = {q4.done, q4.next_token, q4.next_layer, q4.total_layers};
+                    }
+                }
                 if (!ok) {
                     reply("@@ERR no_prefill_slice");
                     continue;
@@ -2026,8 +2042,18 @@ static void run_serve_loop(Engine& eng, const b70::GGUFTokenizer* tok,
             }
 #if !defined(ARCANE_DYNAMIC_PACKS) && !defined(B70_XE_LPG)
             bool aborted = false;
+            bool rollback_failed = false;
             if constexpr (std::is_same_v<Engine, b70::UniversalEngine>)
-                aborted = b70::other_abort_prefill_slot_slice(eng.graph.get());
+                aborted = b70::other_abort_prefill_slot_slice(eng.graph.get()) ||
+                          b70::qwen4_abort_prefill_slot_slice_checked(eng.graph.get(), &rollback_failed);
+            if (aborted) eng.cur_pos = eng.graph->current_pos();
+            if (rollback_failed) {
+                needs_reset = true;
+                pending_tok = -1;
+                live_tokens.clear();
+                reply("@@ERR failed WCA: recurrent state rollback failed; send R");
+                continue;
+            }
             std::printf("@@WCAOK %d\n", aborted ? 1 : 0);
             std::fflush(stdout);
 #endif

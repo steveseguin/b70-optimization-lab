@@ -493,12 +493,15 @@ class PackagingTests(unittest.TestCase):
         script = (ARCANE / "scripts/make-release.sh").read_text(encoding="utf-8")
         staging, verify = script.split('UNP="$VDIR/$PKG"')
         self.assertIn('mkdir -p "$STAGE/serve/examples"', staging)
-        for name in ("audio_helper_server.py", "tts_helper_server.py", "examples/tts_browser_demo.html"):
+        for name in ("audio_helper_server.py", "tts_helper_server.py"):
             rel = "serve/" + name
             self.assertIn(f'if [[ -f "$ENG_ROOT/{rel}" ]]; then', staging)
             self.assertIn(f'cp -p "$ENG_ROOT/{rel}" "$STAGE/{rel}"', staging)
-            mode = "0644" if name.endswith(".html") else "0755"
-            self.assertIn(f'chmod {mode} "$STAGE/{rel}"', staging)
+            self.assertIn(f'chmod 0755 "$STAGE/{rel}"', staging)
+        self.assertIn('for ex in tts_browser_demo.html arcane-studio.example.json arcane-studio.phase3.example.json; do', staging)
+        self.assertIn('if [[ -f "$ENG_ROOT/serve/examples/$ex" ]]; then', staging)
+        self.assertIn('cp -p "$ENG_ROOT/serve/examples/$ex" "$STAGE/serve/examples/$ex"', staging)
+        self.assertIn('chmod 0644 "$STAGE/serve/examples/$ex"', staging)
         for name in ("universal_server.py", "audio_helper_server.py", "tts_helper_server.py"):
             self.assertIn(f'python3 -m py_compile "$UNP/serve/{name}"', verify)
 
@@ -598,6 +601,8 @@ bool ReadFile(HANDLE h, void* dst, DWORD n, DWORD*, OVERLAPPED* op) {
     for (DWORD i=0; i<op->count; ++i) static_cast<char*>(dst)[i] = char((pos+i) >> 32);
     return calls % 2 == 0;
 }
+inline int _putenv_s(const char*, const char*) { return 0; }
+inline DWORD GetModuleFileNameA(HANDLE, char*, DWORD) { return 0; }
 bool GetOverlappedResult(HANDLE, OVERLAPPED* op, DWORD* got, int wait) {
     assert(wait && events == 1);
     *got = op->count;

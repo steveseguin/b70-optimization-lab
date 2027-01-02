@@ -6,6 +6,7 @@
 #include "qwen4_graph.hpp"
 #include "tokenizer.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <stdlib.h>   // unsetenv (POSIX) / _putenv_s (Windows CRT)
@@ -23,6 +24,42 @@ WidePrefixRestoreResult qwen4_restore_wide_slot_prefix(
     ModelGraphBase* g, int slot, const int32_t* tokens, int n, int lcp_hint) {
     auto* graph = dynamic_cast<Qwen4Graph*>(g);
     return graph ? graph->restore_wide_slot_prefix(slot, tokens, n, lcp_hint) : WidePrefixRestoreResult{};
+}
+
+// K1 phase 2: layer-sliced prompt chunks behind WCS and WCA. The engine does not offer them on Xe-LPG or behind the pack ABI.
+bool qwen4_supports_prefill_slice(const ModelGraphBase* g) noexcept {
+    const auto* graph = dynamic_cast<const Qwen4Graph*>(g);
+    return graph && graph->supports_prefill_slice();
+}
+
+bool qwen4_prefill_slot_slice_step(ModelGraphBase* g, int slot, int pos0, const int32_t* tokens, int M, bool compute_logits,
+                                   Qwen4PrefillSliceStepResult& out) {
+    auto* graph = dynamic_cast<Qwen4Graph*>(g);
+    out = {};
+    try {
+        return graph && graph->prefill_slot_slice_step(slot, pos0, tokens, M, compute_logits, out);
+    } catch (const Qwen4PrefillSliceRefused& e) {
+        out = {};
+        out.refused = true;
+        std::snprintf(out.refused_msg, sizeof(out.refused_msg), "%s", e.what());
+        return true;
+    }
+}
+
+bool qwen4_abort_prefill_slot_slice(ModelGraphBase* g) noexcept {
+    auto* graph = dynamic_cast<Qwen4Graph*>(g);
+    return graph && graph->abort_prefill_slot_slice();
+}
+
+bool qwen4_abort_prefill_slot_slice_checked(ModelGraphBase* g, bool* rollback_failed) noexcept {
+    if (rollback_failed) *rollback_failed = false;
+    auto* graph = dynamic_cast<Qwen4Graph*>(g);
+    return graph && graph->abort_prefill_slot_slice(rollback_failed);
+}
+
+bool qwen4_has_active_prefill_slice(const ModelGraphBase* g) noexcept {
+    const auto* graph = dynamic_cast<const Qwen4Graph*>(g);
+    return graph && graph->has_active_prefill_slice();
 }
 
 // Check every tensor before GPU allocation. Kernels size their reads from the target's config.

@@ -1445,6 +1445,12 @@ inline void ple_vram_upload(const std::vector<PleVramSeg>& segs, size_t row_byte
 #endif
 // ---- R3 PLE VRAM (end) ----
 
+// K1 phase 2: a request refused before anything has changed. It stays inside this TU: see kQwen4ActiveSliceText and `refused` in
+// qwen4_wide_cache_api.hpp.
+struct Qwen4PrefillSliceRefused : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
 class Qwen4Graph final : public ModelGraph {
 public:
     static constexpr int MAX_PREFILL_CHUNK = 256;
@@ -2168,6 +2174,14 @@ public:
     DecodeWire decode_wire_req = DecodeWire::Auto;
     bool in_prefill_chunk = false;   // Wave-8G: short/tail prefill chunks (M <= 8) stay FP32
     bool wide_state_dirty = false;   // Wave-8G: wide decode dirties slot KV/GDN state without advancing cur_pos
+    const int prefill_layer_slice_ = env_int("B70_PREFILL_LAYER_SLICE", 0);   // K1 phase 2: trunk layers per WCS, <= 0 = off
+    // Allocated by the first WCS that needs them and owned by devs[0].allocs: ~DeviceContext frees them after its drain, or
+    // quarantines them if that fails, as it does with every other buffer.
+    float* d_slice_res_stash = nullptr;     // [prefill_chunk_cap, hc_dim]: d_res_hc between two slices
+    float* d_slice_xn_stash = nullptr;      // [prefill_chunk_cap, hc_dim]: d_hc_xn between two slices
+    float* d_slice_conv_backup = nullptr;   // [conv_snap_stride] and [ssm_snap_stride]: the slot's GDN state at pos0 > 0
+    float* d_slice_ssm_backup = nullptr;
+    float* d_slice_ple_conv_backup = nullptr;   // [PLE layers, hc_dim, 9]: the slot's PLE conv states at pos0 > 0
     int speed_topk = 0;
     float speed_delta = 0.0f;
     int speed_topk_cfg = kSpeedTopKDefault;
@@ -5278,6 +5292,7 @@ public:
         for (auto& d : devs) {
             try { d.q.wait(); } catch (...) {}
         }
+        slice_job_ = {};   // d_slice_* go with devs[0].allocs: release_allocs_safe() frees them, or quarantines them if its drain fails
         sync_and_release_bcs_pipe(false);
         allreduce.release_p2p();  // every queue is drained: no reduce still reads a peer mapping
         allreduce.release_l0();
@@ -5299,6 +5314,7 @@ public:
 private:
     void reset_for_layout(size_t state_width) {
         require_valid_weight_layout();
+        slice_job_ = {};   // every slot is emptied below, so its backup must not come back
         ple_pool.wait_async();
         ple_uring.drain_discard();
         cur_pos = 0;
@@ -6012,6 +6028,7 @@ private:
 
 public:
     bool set_runtime_option(const std::string& key, int val) override {
+        if (slice_job_.active) return false;   // its slot may still count 0 rows
         constexpr std::string_view hint = "wide_prefill_end_";
         if (key.starts_with(hint)) {
             if (!df2 || wide_slots == 1 || key.size() != hint.size() + 1 || val < 0 || val > slot_ctx)
@@ -6123,7 +6140,7 @@ private:
 
 public:
     bool set_quality_mode(int mode, int topk_cfg, float delta_cfg) override {
-        if (mode < 0 || mode > 2) return false;
+        if (mode < 0 || mode > 2 || slice_job_.active) return false;
         // Lossless needs FP16 KV (and, Wave-8G, no explicit BF16 decode wire); a mode change needs an empty
         // sequence (no KV / GDN state yet, single or wide).
         if (mode == static_cast<int>(QualityMode::Lossless) && q8_kv) return false;
@@ -6179,6 +6196,7 @@ public:
 
     void set_serve_mode(bool serve) override {
         rewarm_prefill_kernels();   // the engine's last call of a load: attachments, mode and decode wire are final
+        log_prefill_layer_slice();
         host_cache_serve_mode = serve;
         init_host_cache();
     }
@@ -6201,6 +6219,7 @@ public:
         require_valid_weight_layout();
         if (slot < 0 || slot >= wide_slots || !tokens || n < 2 || n > slot_ctx || lcp_hint < 0)
             throw std::invalid_argument("Qwen4: invalid wide prefix request");
+        refuse_active_slice(&slot, 1);
         validate_token_ids(tokens, n, cfg.vocab_size);
 
         // WR and WC are serialized by the worker. All rank copies complete before
@@ -7563,6 +7582,12 @@ private:
         fp32,
         fp16,   // Wave-26G, qwen4_hc
         int8,   // Wave-26O, qwen4_hc::int8: bytes, then their scales
+    };
+    // K1 phase 2: what the trunk leaves in d_res_hc and d_hc_xn between two slices of layers.
+    struct SliceCarry {
+        bool norm_done = false;    // d_hc_xn holds the normed input of the next layer's attention mix
+        bool res_packed = false;   // d_res_hc is FP16 (qwen4_hc::res16)
+        HcXn xn_format = HcXn::fp32;
     };
 
     // Wave-26G: may the flat one-card prefill keep Xn as FP16 or INT8 only for the mix `hw`? True also means that
@@ -12799,9 +12824,19 @@ private:
                                     bool wide = false, int ple_row_start = 0, bool skip_df2_tap = false,
                                     bool retain_ple_upload = false, AfterInitFn after_init_hook = nullptr,
                                     const std::vector<PictureSpan>* picture_spans = nullptr,
-                                    SingleSlotTarget target = {0, -1, -1}, int df2_skip = 0) {
+                                    SingleSlotTarget target = {0, -1, -1}, int df2_skip = 0,
+                                    int layer_start = 0, int layer_end = -1, SliceCarry* carry = nullptr) {
         auto& q = devs[r].q;
         auto& rk = ranks[r];
+        // K1 phase 2 runs layers [layer_start, layer_end) of a WC chunk only. For layer_start > 0 the caller has put d_res_hc and
+        // d_hc_xn back as the layer before left them, and `carry` says what they hold. What belongs to the chunk rather than to a
+        // layer (tokens, K/V pages, embedding, PLE staging) happens in its first slice, which holds every PLE layer.
+        const int l_end = layer_end < 0 ? n_trunk : layer_end;
+        const bool resume = layer_start > 0;
+        if ((resume || l_end != n_trunk) &&
+            (!carry || tp != 1 || wide || save_snaps || picture_spans || (resume && (tokens || ple_rows || async_ple_inflight)) ||
+             slice_ple_end() < 0 || (resume ? layer_start : l_end) < slice_ple_end() || layer_start >= l_end || l_end > n_trunk))
+            throw std::logic_error("Qwen4: invalid layer slice");
         ProfAccum* pr = prof_for_rank(r);
         const size_t x_elems = static_cast<size_t>(M) * cfg.n_embd;
         const int n_ple_rows = has_ple ? (M * cfg.ple_n_heads) : 0;
@@ -12815,7 +12850,7 @@ private:
         const bool wide_fwht = fast_hc && aligned_hc(rk.d_hc_xn) && aligned_hc(rk.d_hc_gate) &&
                                aligned_hc(rk.d_cur) && cfg.had_block == 128;
 
-        if (has_ple && !async_ple_inflight && !defer_ple_to_l0) {
+        if (has_ple && !resume && !async_ple_inflight && !defer_ple_to_l0) {
             sync_upload_slot(r, ple_upload_evs[r], ple_ev_valid[r]);
             if (tp > 1) allreduce.barrier.arrive("Qwen4: peer aborted before PLE stage reuse");
             double pt0 = pr ? now_s() : 0.0;
@@ -12845,8 +12880,8 @@ private:
             if (pr) pr->add_event("embed_init", tok_upload_evs[0], sizeof(int32_t) * static_cast<double>(M));
         }
         if (wide) stage_wide_rows(r, slots, pos_arr, M);
-        else ensure_vmm_kv_rank(r, target.slot, pos0 + M); // includes pipelined prefill and all verify rows
-        {
+        else if (!resume) ensure_vmm_kv_rank(r, target.slot, pos0 + M); // includes pipelined prefill and all verify rows
+        if (!resume) {
             ScopedProfSink _(pr, "embed_init", static_cast<double>(M) * static_cast<double>(rk.tok_embd.row_bytes));
             launch_embed_lookup(q, rk.tok_embd.type, rk.tok_embd.ptr,
                                 inline_tok ? nullptr : rk.d_tokens, rk.d_emb, M, cfg.n_embd, 1.0f, it8);
@@ -12879,7 +12914,7 @@ private:
         float* res = rk.d_res_hc + static_cast<size_t>(sp_m0) * hc_dim;
         float* xn = rk.d_hc_xn + static_cast<size_t>(sp_m0) * hc_dim;
         float* inj = rk.d_hc_inject + static_cast<size_t>(sp_m0) * hc;
-        {
+        if (!resume) {
             const bool full_init = sp_hc_active && rk.layers[0].is_ple;
             const int init_rows = full_init ? M : sp_m;
             ScopedProfSink _(pr, "embed_init", static_cast<double>(init_rows) * (hc_dim + cfg.n_embd) * 4.0);
@@ -12898,9 +12933,9 @@ private:
         }
 
         if (M > prefill_mb_cap) throw std::length_error("Qwen4: flat trunk exceeds scratch capacity");
-        bool attn_norm_done = false;
+        bool attn_norm_done = resume && carry->norm_done;
         bool attn_xn_p_ready = false;
-        HcXn attn_xn_format = HcXn::fp32;
+        HcXn attn_xn_format = resume ? carry->xn_format : HcXn::fp32;
         struct HcXnScratchFlat {
             sycl::half* fp16 = nullptr;
             sycl::ext::oneapi::bfloat16* bf16 = nullptr;
@@ -12937,7 +12972,7 @@ private:
         // Wave-26S: between two INT8 mixes the residual may stay packed as FP16 (qwen4_hc_res_fp16.hpp). Only
         // norm_fast(combine) and combine_last() read it so; every other reader of d_res_hc calls res_as_fp32() first,
         // and the last layer and the layer before a PLE layer leave it as FP32 through combine_last().
-        bool res_packed = false;
+        bool res_packed = resume && carry->res_packed;
         auto res_as_fp32 = [&](const char* label) {
             if (!res_packed) return;
 #ifndef B70_XE_LPG
@@ -13006,7 +13041,7 @@ private:
             gather_hc_rows_rank(r, rk.d_cur, M, 0, M, cfg.n_embd);
             return repack_gathered_hc_cur(r, M, pack);
         };
-        for (int l = 0; l < n_trunk; ++l) {
+        for (int l = layer_start; l < l_end; ++l) {
             const auto& lw = rk.layers[l];
 
             if (lw.is_ple) {
@@ -13171,7 +13206,9 @@ private:
             };
             auto run_moe_ar = [&](auto&& on_overlap) {
                 if (l + 1 < n_trunk && !rk.layers[l + 1].is_ple) {
-                    auto get_next_p = [&]() { return acquire_hc_xn_p(rk.layers[l + 1].hc_attn); };
+                    // The packed copy of Xn lives in a shared scratch pool, so it does not cross the end of a slice: the next one
+                    // packs the same values from the FP32 Xn.
+                    auto get_next_p = [&]() { return l + 1 == l_end ? HcXnScratchFlat{} : acquire_hc_xn_p(rk.layers[l + 1].hc_attn); };
                     const bool moe_hc_fused = (tp > 1) && try_allreduce_p2p_hc_combine_norm_rank(
                         r, "tp_allreduce_moe", x_elems, M, rk.layers[l + 1].hc_attn.norm, get_next_p, attn_xn_p_ready, on_overlap, sp_m0, sp_m);
                     if (!moe_hc_fused) {
@@ -13262,6 +13299,10 @@ private:
                 }
             }
         }
+        if (l_end != n_trunk) {   // the next slice goes on from d_res_hc and d_hc_xn as they are
+            *carry = {attn_norm_done, res_packed, attn_xn_format};
+            return;
+        }
         res_as_fp32("hc_combine");   // lm_head, MTP and DFlash read FP32; combine_last() has done it already
         if (sp_hc_active) gather_hc_residual_rank(r, M, sp_m0, sp_m);
     }
@@ -13320,6 +13361,7 @@ private:
 public:
     int32_t forward_chunk(const int32_t* tokens, int M, bool compute_logits) override {
         require_valid_weight_layout();
+        refuse_active_slice(nullptr, 0);
         if (compute_logits && json_engine_ && json_engine_->stopped()) throw sampler::JsonDeadEnd();
         if (M <= 0 || M > prefill_chunk_cap) throw std::runtime_error("Invalid chunk size");
         if (M > max_ctx - cur_pos) throw std::runtime_error("Context limit exceeded (" + std::to_string(max_ctx) + ")");
@@ -14054,6 +14096,7 @@ public:
         if (pos0 < 0 || M > slot_ctx - pos0)
             throw std::out_of_range("Qwen4 slot prefill: rows [" + std::to_string(pos0) + ", " +
                                     std::to_string(pos0 + M) + ") exceed limit " + std::to_string(slot_ctx));
+        refuse_active_slice(nullptr, 0);
         if (pos0 != 0 && static_cast<size_t>(pos0) != slot_token_history[slot].size())
             throw std::invalid_argument("Qwen4 slot prefill must continue the slot or restart at zero");
         validate_token_ids(tokens, M, cfg.vocab_size);
@@ -14073,8 +14116,332 @@ public:
         return compute_logits ? last : -1;
     }
 
+    // ---- K1 phase 2, serve `WCS` / `WCA`: see qwen4_prefill_slot_slice_step(). One pass of slot_chunk_pass_xmx() that returns to the
+    // caller every prefill_layer_slice_ layers. Between two calls slice_job_ (host), the two stashes and the slot's own K/V and GDN
+    // state carry the chunk. Every other buffer is scratch that a layer writes before it reads, so W / WN / WM / WR may use it for
+    // other slots. That includes the PLE staging, as the first slice holds every PLE layer and waits for it. GDN and PLE layers change
+    // their state in place: d_slice_*_backup holds the state at pos0 until the chunk is done.
+    bool supports_prefill_slice() const noexcept {
+        return prefill_layer_slice_ > 0 && tp == 1 && wide_slots > 1 && wide_xmx_prefill_on && slice_ple_end() >= 0 && !df2 &&
+               mtp_draft == 0 && !json_active() && devs[0].q.is_in_order();
+    }
+    bool has_active_prefill_slice() const noexcept { return slice_job_.active; }
+
+    bool prefill_slot_slice_step(int slot, int pos0, const int32_t* tokens, int M, bool compute_logits, Qwen4PrefillSliceStepResult& out) {
+        if (!supports_prefill_slice()) return false;
+        require_valid_weight_layout();
+        const auto refuse = [](const std::string& why) { throw Qwen4PrefillSliceRefused("Qwen4: prefill slice: " + why); };
+        SliceJob& job = slice_job_;
+        if (!job.active) {
+            if (slot < 0 || slot >= wide_slots) refuse("slot out of range");
+            if (!tokens || M < 1 || M > slot_chunk_rows()) refuse("chunks of 1.." + std::to_string(slot_chunk_rows()) + " tokens");
+            if (pos0 < 0 || M > slot_ctx - pos0) refuse("rows exceed the context");
+            if (pos0 != 0 && static_cast<size_t>(pos0) != slot_token_history[slot].size())
+                refuse("the chunk must continue the slot or restart at zero");
+            SliceJob next;
+            try {
+                validate_token_ids(tokens, M, cfg.vocab_size);
+                next.tokens.assign(tokens, tokens + M);
+                ensure_slice_buffers(/*backup=*/pos0 > 0);
+            } catch (const std::exception& e) {
+                refuse(e.what());
+            }
+            const int state_slab = wide_spec_layout() ? slot * n_state_slabs + slot_active_slab[slot] : slot;
+            next.slot = slot;
+            next.pos0 = pos0;
+            next.compute_logits = compute_logits;
+            next.target = SingleSlotTarget{slot, state_slab, slot_ssm_slab_idx(slot)};
+            next.cur_pos = pos0 == 0 && slot == 0 ? 0 : cur_pos;
+            const bool keep_lcp_target = pos0 != 0 || (slot_lcp_armed[slot] && slot_lcp_saved[slot] == 0);
+            next.lcp_target = keep_lcp_target ? slot_lcp_target[slot] : 0;
+            next.lcp_saved = slot_lcp_saved[slot];
+            next.lcp_armed = slot_lcp_armed[slot];
+            if (pos0 > 0) copy_slice_backup(next.target, /*restore=*/false);   // waits. If it throws, the slot is as before
+            next.active = true;
+            job = std::move(next);
+            // From here on the slot holds pos0 rows. A restart gives up its old sequence now: the first slice overwrites those rows.
+            if (pos0 == 0) {
+                slot_token_history[slot].clear();
+                if (slot == 0) cur_pos = 0;
+                if (!(slot_lcp_armed[slot] && slot_lcp_saved[slot] == 0)) slot_lcp_target[slot] = 0;   // as in slot_chunk_pass_xmx()
+                slot_lcp_saved[slot] = 0;
+            }
+            slot_lcp_armed[slot] = false;
+        } else if (slot != job.slot || pos0 != job.pos0 || M != static_cast<int>(job.tokens.size()) || compute_logits != job.compute_logits ||
+                   (tokens && !std::equal(job.tokens.begin(), job.tokens.end(), tokens))) {
+            refuse("the request differs from the active chunk (slot " + std::to_string(job.slot) + ", pos0 " + std::to_string(job.pos0) +
+                   ", " + std::to_string(job.tokens.size()) + " tokens, logits " + std::to_string(int(job.compute_logits)) + ")");
+        }
+        static const bool skip_unused = env_flag("B70_WIDE_SKIP_UNUSED_LM", true);
+        const int l0 = job.next_layer;
+        const int l1 = l0 + std::min(l0 == 0 ? std::max(prefill_layer_slice_, slice_ple_end()) : prefill_layer_slice_, n_trunk - l0);
+        const bool is_last = l1 == n_trunk;
+        int32_t next_tok = -1;
+        try {
+            auto& q = devs[0].q;
+            auto& rk = ranks[0];
+            const size_t bytes = static_cast<size_t>(M) * hc_dim * sizeof(float);
+            if (l0 > 0) {
+                q.memcpy(rk.d_res_hc, d_slice_res_stash, bytes);
+                q.memcpy(rk.d_hc_xn, d_slice_xn_stash, bytes);
+            } else if (pos0 == 0) {
+                zero_slot_recurrent(job.target);
+            }
+            PleUringGuard ple_ring{ple_uring};
+            SlicePle ple;
+            if (l0 == 0 && has_ple) ple = stage_slice_ple(job, ple_ring);
+            const auto finish_ple_ring = [&]() {   // before the first PLE layer, if that is not layer 0
+                if (ple_ring.armed) finish_tp1_uring_ple_l0(static_cast<size_t>(M) * ple_emb_dim * sizeof(float), false, 0.0, ple.compact);
+            };
+            {
+                PrefillWireGuard wire(in_prefill_chunk, true);   // for this call only: it is part of WR's cache key
+                const bool verify = ::b70::detail::verify_mode_flag();
+                allreduce.run_parallel([&](int r) {
+                    ::b70::VerifyScope vs(verify);
+                    run_trunk_layers_rank_impl(r, l0 == 0 ? job.tokens.data() : nullptr, M, pos0, /*save_snaps=*/false, ple.rows,
+                                               /*ple_already_prefetched=*/!ple.async, /*async_ple_inflight=*/ple.async, finish_ple_ring,
+                                               nullptr, nullptr, /*wide=*/false, 0, /*skip_df2_tap=*/true, !compute_logits, nullptr,
+                                               nullptr, job.target, 0, l0, l1, &job.carry);
+                    if (is_last && (compute_logits || !skip_unused))
+                        run_lm_head_argmax_rank(r, /*use_mtp_res=*/false, M - 1, 1, &next_tok, /*wide=*/false);
+                });
+            }
+            if (!is_last) {
+                q.memcpy(d_slice_res_stash, rk.d_res_hc, bytes);
+                q.memcpy(d_slice_xn_stash, rk.d_hc_xn, bytes);
+            }
+            q.wait_and_throw();
+            ple_ring.disarm();
+            if (l0 == 0 && has_ple) {   // the staging is free for W on another slot
+                ple_pool.wait_async();
+                ple_ev_valid[0] = 0;
+            }
+            if (is_last) finish_slice_job();
+        } catch (...) {
+            drop_slice_job();
+            throw;
+        }
+        if (is_last) job = {};
+        else job.next_layer = l1;
+        out = {is_last, is_last && compute_logits ? next_tok : -1, l1, n_trunk};
+        return true;
+    }
+
+    bool abort_prefill_slot_slice(bool* rollback_failed = nullptr) noexcept {
+        if (rollback_failed) *rollback_failed = false;
+        if (!slice_job_.active) return false;
+        const bool ok = drop_slice_job();
+        if (!ok && rollback_failed) *rollback_failed = true;
+        return true;
+    }
+
 private:
+    struct SliceJob {
+        bool active = false;
+        bool compute_logits = false;
+        int slot = -1;
+        int pos0 = 0;
+        int next_layer = 0;
+        std::vector<int32_t> tokens;
+        SingleSlotTarget target;
+        SliceCarry carry;
+        // For a chunk that is dropped.
+        int cur_pos = 0;
+        int lcp_target = 0;
+        size_t lcp_saved = 0;
+        bool lcp_armed = false;
+    };
+    SliceJob slice_job_;
+
+    // Throws, before its caller changes anything, if a sliced chunk is under way in one of these slots. slots == nullptr: in any slot.
+    void refuse_active_slice(const int32_t* slots, int n) const {
+        if (!slice_job_.active || (slots && std::find(slots, slots + n, slice_job_.slot) == slots + n)) return;
+        throw Qwen4PrefillSliceRefused(std::string(kQwen4ActiveSliceText) + " (slot " + std::to_string(slice_job_.slot) + ", layer " +
+                                       std::to_string(slice_job_.next_layer) + " of " + std::to_string(n_trunk) + ")");
+    }
+
+    void log_prefill_layer_slice() const {
+        if (prefill_layer_slice_ <= 0) return;
+        const char* why = tp != 1 ? "needs a single card" : wide_slots <= 1 ? "needs --slots 2 or more"
+                        : !wide_xmx_prefill_on ? "B70_QWEN4_WIDE_XMX_PREFILL is off"
+                        : slice_ple_end() < 0 ? "a per-layer embedding is outside the trunk or has no state"
+                        : df2 ? "a DFlash-2 drafter is attached" : mtp_draft != 0 ? "MTP is on"
+                        : json_active() ? "JSON output is active" : !devs[0].q.is_in_order() ? "queue is not in order" : nullptr;
+        if (why) std::fprintf(stderr, "[Qwen4] B70_PREFILL_LAYER_SLICE=%d: off (%s)\n", prefill_layer_slice_, why);
+        else     std::fprintf(stderr, "[Qwen4] B70_PREFILL_LAYER_SLICE=%d: WCS runs %d layers in slices, the first of %d\n", prefill_layer_slice_, n_trunk,
+                              std::min(n_trunk, std::max(prefill_layer_slice_, slice_ple_end())));
+    }
+
+    // Layers that the first slice has at least: through the last PLE layer. 0 without PLE. -1, not supported: a PLE layer outside the
+    // trunk or without its conv state, or none at all.
+    int slice_ple_end() const noexcept {
+        if (!has_ple) return 0;
+        for (size_t l = static_cast<size_t>(n_trunk); l < cfg.layer_is_ple.size(); ++l)
+            if (cfg.layer_is_ple[l]) return -1;
+        int end = -1;
+        for (int l = 0; l < static_cast<int>(ranks[0].layers.size()); ++l) {
+            const auto& lw = ranks[0].layers[l];
+            if (!lw.is_ple) continue;
+            if (l >= n_trunk || !lw.ple_conv_state) return -1;
+            end = l + 1;
+        }
+        return end;
+    }
+
+    // Calls f(state of the slab, offset in the backup) for every PLE layer and returns the floats of all.
+    template <class F>
+    size_t each_slice_ple_state(int state_slab, F&& f) const {
+        const size_t stride = static_cast<size_t>(hc_dim) * 9;
+        size_t off = 0;
+        if (has_ple) {
+            for (int l = 0; l < n_trunk; ++l) {
+                const auto& lw = ranks[0].layers[l];
+                if (!lw.is_ple) continue;
+                f(lw.ple_conv_state + static_cast<size_t>(state_slab) * stride, off);
+                off += stride;
+            }
+        }
+        return off;
+    }
+
+    // Starts the PLE gather of the chunk the way run_prefill_chunk() does on one card: on the ring, in the pool, or (neither) in the trunk.
+    struct SlicePle {
+        const int32_t* rows = nullptr;
+        bool async = false;
+        bool compact = false;
+    };
+    SlicePle stage_slice_ple(const SliceJob& job, PleUringGuard& ring) {
+        const int M = static_cast<int>(job.tokens.size()), n_rows = M * cfg.ple_n_heads;
+        sync_upload_slot(0, ple_upload_evs[0], ple_ev_valid[0]);
+        compute_ple_rows_window(job.pos0, job.tokens.data(), M, ple_rows_buf.data(), job.slot);
+        SlicePle ple;
+        ple.compact = prefill_ple_opt && quality_mode != QualityMode::Lossless && ple_use_pread && M >= 256 && M <= 512 && cfg.ple_n_heads <= 16;
+        if (can_defer_ple_to_l0() && ple_uring.enabled && !ple_vram_on && (M <= 8 || ple.compact)) {
+            ring.armed = true;   // first: a submit that fails half way has to be drained too
+            if (ple.compact) prefill_ple_rows.submit(this, ple_rows_buf.data(), n_rows);
+            else ple_uring.submit_range(this, ple_rows_buf.data(), 0, n_rows);
+            return ple;
+        }
+        ple.rows = ple_rows_buf.data();
+        if (can_defer_ple_to_l0() && ple_pool.n_bg > 0) {
+            ple_async_ctx.set(this, ple.rows, 0, n_rows, ple_use_pread ? ple_fadvise : ple_madvise, ple_use_pread,
+                              ple_madvise && n_rows > 16 && ple_owned_file != nullptr);
+            ple_pool.start_async(&ple_task_thunk, &ple_async_ctx, ple_pool.n_bg);
+            ple.async = true;
+        } else if (!ple_use_pread) {
+            prefetch_ple_rows(ple.rows, n_rows);
+        }
+        return ple;
+    }
+
+    // Sized for the longest chunk and the widest state format, so that a later chunk or `O mode` never outgrows them.
+    void ensure_slice_buffers(bool backup) {
+        auto& d = devs[0];
+        const size_t max_sz = std::numeric_limits<size_t>::max();
+        const auto mul_ok = [&](size_t a, size_t b, size_t& out) {
+            if (a != 0 && b > max_sz / a) return false;
+            out = a * b;
+            return true;
+        };
+        const auto add_to = [&](size_t& acc, size_t v) {
+            if (v > max_sz - acc) return false;
+            acc += v;
+            return true;
+        };
+        size_t stash = 0, floats = 0, bytes = 0;
+        const bool gdn = backup && n_rec_layers > 0;
+        const size_t ple = backup ? each_slice_ple_state(0, [](float*, size_t) {}) : 0;
+        if (!mul_ok(static_cast<size_t>(prefill_chunk_cap), static_cast<size_t>(hc_dim), stash) ||
+            (!d_slice_res_stash && !add_to(floats, stash)) ||
+            (!d_slice_xn_stash && !add_to(floats, stash)) ||
+            (gdn && !d_slice_conv_backup && !add_to(floats, conv_snap_stride)) ||
+            (gdn && !d_slice_ssm_backup && !add_to(floats, ssm_snap_stride)) ||
+            (ple > 0 && !d_slice_ple_conv_backup && !add_to(floats, ple)) ||
+            !mul_ok(floats, sizeof(float), bytes))
+            throw std::runtime_error("slice buffer size overflow");
+        if (floats == 0) return;
+        const size_t lim = d.vram_limit(), pages = vmm_physical_bytes(0);   // total_vram_bytes does not count the K/V pages
+        if (!vram_alloc_fits(lim > pages ? lim - pages : 0, d.total_vram_bytes, bytes))
+            throw std::runtime_error("no room for the slice buffers");
+        if (!d_slice_res_stash) d_slice_res_stash = d.alloc_dev<float>(stash);
+        if (!d_slice_xn_stash) d_slice_xn_stash = d.alloc_dev<float>(stash);
+        if (gdn && !d_slice_conv_backup) d_slice_conv_backup = d.alloc_dev<float>(conv_snap_stride);
+        if (gdn && !d_slice_ssm_backup) d_slice_ssm_backup = d.alloc_dev<float>(ssm_snap_stride);
+        if (ple > 0 && !d_slice_ple_conv_backup) d_slice_ple_conv_backup = d.alloc_dev<float>(ple);
+    }
+
+    // The slot's recurrent state to the backup or back, and waits for it.
+    void copy_slice_backup(const SingleSlotTarget& target, bool restore) {
+        auto& q = devs[0].q;
+        const auto copy = [&](float* slab, float* saved, size_t bytes) { q.memcpy(restore ? slab : saved, restore ? saved : slab, bytes); };
+        if (n_rec_layers > 0) {
+            copy(ranks[0].d_conv_state_slab + static_cast<size_t>(target.state_slab) * conv_snap_stride, d_slice_conv_backup,
+                 conv_snap_stride * sizeof(float));
+            copy(ssm_at(ranks[0].d_ssm_state_slab, static_cast<size_t>(target.ssm_slab) * ssm_snap_stride), d_slice_ssm_backup,
+                 ssm_snap_stride * ssm_bytes());
+        }
+        each_slice_ple_state(target.state_slab, [&](float* state, size_t off) {
+            copy(state, d_slice_ple_conv_backup + off, static_cast<size_t>(hc_dim) * 9 * sizeof(float));
+        });
+        q.wait_and_throw();
+    }
+    void zero_slot_recurrent(const SingleSlotTarget& target) {
+        auto& q = devs[0].q;
+        each_slice_ple_state(target.state_slab, [&](float* state, size_t) { q.memset(state, 0, static_cast<size_t>(hc_dim) * 9 * sizeof(float)); });
+        if (n_rec_layers <= 0) return;
+        q.memset(ranks[0].d_conv_state_slab + static_cast<size_t>(target.state_slab) * conv_snap_stride, 0, conv_snap_stride * sizeof(float));
+        q.memset(ssm_at(ranks[0].d_ssm_state_slab, static_cast<size_t>(target.ssm_slab) * ssm_snap_stride), 0, ssm_snap_stride * ssm_bytes());
+    }
+
+    // The host half of slot_chunk_pass_xmx() after its trunk, without MTP and DFlash-2.
+    void finish_slice_job() {
+        const int slot = slice_job_.slot, new_pos = slice_job_.pos0 + static_cast<int>(slice_job_.tokens.size());
+        auto& hist = slot_token_history[slot];
+        hist.insert(hist.end(), slice_job_.tokens.begin(), slice_job_.tokens.end());
+        if (wide_spec_layout()) slot_has_mtp_h[slot] = false;
+        if (slot == 0) cur_pos = new_pos;
+        wide_state_dirty = true;
+        if (wide_host_cache_active() && slot_lcp_target[slot] > 0 && new_pos >= slot_lcp_target[slot]) {
+            if (new_pos == slot_lcp_target[slot] && save_slot_host_snapshot(slot, -1, 0))
+                slot_lcp_saved[slot] = static_cast<size_t>(new_pos);
+            slot_lcp_target[slot] = 0;
+        }
+    }
+
+    // The slot goes back to its pos0 rows, and to what the last WR planned for it, so that the chunk can be sent again. K/V rows from
+    // pos0 on are stale, as after a failed pass. If the card cannot restore the recurrent state, the slot is emptied instead.
+    bool drop_slice_job() noexcept {
+        try { ple_pool.wait_async(); } catch (...) {}   // the first slice may have failed before its PLE gather was waited for
+        bool drained = false;
+        try { devs[0].q.wait_and_throw(); drained = true; } catch (...) {}   // takes the errors of the failed slice, so that the copy below sees only its own
+        if (has_ple && drained && !ple_ev_valid.empty()) ple_ev_valid[0] = 0;
+        const SliceJob job = std::move(slice_job_);
+        slice_job_ = {};
+        auto& hist = slot_token_history[job.slot];
+        if (hist.size() > static_cast<size_t>(job.pos0)) hist.resize(static_cast<size_t>(job.pos0));
+        if (job.slot == 0) cur_pos = job.cur_pos;
+        slot_lcp_target[job.slot] = job.lcp_target;
+        slot_lcp_saved[job.slot] = job.lcp_saved;
+        slot_lcp_armed[job.slot] = job.lcp_armed;
+        try {
+            if (job.pos0 > 0) {
+                copy_slice_backup(job.target, /*restore=*/true);
+            } else {
+                zero_slot_recurrent(job.target);   // F on slot 0 does not zero it
+                devs[0].q.wait_and_throw();
+            }
+            return true;
+        } catch (...) {
+            std::fprintf(stderr, "[Qwen4] WARN: slot %d emptied, its recurrent state could not be restored\n", job.slot);
+            hist.clear();
+            if (job.slot == 0) cur_pos = 0;
+            wide_state_dirty = true;
+            return false;
+        }
+    }
+
     int32_t slot_chunk_pass(int slot, int pos, const int32_t* toks, int rows, bool skip_head) {
+        refuse_active_slice(nullptr, 0);
         return wide_xmx_prefill_on ? slot_chunk_pass_xmx(slot, pos, toks, rows, skip_head)
                                    : slot_chunk_pass_legacy(slot, pos, toks, rows, skip_head);
     }
@@ -14183,7 +14550,9 @@ private:
                                  int B, int32_t* out_next_tokens, bool skip_head) {
         require_valid_weight_layout();
         if (!out_next_tokens) throw std::invalid_argument("Missing wide output buffer");
+        if (tokens && slots && pos_arr && B > 0 && B <= wide_slots && B <= MAX_WIDE_SLOTS) refuse_active_slice(slots, B);
         validate_wide_rows(tokens, slots, pos_arr, B);
+        refuse_active_slice(slots, B);
         if (df2 && wide_slots > 1)
             for (int b = 0; b < B; ++b) prepare_wide_df2_slot(slots[b], pos_arr[b], true);
         if (has_ple) {
@@ -14223,7 +14592,9 @@ public:
         WideStepProfile profile(active_prof, prof_wide_mtp);
         if (!wide_spec_loaded()) throw std::logic_error("Qwen4 wide speculation is unavailable");
         if (!max_new) throw std::invalid_argument("Missing wide MTP output budgets");
+        if (cur_tokens && slots && positions && B > 0 && B <= wide_slots && B <= MAX_WIDE_SLOTS) refuse_active_slice(slots, B);
         validate_wide_rows(cur_tokens, slots, positions, B);
+        refuse_active_slice(slots, B);
         std::array<int, MAX_WIDE_MTP_SLOTS + 1> offsets{};
         std::array<int, MAX_WIDE_MTP_SLOTS> depths{}, accepted{};
         std::array<int32_t, MAX_WIDE_SLOTS> tokens{}, row_slots{}, row_pos{}, predicted{};
